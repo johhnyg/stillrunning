@@ -75,6 +75,8 @@ KNOWN = [
     # write-then-run inside a nested script body (heredoc fed to a shell, -c string, written script)
     ("F2", re.compile(r"'[^']*<<|(?:>\s*\S+\.sh.*){2}|<<.*>\s*\S+\.sh|-[a-z]*c\s.*>\s*\S+\.sh", re.S)),
     ("S3", re.compile(r"-[a-z]*c .*\$'", re.S)),     # $'…' (ANSI-C) quoting inside a -c string is not decoded
+    # text made by $(echo|printf …) and run: a `(…)` subshell in it, or nested escaped quotes
+    ("F5", re.compile(r"\$\((?:echo|printf)\s+(?:['\"]?\(|'[^']*'\\'')")),
 ]
 
 
