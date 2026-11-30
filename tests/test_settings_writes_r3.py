@@ -2,6 +2,8 @@
 still allowed, the pre-existing gaps closed in the same code paths, and the false asks of round 2.
 Each WRITES entry writes Claude Code's settings (or the folder holding them) and must ask; each
 READS entry only reads them and must not."""
+import re
+
 import pytest
 
 from stillrunning import claude_hook as ch
@@ -64,6 +66,10 @@ WRITES = [
     # pre-existing, same code paths: copying a folder named .claude into the home folder
     "cp -r /tmp/d/.claude ~/", "cp -rt ~ /tmp/d/.claude", "cp -a /tmp/d/.claude HOME",
     "rsync -a /tmp/d/.claude ~/",
+    # pre-existing, same code paths: a settings file copied into a project's .claude folder
+    "cd HOME/work && cp /tmp/settings.json .claude/", "cd HOME/work && cp -t .claude /tmp/settings.json",
+    "cd HOME/work && cp /tmp/x/settings.local.json .claude", "cd HOME/work && rsync /tmp/settings.json .claude/",
+    "cd HOME/work && install -m 600 /tmp/settings.json .claude/",
 ]
 READS = [
     # round 2's false asks: -f / -o are paths only for config (-f) and archive / format-patch (-o)
@@ -74,8 +80,8 @@ READS = [
     # xargs with nothing after the input slot, or a read-only use
     "echo " + S + " | xargs uniq", "echo " + S + " | xargs sort", "echo " + S + " | xargs xxd",
     "echo " + S + " | xargs -I{} cat {}",
-    # find -exec that cannot reach the settings
-    "find ~ -name '*.py' -exec yq -i . {} \\;", "find ~/.claude -name settings.json -exec cat {} \\;",
+    # find -exec that cannot reach the settings (not '*.py': the hook's own code is protected too)
+    "find ~ -name '*.yaml' -exec yq -i . {} \\;", "find ~/.claude -name settings.json -exec cat {} \\;",
     # sed reads with -l
     "sed -l 5 p " + S, "sed --line-length=5 -n p " + S,
     # cp / install with value options that write elsewhere
@@ -83,12 +89,14 @@ READS = [
     "cp -r ~/.claude /tmp/backup", "cp -r /tmp/d/claude ~/",
     # <> on files that are not protected
     "exec {fd}<> /tmp/x", "cat <> /tmp/x",
+    # other files copied into a project's .claude folder are not settings
+    "cd HOME/work && cp /tmp/notes.md .claude/", "cd HOME/work && cp -r /tmp/agents .claude/",
 ]
 
 
 def _fill(command, home):
-    return command.replace("HOME/", str(home) + "/").replace("HOME ", str(home) + " ") \
-        .replace(" HOME", " " + str(home))
+    # the placeholder HOME as a word or a path start; `$HOME` stays the shell's own
+    return re.sub(r"(?<![\w$])HOME(?=/|\s|$)", lambda m: str(home), command)
 
 
 @pytest.mark.parametrize("command", WRITES)

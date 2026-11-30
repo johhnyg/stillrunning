@@ -225,21 +225,43 @@ including known-malicious ones, instead of blocking them.
   - programs on its read-only list that write a file anyway: `sort -o F` / `-oF`
     / `-uo F` / `--output[=]F` (and prefixes such as `--outp=F`); `uniq IN OUT`
     and `xxd [-r] IN OUT`, with the values of their options skipped
-    (`uniq -f 1 IN OUT`, `xxd -c 16 IN OUT`); `tree -o F`, also inside a cluster
-    (`tree -ao F`); `find -fprint/-fprint0/-fprintf/-fls F`;
-  - programs that edit the files they are given: `yq -i`, `yq --inplace`,
-    `yq --in-place`; `find -delete`;
+    (`uniq -f 1 IN OUT`, also inside a cluster `uniq -cf 1` and abbreviated
+    `--skip-f 1` / `--check 9`; `xxd -c 16 IN OUT`, `xxd -R always IN OUT`;
+    `xxd -C` takes no value); `tree -o F`, also inside a cluster (`tree -ao F`);
+    `find -fprint/-fprint0/-fprintf/-fls F`;
+  - programs that edit the files they are given: `yq -i`, `yq -i=true`,
+    `yq --inplace`, `yq --in-place` and their abbreviations (`--in-p`, `--inp`);
+    `find -delete`;
   - `find -exec`/`-execdir`/`-ok`/`-okdir` running a program that writes:
     any program not on the read-only list, or a read-only one given a write
-    (`-exec yq -i {} \;`, `-exec sort -o F {} \;`, `-exec uniq {} F \;`);
-  - `xargs` handing names to a read-only program that writes (`… | xargs yq -i`);
-  - `cp -t DIR` / `install -t DIR` / `--target-directory DIR` into a protected
-    folder (the other operands are only read);
-  - read-write redirections on an output descriptor: `1<> F`, `exec 3<> F`;
+    (`-exec yq -i {} \;`, `-exec sort -o F {} \;`, `-exec uniq {} F \;`), in
+    every `-exec` of the command (`-exec cat {} \; -exec yq -i {} \;`), and
+    from a folder above `~/.claude` when the names it looks for can be a
+    settings file (`find ~ -name settings.json -exec yq -i . {} \;`);
+  - `xargs` handing names to a read-only program that writes:
+    `… | xargs yq -i`, and wherever the names land: appended after the
+    program's own words (`… | xargs uniq /tmp/x`, `… | xargs sort /tmp/x -o`) or
+    at the replacement string (`xargs -I{} sort -o {} …`); also
+    `find ~ -name settings.json | xargs yq -i`. (`parallel` is not unpicked:
+    names handed to it always ask, as before);
+  - `cp -t DIR` / `install -t DIR` / `--target-directory DIR` (also `--target`)
+    into a protected folder (the other operands are only read). Options are read
+    letter by letter, so a value-taking option is not taken for `-t`
+    (`cp -St X F`: `-S t`; `install -oroot X F`, `install -gstaff X F`);
+  - a file or folder copied INTO a folder where it becomes a protected path
+    (`cp`, `rsync`, `scp`, `install`): `cp -r /tmp/d/.claude ~/`,
+    `cp -rt ~ /tmp/d/.claude`, and `cp /tmp/settings.json .claude/` in a project;
+  - read-write redirections on any descriptor: `<> F` (fd 0), `1<> F`,
+    `exec 3<> F`, `exec {fd}<> F` (opening for writing counts, so `cat <> F`
+    on a settings file asks too);
   - sed's `w F` / `W F` commands and the `s///w F` flag, in the script given
-    as the first operand or with `-e`;
-  - git writing a file it is told to: `git diff --output F`, `git show --output F`,
-    `git archive -o F`, `git config -f F` / `--file F`.
+    as the first operand (after `-l N` / `--line-length N`) or with `-e` /
+    `--expression` (abbreviations such as `--ex=` included);
+  - git writing a file it is told to: `git diff/show/log --output F`,
+    `git archive -o F`, `git format-patch -o DIR`, `git config -f F` /
+    `--file F` / `-fF`, relative to `git -C DIR` when given. `-f` and `-o` of
+    other subcommands are not paths (`git add -f F`, `git grep -f F`,
+    `git commit -o F`) and do not ask.
 - Before, `sort -o $HOME/.claude/settings.json $HOME/.claude/settings.json`
   rewrote the file that switches the hook on without asking. Every spelling of
   the path the hook already resolved counts (`~`, `$HOME`, `${HOME}`, globs
@@ -248,8 +270,9 @@ including known-malicious ones, instead of blocking them.
   unknown variable counts when its last part could be a settings file
   (`$D/.claude/s*.json`, `$D/.claude/$F`).
 - Reading stays allowed: `cat`, `jq .`, `grep`, `sed -n p`, `uniq -f 1 F`,
-  `xxd -l 64 F`, `yq -o json . F`, `sort -o /tmp/out F`, `cp F /tmp/backup`,
-  `find … -exec grep {} \;`.
+  `uniq -cf 1 F`, `xxd -l 64 F`, `xxd -R always F`, `yq -o json . F`,
+  `sort -o /tmp/out F`, `cp F /tmp/backup`, `find … -exec grep {} \;`,
+  `… | xargs uniq`, `git add -f F`, `git grep -f F pattern`.
 - Redirects (`>`, `>>`, `1>`, `exec 3>`), `tee`, `sed -i`, `perl -pi`, plain
   `cp` and `mv`, `install`, `dd of=`, `rm`, `ln`, `curl -o`, `wget -O` and
   inline Python that writes the file already asked; tests now pin them.
@@ -258,7 +281,10 @@ including known-malicious ones, instead of blocking them.
   awk program that builds the path (`print > ENVIRON["HOME"] "/.claude/…"`);
   braces that span a `/` (`tee ~/{.claude/settings.json,x}`); a glob in a
   folder behind an unknown variable (`$D/.cl*/settings.json`); `less -o` (it
-  writes the log only to a terminal).
+  writes the log only to a terminal); rsync's trailing-slash form, which copies
+  a folder's contents (`rsync -a /tmp/d/ ~/` with a `.claude` inside `d`);
+  long-option abbreviations other than those named above (for example git's
+  `--outp`); `xargs -a FILE` (names read from a file, not stdin).
 
 ### Setup never ends silently unprotected (setup fuzz, 2026-11-24)
 

@@ -129,14 +129,33 @@ _LAST_ARG_WRITERS = {"cp", "scp", "rsync", "install", "ln"}
 
 # Options of the read-only programs that take the next word as their value
 _UNIQ_VALUE = {"-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"}
-_XXD_VALUE = {"-c", "-g", "-l", "-s", "-o", "-n", "-cols", "-len", "-seek", "-groupsize",
-              "-octets", "-name", "-C"}
+_UNIQ_LETTERS = set("fsw")      # uniq's short options with a value, also inside a cluster (-cf 1)
+_UNIQ_LONG = (("--skip-fields", "--skip-f"), ("--skip-chars", "--skip-c"), ("--check-chars", "--ch"))
+# xxd parses its own single-dash words (-cols, -len); -C (capitalize) takes no value
+_XXD_VALUE = {"-c", "-g", "-l", "-s", "-o", "-n", "-R", "-cols", "-len", "-seek", "-groupsize",
+              "-octets", "-name"}
 _TREE_VALUE = set("LPIHT")      # tree's options with a value; -o is the output file
 _EXEC_END = {";", "\\;", "+"}
+# cp / install short options that take a value (also inside a cluster: -bSt is -b, -S t);
+# -t DIR is the target folder. Long ones with a value, as (full name, shortest accepted prefix).
+_CP_VALUE = set("S")
+_INSTALL_VALUE = set("gmoS")
+_CP_LONG = (("--suffix", "--su"),)
+_INSTALL_LONG = (("--suffix", "--su"), ("--group", "--g"), ("--mode", "--m"), ("--owner", "--o"),
+                 ("--strip-program", "--strip-"))
 
 
-def _operands(args, takes_value):
-    """The operands of a command, skipping options and the values they take."""
+def _long(arg, full, least):
+    """Is `arg` (`--name` or `--name=value`) an abbreviation of the long option `full` that getopt
+    or argparse accepts? `least` is its shortest unambiguous prefix (`--ex` for `--expression`)."""
+    name = arg.split("=", 1)[0]
+    return len(name) >= len(least) and name.startswith(least) and full.startswith(name)
+
+
+def _operands(args, takes_value, letters=(), longs=()):
+    """The operands of a command, skipping options and the values they take. `letters`: short
+    options with a value that may sit inside a getopt cluster (`uniq -cf 1`); `longs`: long
+    options with a value, abbreviations included (`uniq --check 9`)."""
     out, at = [], 0
     while at < len(args):
         arg = args[at]
@@ -146,6 +165,15 @@ def _operands(args, takes_value):
         if arg.startswith("-") and arg != "-":
             if arg in takes_value:
                 at += 1                     # `uniq -f 1 IN OUT`: 1 is not IN
+            elif arg.startswith("--"):
+                if "=" not in arg and any(_long(arg, full, least) for full, least in longs):
+                    at += 1
+            elif letters:
+                for i, letter in enumerate(arg[1:], 1):
+                    if letter in letters:
+                        if i == len(arg) - 1:
+                            at += 1         # `-cf 1`: the value is the next word
+                        break               # `-cf1`: the rest of the cluster is the value
         else:
             out.append(arg)
         at += 1
@@ -193,17 +221,19 @@ def _read_only_outputs(program, args):
             elif arg.startswith("-o") and len(arg) > 2:
                 written.append(arg[2:])
             at += 1
-    elif program in ("uniq", "xxd"):
-        operands = _operands(args, _UNIQ_VALUE if program == "uniq" else _XXD_VALUE)
-        written += operands[1:2]            # uniq [IN [OUT]], xxd [IN [OUT]]
+    elif program == "uniq":
+        written += _operands(args, _UNIQ_VALUE, _UNIQ_LETTERS, _UNIQ_LONG)[1:2]    # uniq [IN [OUT]]
+    elif program == "xxd":
+        written += _operands(args, _XXD_VALUE)[1:2]                                 # xxd [IN [OUT]]
     elif program == "yq":
         for arg in args:
-            if arg in ("--inplace", "--in-place") or arg.startswith(("--inplace=", "--in-place=")):
-                edits = True
-            elif re.match(r"^-[A-Za-z]+$", arg):
-                before = arg[1:].split("i", 1)[0]
-                # `-i`, `-Pi`, but not `-oini` (-o takes "ini") or `-pi` (-p takes "i")
-                if "i" in arg[1:] and not set(before) & set("opI"):
+            if _long(arg, "--in-place", "--in-") or _long(arg, "--inplace", "--inp"):
+                edits = True                # (argparse, python yq, accepts `--in-p`)
+            elif re.match(r"^-[A-Za-z]+(=.*)?$", arg, re.S):
+                letters = arg[1:].split("=", 1)[0]
+                before = letters.split("i", 1)[0]
+                # `-i`, `-Pi`, `-i=true` (pflag), but not `-oini` (-o takes "ini") or `-pi` (-p takes "i")
+                if "i" in letters and not set(before) & set("opI"):
                     edits = True
     elif program == "find":
         at = 0
@@ -674,18 +704,38 @@ def _stdin_writer(cmd):
     command names are changed by something other than its first word."""
     if "-delete" in cmd:
         return True
-    for flag in ("-exec", "-execdir", "-ok", "-okdir"):
-        if flag in cmd:
-            after = cmd[cmd.index(flag) + 1:cmd.index(flag) + 2]
-            if not after or _prog_name(after[0]) not in _READ_ONLY:
+    for at, word in enumerate(cmd):
+        if word in ("-exec", "-execdir", "-ok", "-okdir"):
+            end = at + 1
+            while end < len(cmd) and cmd[end] not in _EXEC_END:
+                end += 1
+            sub = list(cmd[at + 1:end])
+            if not sub or _prog_name(sub[0]) not in _READ_ONLY:
+                return True
+            # `find ~ -name settings.json -exec yq -i . {} \;`: a read-only program that
+            # edits the found file, or writes its output over it
+            out, edits = _read_only_outputs(_prog_name(sub[0]), sub[1:])
+            if edits or any("{}" in w for w in out):
                 return True
     if any(_prog_name(w) in ("xargs", "parallel") for w in cmd[:4]):
         start = _program_index(cmd)
         if start >= len(cmd) or _prog_name(cmd[start]) not in _READ_ONLY:
             return True
-        # `… | xargs yq -i`, `… | xargs sort -o`: a read-only program that writes
-        out, edits = _read_only_outputs(_prog_name(cmd[start]), list(cmd[start + 1:]))
-        return edits or bool(out)
+        # `… | xargs yq -i`, `… | xargs uniq /tmp/x` (the name is appended: it is OUT),
+        # `… | xargs -I{} sort -o {} …`: where the names from stdin land decides
+        rest = list(cmd[start + 1:])
+        replace = None
+        for at, word in enumerate(cmd[:start]):
+            if word == "-I" and at + 1 < start:
+                replace = cmd[at + 1]
+            elif word.startswith("-I") and len(word) > 2:
+                replace = word[2:]
+            elif word == "-i" or word == "--replace" or word.startswith("--replace="):
+                replace = word.split("=", 1)[1] if "=" in word else "{}"
+        names = "\x00stdin-names\x00"
+        rest = [w.replace(replace, names) for w in rest] if replace else rest + [names]
+        out, edits = _read_only_outputs(_prog_name(cmd[start]), rest)
+        return edits or any(names in w for w in out)
     return False
 
 
@@ -1197,6 +1247,24 @@ def _own_fail_closed(command, inner, commands, depth=0):
     return False
 
 
+def _rejoin_find(commands):
+    """`find … -exec cat {} \\; -exec yq -i . {} \\;`: the tokenizer ends a command at the escaped
+    `;` that closes an -exec, so the rest became a command of its own starting with `-exec`. A
+    shell command cannot start with an option word, so a piece that does, right after a `;`
+    following a find, is glued back on (with the `;` that ended the -exec)."""
+    out = []
+    for cmd in commands:
+        prev = out[-1] if out else None
+        if prev is not None and cmd and cmd[0].startswith("-") and cmd.op == ";" \
+                and any(_prog_name(w) == "find" for w in prev[:3]):
+            prev.append(";")
+            prev.extend(cmd)
+            prev.writes.extend(cmd.writes)
+            continue
+        out.append(cmd)
+    return out
+
+
 def _paths_touch_protection(command, cwds, depth):
     """Does the command change stillrunning's protection: write to, delete or
     replace a protected place, or flip one of its switches? A path counts only
@@ -1213,6 +1281,7 @@ def _paths_touch_protection(command, cwds, depth):
     commands = _simple_commands(_tokenize(command))
     if _own_fail_closed(command, inner, commands, depth):
         return True
+    commands = _rejoin_find(commands)
     by_stdin = any(_stdin_writer(c) for c in commands)
     fed = _shell_fed(commands)
     cwds = list(cwds)
@@ -1273,69 +1342,143 @@ def _paths_touch_protection(command, cwds, depth):
                     return True
         plain = [a for a in args if not a.startswith("-")]
         # `cp -t DIR SRC…`, `install -t DIR …`: DIR is written to
-        target_dirs = []
+        target_dirs, option_values = [], set()
         if program in ("cp", "install"):     # (rsync's and scp's -t are other options)
-            for at, arg in enumerate(args):
-                if re.match(r"^-[A-Za-z]*t$", arg) and at + 1 < len(args):
-                    target_dirs.append(args[at + 1])
-                elif re.match(r"^-[A-Za-z]*t.", arg) and not arg.startswith("--"):
-                    target_dirs.append(arg[arg.index("t") + 1:])
-                elif arg.startswith("--target-directory"):
-                    target_dirs.append(arg.split("=", 1)[1] if "=" in arg else
-                                       (args[at + 1] if at + 1 < len(args) else ""))
+            # getopt, letter by letter: `-bSt X` is -b and -S with the value "t" (not -t X);
+            # `-oroot` is -o root; `-vt DIR` and `-tDIR` name the target folder
+            letters, longs = (_CP_VALUE, _CP_LONG) if program == "cp" else (_INSTALL_VALUE, _INSTALL_LONG)
+            at = 0
+            while at < len(args):
+                arg = args[at]
+                if arg == "--":
+                    break
+                if arg.startswith("--"):
+                    if _long(arg, "--target-directory", "--t"):
+                        if "=" in arg:
+                            target_dirs.append(arg.split("=", 1)[1])
+                        elif at + 1 < len(args):
+                            target_dirs.append(args[at + 1])
+                            at += 1
+                    elif "=" not in arg and any(_long(arg, full, least) for full, least in longs):
+                        if at + 1 < len(args):
+                            option_values.add(at + 1)
+                        at += 1
+                elif arg.startswith("-") and len(arg) > 1:
+                    for i, letter in enumerate(arg[1:], 1):
+                        if letter == "t" or letter in letters:
+                            value = arg[i + 1:]
+                            if not value and at + 1 < len(args):
+                                value = args[at + 1]
+                                option_values.add(at + 1)
+                                at += 1
+                            if letter == "t":
+                                target_dirs.append(value)
+                            break
+                at += 1
+            plain = [a for i, a in enumerate(args) if not a.startswith("-") and i not in option_values]
         targets_named = bool(target_dirs)
         for folder in target_dirs:
             if _path_kinds(folder, cwds) & {"state", "settings", "claude_dir", "pkg"}:
                 return True
+        # A source copied INTO a folder lands at folder/<its name>: `cp -r /tmp/d/.claude ~/`,
+        # `cp -rt ~ d/.claude`, `rsync -a d/.claude ~/` (Claude Code's own folder), and
+        # `cp /tmp/settings.json .claude/` in a project (a project's settings file)
+        if program in ("cp", "rsync", "scp", "install") and (target_dirs or len(plain) > 1):
+            dests = target_dirs or plain[-1:]
+            sources = plain if target_dirs else plain[:-1]
+            for dest in dests:
+                for source in sources:
+                    name = os.path.basename(source.rstrip("/"))
+                    if name and name not in (".", "..") and _path_kinds(
+                            os.path.join(dest, name), cwds) & {"state", "settings", "claude_dir", "pkg"}:
+                        return True
         # H: sed's `w FILE` / `W FILE` command and `s///w FILE` flag write FILE
         if program == "sed":
-            scripts, at, named = [], 0, False
+            # getopt, letter by letter: -e SCRIPT, -f FILE and -l N take a value (`-l 5 'w F'`:
+            # 5 is the line length, `w F` the script); long options may be abbreviated (`--ex=`)
+            scripts, at, named, first_plain = [], 0, False, None
             while at < len(args):
                 arg = args[at]
-                if (arg == "--expression" or re.match(r"^-[A-Za-z]*e$", arg)) and at + 1 < len(args):
-                    scripts.append(args[at + 1])
-                    named, at = True, at + 1
-                elif arg.startswith("--expression="):
-                    scripts.append(arg.split("=", 1)[1])
-                    named = True
-                elif re.match(r"^-[A-Za-z]*e.", arg) and not arg.startswith("--"):
-                    scripts.append(arg[arg.index("e") + 1:])
-                    named = True
-                elif arg in ("-f", "--file"):
-                    named, at = True, at + 1
+                nxt = args[at + 1] if at + 1 < len(args) else None
+                if arg == "--":
+                    if first_plain is None and nxt is not None:
+                        first_plain = nxt
+                    break
+                if arg.startswith("--"):
+                    value = arg.split("=", 1)[1] if "=" in arg else nxt
+                    if _long(arg, "--expression", "--e"):
+                        scripts.append(value or "")
+                        named = True
+                    elif _long(arg, "--file", "--fi"):
+                        named = True
+                    elif not _long(arg, "--line-length", "--l"):
+                        at += 1
+                        continue
+                    if "=" not in arg:
+                        at += 1
+                elif arg.startswith("-") and len(arg) > 1:
+                    for i, letter in enumerate(arg[1:], 1):
+                        if letter in "efl":
+                            value = arg[i + 1:] or nxt
+                            if letter == "e":
+                                scripts.append(value or "")
+                            named = named or letter in "ef"
+                            if not arg[i + 1:]:
+                                at += 1
+                            break
+                elif first_plain is None:
+                    first_plain = arg
                 at += 1
-            if not named:
-                scripts += [a for a in args if not a.startswith("-")][:1]
+            if not named and first_plain is not None:
+                scripts.append(first_plain)
             for script in scripts:
                 for found in re.finditer(r"[wW]\s*([^\s;}]+)", script):
                     if _path_kinds(found.group(1), cwds) & {"state", "settings", "claude_dir", "pkg"}:
                         return True
         if program == "git":
-            verbs = [a for a in plain[:4] if a in _GIT_FILE_REWRITES]
+            # the subcommand is the first word after git's own options (`git -C D -c k=v config`)
+            at, git_cwds = 0, cwds
+            while at < len(args) and args[at].startswith("-"):
+                arg = args[at]
+                if arg == "-C" and at + 1 < len(args):          # git -C <folder> …
+                    folder = os.path.expanduser(args[at + 1])
+                    folder = _win_spelling(folder) or folder        # Windows: git -C /d/…
+                    git_cwds = [folder] if os.path.isabs(folder) else [
+                        os.path.normpath(os.path.join(c, folder)) for c in git_cwds if c != _UNKNOWN_CWD]
+                    if not git_cwds:
+                        git_cwds = [_UNKNOWN_CWD]
+                    at += 1
+                elif arg in ("-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
+                             "--super-prefix", "--exec-path") and "=" not in arg:
+                    at += 1
+                at += 1
+            subcommand = args[at] if at < len(args) else ""
             outputs = []
-            for at, arg in enumerate(args):
-                if re.match(r"^--output(=|$)", arg) or arg in ("-o", "-f", "--file") or \
-                        arg.startswith("--file="):
-                    value = arg.split("=", 1)[1] if "=" in arg else (args[at + 1] if at + 1 < len(args) else "")
-                    outputs.append(value)
-                elif re.match(r"^-o.", arg):
+            for i in range(at + 1, len(args)):
+                arg = args[i]
+                nxt = args[i + 1] if i + 1 < len(args) else ""
+                if _long(arg, "--output", "--output") and not arg.startswith("--output-"):
+                    outputs.append(arg.split("=", 1)[1] if "=" in arg else nxt)   # diff/log/show/archive
+                elif subcommand == "config" and (arg in ("-f", "--file") or arg.startswith("--file=")):
+                    outputs.append(arg.split("=", 1)[1] if "=" in arg else nxt)
+                elif subcommand == "config" and re.match(r"^-f.", arg):
+                    outputs.append(arg[2:])                                       # -fPATH
+                elif subcommand in ("archive", "format-patch") and arg == "-o":
+                    outputs.append(nxt)
+                elif subcommand in ("archive", "format-patch") and re.match(r"^-o.", arg):
                     outputs.append(arg[2:])
-            # `git diff --output F`, `git archive -o F`, `git config -f F …` (-f is a path
-            # only for config, and for others a force flag: harmless to check as a path)
-            if any(_path_kinds(o, cwds) & {"state", "settings", "claude_dir", "pkg"} for o in outputs):
+                elif subcommand == "format-patch" and _long(arg, "--output-directory", "--output-d"):
+                    outputs.append(arg.split("=", 1)[1] if "=" in arg else nxt)
+            # `git diff --output F`, `git archive -o F`, `git config -f F …`, `git -C D … F`;
+            # -f / -o are paths only for those subcommands (`git add -f F` forces, `commit -o` = --only)
+            if any(_path_kinds(o, git_cwds) & {"state", "settings", "claude_dir", "pkg"} for o in outputs):
                 return True
+            verbs = [a for a in plain[:4] if a in _GIT_FILE_REWRITES]
             if not verbs:
                 continue        # add / status / diff / log / commit: the file itself is not written
             verb = verbs[0]
             after = args[args.index(verb) + 1:]
             named = [a for a in after if not a.startswith("-")]
-            git_cwds = cwds
-            for at, arg in enumerate(args[:args.index(verb)]):
-                if arg == "-C" and at + 1 < len(args):          # git -C <folder> …
-                    folder = os.path.expanduser(args[at + 1])
-                    folder = _win_spelling(folder) or folder        # Windows: git -C /d/…
-                    git_cwds = [folder] if os.path.isabs(folder) else [
-                        os.path.normpath(os.path.join(c, folder)) for c in cwds if c != _UNKNOWN_CWD]
             # The forms that put files back to an earlier state or delete them,
             # in whatever folder they are run: `git stash`, `git reset --hard`,
             # `git clean`, `git restore`, `git checkout <ref> -- <path>`,
@@ -1364,7 +1507,10 @@ def _paths_touch_protection(command, cwds, depth):
                         return True
                     if wipes_untracked and _project_settings_under(spot, git_cwds):
                         return True
-        if program == "find" and _stdin_writer(cmd):
+        # `find ~ -name settings.json -exec yq -i …`, `find ~ -name settings.json | xargs yq -i`:
+        # from a folder above ~/.claude, when what it finds is changed by itself or down the pipe
+        if program == "find" and (_stdin_writer(cmd) or (by_stdin and any(
+                c.op == "|" for c in commands[number + 1:number + 2]))):
             roots = []
             for arg in args:
                 if arg.startswith("-") or arg in ("!", "("):
@@ -2433,6 +2579,10 @@ def _simple_commands(tokens):
             if not _is_op(token):
                 if kind == "write" and not token.isdigit() and token != "-":
                     current.writes.append(token)
+                elif kind in ("rw", "rw0"):
+                    current.writes.append(token)
+                    if kind == "rw0":
+                        current.stdin_file = token
                 elif kind == "here":
                     current.here = token
                 elif kind == "read":
@@ -2442,12 +2592,12 @@ def _simple_commands(tokens):
             # A redirection (2>&1, >file, 2>/dev/null, &>, <file, <<<word) belongs
             # to the command: it is not a package and does not end the command.
             fd = None
-            if current and current[-1].isdigit():
-                fd = current.pop()           # the file-descriptor number before it
+            if current and (current[-1].isdigit() or re.match(r"^\{[A-Za-z_]\w*\}$", current[-1])):
+                fd = current.pop()           # the file-descriptor number (or `{name}`) before it
             if token == "<>":
-                # opened for reading and writing; on fd 1, 2 or one `exec` keeps open it is
-                # written (`echo {} 1<> F`, `exec 3<> F`)
-                pending = "read" if fd in (None, "0") else "write"
+                # opened for reading AND writing, on any descriptor: it can be written through
+                # (`echo {} 1<> F`, `exec 3<> F`, `exec {fd}<> F`, `exec <> F; echo {} >&0`)
+                pending = "rw0" if fd in (None, "0") else "rw"
             elif token == "<<<":
                 pending = "here"
             elif token.startswith("<<"):
