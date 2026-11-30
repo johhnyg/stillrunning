@@ -237,10 +237,14 @@ including known-malicious ones, instead of blocking them.
     (`-exec yq -i {} \;`, `-exec sort -o F {} \;`, `-exec uniq {} F \;`), also
     in an `-exec` that directly follows another one
     (`-exec cat {} \; -exec yq -i {} \;`, see the known limits for the other
-    forms), and from a folder above `~/.claude`, after find's start options
-    too (`-H`, `-L`, `-P`, `-O3`, `-D opts`), when the names it looks for can be
-    a settings file (`find ~ -name settings.json -exec yq -i . {} \;`,
-    `find -L ~ -name settings.json -delete`);
+    forms); when the names it looks for can be a settings file, from a
+    folder above `~/.claude` (a literal path, after find's start options too:
+    `-H`, `-L`, `-P`, `-O3`, `-D opts`, `--`), from any folder that is not a
+    literal path (`$PWD`, `$(pwd)`, `~+`, a variable, a glob such as `*/`,
+    braces), and from any folder at all with `-L` or `-follow`, which can walk
+    through a symlink into `~/.claude` (`find ~ -name settings.json -exec yq
+    -i . {} \;`, `find -L $PWD -name settings.json -delete`,
+    `find -L /tmp/v -name '*.json' -delete`);
   - `xargs` handing names to a read-only program that writes:
     `… | xargs yq -i`; one name appended after the program's own words
     (`… | xargs uniq /tmp/x`, `… | xargs sort /tmp/x -o`); the name at the
@@ -312,6 +316,8 @@ including known-malicious ones, instead of blocking them.
     `cp -a /tmp/d/. ~/`, `cp -rT /tmp/d ~/` with a `.claude` inside `d`; and
     `tar -C ~ -x`, `unzip -d ~`;
   - an option value after the operands for rsync (`rsync X F --exclude x`);
+    xxd's long single-dash options with a value before the operands
+    (`xxd -length 5 X F`, `xxd -offset 16 X F`);
   - backup-suffix renames that make a settings file (`cp -b -S .json X
     ~/.claude/settings`, `--suffix=`, `SIMPLE_BACKUP_SUFFIX`, `mv -b -S`), and
     `ln -sf X .claude/` in a project;

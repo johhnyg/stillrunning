@@ -663,6 +663,14 @@ def _protected_names():
     return names
 
 
+def _literal_find_root(root):
+    """Is this find search folder a literal path the hook can place? Not when the shell or find
+    decides it at run time: a variable or substitution, a backtick, a glob, braces, ~+ / ~-, empty."""
+    if not root or re.search(r"[$`*?\[\]]", root) or re.search(r"\{[^{}]*(,|\.\.)[^{}]*\}", root):
+        return False        # (braces only when bash expands them: `{~,/tmp}`, `{1..3}`; `{d}` is a name)
+    return not (root in ("~+", "~-") or root.startswith(("~+/", "~-/")))
+
+
 def _find_could_hit(args):
     """Could this `find … -delete / -exec rm` remove a protected file? Yes
     unless every name test it carries excludes all of them."""
@@ -1562,8 +1570,13 @@ def _paths_touch_protection(command, cwds, depth):
                 if arg.startswith("-") or arg in ("!", "("):
                     break
                 roots.append(arg)
-            if any("ancestor" in _path_kinds(root, cwds) for root in roots or ["."]) \
-                    and _find_could_hit(args):
+            # A folder that is not a literal path ($PWD, $(pwd), ~+, an unset $D, */, {~,/tmp})
+            # may be one above ~/.claude; with -L / -follow a symlink anywhere below a root can
+            # lead into it (`find -L /tmp/v -name settings.json -delete`, /tmp/v/lnk -> ~/.claude)
+            follows = "-L" in args[:first] or "-follow" in args
+            if _find_could_hit(args) and (
+                    follows or not all(_literal_find_root(root) for root in roots)
+                    or any("ancestor" in _path_kinds(root, cwds) for root in roots or ["."])):
                 return True
         for word, forced in words:
             if any(ch.isspace() for ch in (word.rstrip(" ") if os.name == "nt" else word)):

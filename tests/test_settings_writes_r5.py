@@ -70,7 +70,7 @@ CWDS = ["work", "else"]
 
 def _fill(command, home):
     command = command.replace("SYM", str(home.parent / "v" / "l"))
-    command = re.sub(r"(?<![\w$])D(?=\s|$)", str(home.parent / "d"), command)
+    command = re.sub(r"(?<![\w$-])D(?=\s|$)", str(home.parent / "d"), command)   # not find's -D
     return re.sub(r"(?<![\w$])HOME(?=/|\s|$)", lambda m: str(home), command)
 
 
