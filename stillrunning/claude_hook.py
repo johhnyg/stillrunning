@@ -140,7 +140,10 @@ _EXEC_END = {";", "\\;", "+"}
 # -t DIR is the target folder. Long ones with a value, as (full name, shortest accepted prefix).
 _CP_VALUE = set("S")
 _INSTALL_VALUE = set("gmoS")
-_CP_LONG = (("--suffix", "--su"),)
+_CP_LONG = (("--suffix", "--su"), ("--sparse", "--sp"), ("--no-preserve", "--no-p"))
+# git subcommands whose -o is not an output file: commit --only, grep --only-matching,
+# ls-files --others, push/fetch/pull/ls-remote --server-option or --push-option, clone --origin
+_GIT_O_NOT_PATH = {"commit", "grep", "ls-files", "push", "fetch", "pull", "ls-remote", "clone"}
 _INSTALL_LONG = (("--suffix", "--su"), ("--group", "--g"), ("--mode", "--m"), ("--owner", "--o"),
                  ("--strip-program", "--strip-"))
 
@@ -725,13 +728,41 @@ def _stdin_writer(cmd):
         # `… | xargs -I{} sort -o {} …`: where the names from stdin land decides
         rest = list(cmd[start + 1:])
         replace = None
-        for at, word in enumerate(cmd[:start]):
-            if word == "-I" and at + 1 < start:
-                replace = cmd[at + 1]
-            elif word.startswith("-I") and len(word) > 2:
-                replace = word[2:]
-            elif word == "-i" or word == "--replace" or word.startswith("--replace="):
-                replace = word.split("=", 1)[1] if "=" in word else "{}"
+        feeder = next((at for at, w in enumerate(cmd[:start]) if _prog_name(w) in ("xargs", "parallel")), None)
+        if feeder is not None and _prog_name(cmd[feeder]) == "xargs":
+            # getopt, letter by letter: `-0I{}` is -0 and -I {}; `-iX` is -i with the value X.
+            # -a -d -E -I -L -n -P -s take a value (attached or the next word); -e -i -l take
+            # only an attached one (`-i` alone means {})
+            at = feeder + 1
+            while at < start:
+                word = cmd[at]
+                if word == "--":
+                    break
+                if word.startswith("--"):
+                    if _long(word, "--replace", "--r"):
+                        replace = word.split("=", 1)[1] if "=" in word else "{}"
+                elif word.startswith("-") and len(word) > 1:
+                    for i, letter in enumerate(word[1:], 1):
+                        attached = word[i + 1:]
+                        if letter in "adEILnPs":
+                            if letter == "I":
+                                replace = attached or (cmd[at + 1] if at + 1 < start else None)
+                            if not attached:
+                                at += 1
+                            break
+                        if letter in "eil":
+                            if letter == "i":
+                                replace = attached or "{}"
+                            break
+                at += 1
+        else:
+            for at, word in enumerate(cmd[:start]):
+                if word == "-I" and at + 1 < start:
+                    replace = cmd[at + 1]
+                elif word.startswith("-I") and len(word) > 2:
+                    replace = word[2:]
+                elif word == "-i" or word == "--replace" or word.startswith("--replace="):
+                    replace = word.split("=", 1)[1] if "=" in word else "{}"
         names = "\x00stdin-names\x00"
         rest = [w.replace(replace, names) for w in rest] if replace else rest + [names]
         out, edits = _read_only_outputs(_prog_name(cmd[start]), rest)
@@ -1390,7 +1421,8 @@ def _paths_touch_protection(command, cwds, depth):
                 for source in sources:
                     name = os.path.basename(source.rstrip("/"))
                     if name and name not in (".", "..") and _path_kinds(
-                            os.path.join(dest, name), cwds) & {"state", "settings", "claude_dir", "pkg"}:
+                            os.path.join(dest, name), cwds) & {"state", "settings", "claude_dir", "pkg",
+                                                               "project_claude"}:
                         return True
         # H: sed's `w FILE` / `W FILE` command and `s///w FILE` flag write FILE
         if program == "sed":
@@ -1418,6 +1450,8 @@ def _paths_touch_protection(command, cwds, depth):
                         at += 1
                 elif arg.startswith("-") and len(arg) > 1:
                     for i, letter in enumerate(arg[1:], 1):
+                        if letter == "i":
+                            break       # -i[SUFFIX]: the rest is the backup suffix (`-i.before`)
                         if letter in "efl":
                             value = arg[i + 1:] or nxt
                             if letter == "e":
@@ -1449,7 +1483,7 @@ def _paths_touch_protection(command, cwds, depth):
                         git_cwds = [_UNKNOWN_CWD]
                     at += 1
                 elif arg in ("-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
-                             "--super-prefix", "--exec-path") and "=" not in arg:
+                             "--super-prefix", "--exec-path", "--attr-source") and "=" not in arg:
                     at += 1
                 at += 1
             subcommand = args[at] if at < len(args) else ""
@@ -1463,14 +1497,15 @@ def _paths_touch_protection(command, cwds, depth):
                     outputs.append(arg.split("=", 1)[1] if "=" in arg else nxt)
                 elif subcommand == "config" and re.match(r"^-f.", arg):
                     outputs.append(arg[2:])                                       # -fPATH
-                elif subcommand in ("archive", "format-patch") and arg == "-o":
+                elif subcommand not in _GIT_O_NOT_PATH and arg == "-o":
                     outputs.append(nxt)
-                elif subcommand in ("archive", "format-patch") and re.match(r"^-o.", arg):
+                elif subcommand not in _GIT_O_NOT_PATH and re.match(r"^-o.", arg):
                     outputs.append(arg[2:])
                 elif subcommand == "format-patch" and _long(arg, "--output-directory", "--output-d"):
                     outputs.append(arg.split("=", 1)[1] if "=" in arg else nxt)
-            # `git diff --output F`, `git archive -o F`, `git config -f F …`, `git -C D … F`;
-            # -f / -o are paths only for those subcommands (`git add -f F` forces, `commit -o` = --only)
+            # `git diff --output F`, `git archive -o F`, `git index-pack -o F`, `git config -f F …`,
+            # `git -C D … F`; -f is a path only for config (`git add -f F` forces), -o for every
+            # subcommand but those where it is something else (`commit -o` = --only, `push -o` = an option)
             if any(_path_kinds(o, git_cwds) & {"state", "settings", "claude_dir", "pkg"} for o in outputs):
                 return True
             verbs = [a for a in plain[:4] if a in _GIT_FILE_REWRITES]
@@ -1510,9 +1545,20 @@ def _paths_touch_protection(command, cwds, depth):
         # `find ~ -name settings.json -exec yq -i …`, `find ~ -name settings.json | xargs yq -i`:
         # from a folder above ~/.claude, when what it finds is changed by itself or down the pipe
         if program == "find" and (_stdin_writer(cmd) or (by_stdin and any(
-                c.op == "|" for c in commands[number + 1:number + 2]))):
+                _is_pipe(c.op) for c in commands[number + 1:number + 2]))):
+            # find's start options come before the folders it searches: -H -L -P -O<n>, -D <opts>
+            first = 0
+            while first < len(args):
+                if args[first] in ("-H", "-L", "-P") or re.match(r"^-O\d*$", args[first]):
+                    first += 1
+                elif args[first] == "-D":
+                    first += 2
+                else:
+                    if args[first] == "--":
+                        first += 1
+                    break
             roots = []
-            for arg in args:
+            for arg in args[first:]:
                 if arg.startswith("-") or arg in ("!", "("):
                     break
                 roots.append(arg)

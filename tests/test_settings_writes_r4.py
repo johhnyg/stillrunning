@@ -61,6 +61,8 @@ READS = [
     # xargs read-only uses with a replace string
     "echo " + S + " | xargs -0I{} cat {}", "echo " + S + " | xargs -iX cat X",
     "echo " + S + " | xargs -i cat {}", "echo " + S + " | xargs -rI{} grep a {}",
+    # the word xargs as an operand, not the program (no crash, a plain read)
+    "cat xargs " + S, "sort xargs -o /tmp/q",
     # git -o that is not an output path
     "git commit -o .claude/settings.json -m x", "git grep -o pattern " + S, "git ls-files -o",
     "git push -o ci.skip origin main", "git clone -o upstream /tmp/repo /tmp/copy",
