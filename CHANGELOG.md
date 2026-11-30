@@ -237,14 +237,20 @@ including known-malicious ones, instead of blocking them.
     (`-exec yq -i {} \;`, `-exec sort -o F {} \;`, `-exec uniq {} F \;`), also
     in an `-exec` that directly follows another one
     (`-exec cat {} \; -exec yq -i {} \;`, see the known limits for the other
-    forms); when the names it looks for can be a settings file, from a
-    folder above `~/.claude` (a literal path, after find's start options too:
-    `-H`, `-L`, `-P`, `-O3`, `-D opts`, `--`), from any folder that is not a
-    literal path (`$PWD`, `$(pwd)`, `~+`, a variable, a glob such as `*/`,
-    braces), and from any folder at all with `-L` or `-follow`, which can walk
-    through a symlink into `~/.claude` (`find ~ -name settings.json -exec yq
-    -i . {} \;`, `find -L $PWD -name settings.json -delete`,
-    `find -L /tmp/v -name '*.json' -delete`);
+    forms); when the names it looks for can be a settings file: from a
+    literal folder above `~/.claude`; from the current folder whenever a
+    start option comes first (`-H`, `-L`, `-P`, `-O3`, `-D opts`, `--`), as
+    before, so `find -P X …` run from `~` asks whatever X is; from a literal
+    folder that holds a project's `.claude/settings.json`, or is that
+    `.claude` folder (`find -P proj …` from `~`, `find ~/proj …`,
+    `find proj/.claude …`); from any folder that is not a literal path
+    (`$PWD`, `$(pwd)`, `~+`, a variable, a glob such as `*/`, a brace list
+    with `,` or `..`, also one holding a quoted brace: `{~,'{'}`); and from
+    any folder at all with `-L` or `-follow`, which can walk through a
+    symlink into `~/.claude` (`find ~ -name settings.json -exec yq -i . {}
+    \;`, `find -L $PWD -name settings.json -delete`,
+    `find -L /tmp/v -name '*.json' -delete`). See the known limits for the
+    find spellings this does not read;
   - `xargs` handing names to a read-only program that writes:
     `… | xargs yq -i`; one name appended after the program's own words
     (`… | xargs uniq /tmp/x`, `… | xargs sort /tmp/x -o`); the name at the
@@ -311,7 +317,18 @@ including known-malicious ones, instead of blocking them.
     (`-exec cat {} \; ! -name y -exec yq -i {} \;`); a second `-exec` when
     find is not among the command's first three words (`sudo -u root find`,
     `nice -n 5 find`, `A=1 B=2 C=3 find`); a `+` that is not right after `{}`
-    (`-exec sort + -o {} {} \;`);
+    (`-exec sort + -o {} {} \;`); escaped or quoted parentheses, which split
+    the command (`find ~ \( -name settings.json \) -delete`, also with `.` or
+    `$PWD` from `~`, `-L` or `-follow` around them; `find ~/.claude \( … \)`
+    asks); `-o`, which defeats the name test (`find ~ -name nothing -o
+    -delete` deletes all of `~`); folders given by `-files0-from`
+    (`printf '%s\0' ~ | find -files0-from - …`); a folder set by another
+    program or an unknown `cd` (`env -C ~ find . …`, `cd $UNSET && find .
+    …`); and the current folder inside a project (`find . -name '*.json'
+    -delete`, `find -P . -name settings.json -delete` run in a project whose
+    `.claude` holds a settings file);
+  - sed: the GNU `e` command (`sed '1e rm F' X`) and a script read from a
+    file (`sed -f script X` with `w F` inside it);
   - copying a folder's contents rather than the folder: `rsync -a /tmp/d/ ~/`,
     `cp -a /tmp/d/. ~/`, `cp -rT /tmp/d ~/` with a `.claude` inside `d`; and
     `tar -C ~ -x`, `unzip -d ~`;

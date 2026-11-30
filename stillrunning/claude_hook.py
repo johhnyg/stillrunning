@@ -666,8 +666,9 @@ def _protected_names():
 def _literal_find_root(root):
     """Is this find search folder a literal path the hook can place? Not when the shell or find
     decides it at run time: a variable or substitution, a backtick, a glob, braces, ~+ / ~-, empty."""
-    if not root or re.search(r"[$`*?\[\]]", root) or re.search(r"\{[^{}]*(,|\.\.)[^{}]*\}", root):
-        return False        # (braces only when bash expands them: `{~,/tmp}`, `{1..3}`; `{d}` is a name)
+    if not root or re.search(r"[$`*?\[\]]", root) or ("{" in root and ("," in root or ".." in root)):
+        return False        # braces bash may expand: `{~,/tmp}`, `{1..3}`, `{~,'{'}` (the quoting is gone
+                            # here, so a brace inside the list); a plain `{d}` is a name
     return not (root in ("~+", "~-") or root.startswith(("~+/", "~-/")))
 
 
@@ -1574,9 +1575,19 @@ def _paths_touch_protection(command, cwds, depth):
             # may be one above ~/.claude; with -L / -follow a symlink anywhere below a root can
             # lead into it (`find -L /tmp/v -name settings.json -delete`, /tmp/v/lnk -> ~/.claude)
             follows = "-L" in args[:first] or "-follow" in args
+            # Main as the floor: with a start option (`find -P X …`) main judged the current folder,
+            # so it is judged here too, whatever X is
+            judged = roots + ["."] if first > 0 or not roots else roots
             if _find_could_hit(args) and (
                     follows or not all(_literal_find_root(root) for root in roots)
-                    or any("ancestor" in _path_kinds(root, cwds) for root in roots or ["."])):
+                    or any("ancestor" in _path_kinds(root, cwds) for root in judged)
+                    # a folder holding a project's .claude/settings.json, or that .claude folder
+                    # (`find -P proj …` from ~, `find ~/proj …`); the current folder itself is not
+                    # judged this way (a known limit: `find . …` inside a project)
+                    or any(root not in (".", "./") and (
+                        _project_settings_under(os.path.expanduser(root), cwds)
+                        or "project_claude" in _path_kinds(root, cwds))
+                        for root in roots)):
                 return True
         for word, forced in words:
             if any(ch.isspace() for ch in (word.rstrip(" ") if os.name == "nt" else word)):
