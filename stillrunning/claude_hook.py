@@ -1291,7 +1291,11 @@ def _rejoin_find(commands):
     """`find … -exec cat {} \\; -exec yq -i . {} \\;`: the tokenizer ends a command at the escaped
     `;` that closes an -exec, so the rest became a command of its own starting with `-exec`. A
     shell command cannot start with an option word, so a piece that does, right after a `;`
-    following a find, is glued back on (with the `;` that ended the -exec)."""
+    following a find, is glued back on (with the `;` that ended the -exec).
+    The pieces are copied (the caller judges the unglued list too, as main did), and the glued
+    command keeps what the shell does around each piece: its writes, its here-string and `< file`
+    (the last one wins, as in the shell) and how many heredoc bodies its pieces own, so the bodies
+    stay aligned with the commands they belong to."""
     out = []
     for cmd in commands:
         prev = out[-1] if out else None
@@ -1300,9 +1304,27 @@ def _rejoin_find(commands):
             prev.append(";")
             prev.extend(cmd)
             prev.writes.extend(cmd.writes)
+            prev.heredocs = _heredoc_count(prev) + _heredoc_count(cmd)
+            prev.has_heredoc = prev.has_heredoc or cmd.has_heredoc
+            prev.here = cmd.here if cmd.here is not None else prev.here
+            prev.stdin_file = cmd.stdin_file or prev.stdin_file
             continue
-        out.append(cmd)
+        out.append(_copy_cmd(cmd))
     return out
+
+
+def _copy_cmd(cmd):
+    new = _Cmd()
+    new.extend(cmd)
+    new.op, new.here, new.stdin_file = cmd.op, cmd.here, cmd.stdin_file
+    new.has_heredoc, new.heredocs, new.writes = cmd.has_heredoc, cmd.heredocs, list(cmd.writes)
+    return new
+
+
+def _heredoc_count(cmd):
+    """How many heredoc bodies belong to this command: one per piece that has one (as main popped
+    them), summed over the pieces _rejoin_find glued into it."""
+    return cmd.heredocs if cmd.heredocs is not None else int(cmd.has_heredoc)
 
 
 def _paths_touch_protection(command, cwds, depth):
@@ -1321,12 +1343,24 @@ def _paths_touch_protection(command, cwds, depth):
     commands = _simple_commands(_tokenize(command))
     if _own_fail_closed(command, inner, commands, depth):
         return True
-    commands = _rejoin_find(commands)
+    # Main as the floor for the re-gluing: the command is judged glued (`find … \; -exec yq -i {} \;`)
+    # AND as main judged it, piece by piece; either one asking wins. (Glued alone, a tail's name
+    # test hid the action before it: `find ~ -type f -exec rm {} \; -name nothing`.)
+    glued = _rejoin_find(commands)
+    variants = [glued] if len(glued) == len(commands) else [glued, commands]
+    return any(_judge_simple_commands(variant, list(bodies), cwds, depth, home, sets_switch)
+               for variant in variants)
+
+
+def _judge_simple_commands(commands, bodies, cwds, depth, home, sets_switch):
+    """The per-command part of _paths_touch_protection, for one way of splitting the line."""
     by_stdin = any(_stdin_writer(c) for c in commands)
     fed = _shell_fed(commands)
     cwds = list(cwds)
     for number, cmd in enumerate(commands):
-        body = bodies.pop(0) if cmd.has_heredoc and bodies else None
+        body = None
+        for _ in range(_heredoc_count(cmd)):        # every body of a glued piece, the last one as stdin
+            body = bodies.pop(0) if bodies else body
         start = _program_index(cmd)
         program = _prog_name(cmd[start]) if start < len(cmd) else ""
         if os.name == "nt" and program in _WIN_SHELLS and _win_shell_touches(cmd[start + 1:], cwds):
@@ -2628,6 +2662,7 @@ class _Cmd(list):
         self.here = None        # <<< word
         self.stdin_file = None  # < file
         self.has_heredoc = False
+        self.heredocs = None    # set by _rejoin_find: heredoc bodies of the pieces glued into it
         self.writes = []        # > file, >> file, &> file
 
 

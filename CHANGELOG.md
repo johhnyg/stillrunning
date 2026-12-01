@@ -237,7 +237,12 @@ including known-malicious ones, instead of blocking them.
     (`-exec yq -i {} \;`, `-exec sort -o F {} \;`, `-exec uniq {} F \;`), also
     in an `-exec` that directly follows another one
     (`-exec cat {} \; -exec yq -i {} \;`, see the known limits for the other
-    forms); when the names it looks for can be a settings file: from a
+    forms). A find whose `-exec … \;` was glued back together is judged both
+    glued and piece by piece, as before, so a test after the action
+    (`find ~ -type f -exec rm {} \; -name nothing`: find runs `rm` first)
+    still asks, and heredoc bodies after it stay with their own commands
+    (`find … \; -print <<'A' … bash <<'B' rm … B` judges B). It asks when the
+    names it looks for can be a settings file: from a
     literal folder above `~/.claude`; from the current folder whenever a
     start option comes first (`-H`, `-L`, `-P`, `-O3`, `-D opts`, `--`), as
     before, so `find -P X …` run from `~` asks whatever X is; from a literal
@@ -326,7 +331,14 @@ including known-malicious ones, instead of blocking them.
     program or an unknown `cd` (`env -C ~ find . …`, `cd $UNSET && find .
     …`); and the current folder inside a project (`find . -name '*.json'
     -delete`, `find -P . -name settings.json -delete` run in a project whose
-    `.claude` holds a settings file);
+    `.claude` holds a settings file); a name test after the action where
+    nothing was split (`find ~ -delete -name nothing`, `-exec rm {} + -name
+    nothing`, `-print0 -name nothing | xargs -0 rm`); a shell or interpreter
+    run by `-exec` that reads find's stdin (`find X -exec bash \; <<'B' rm F
+    B`, also a here-string, `sh`, `bash -s`, `python3 -`); a heredoc on a
+    glued `-exec cat {} \;` piece followed by a shell heredoc; and writes
+    inside `-exec` that the rules above do not read
+    (`-exec python3 -c "open('F','w')" \;`, `-exec cp -r /tmp/d/.claude ~/ \;`);
   - sed: the GNU `e` command (`sed '1e rm F' X`) and a script read from a
     file (`sed -f script X` with `w F` inside it);
   - copying a folder's contents rather than the folder: `rsync -a /tmp/d/ ~/`,
