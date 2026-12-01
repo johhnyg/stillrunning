@@ -241,7 +241,8 @@ including known-malicious ones, instead of blocking them.
     glued and piece by piece, as before, so a test after the action
     (`find ~ -type f -exec rm {} \; -name nothing`: find runs `rm` first)
     still asks, and heredoc bodies after it stay with their own commands
-    (`find … \; -print <<'A' … bash <<'B' rm … B` judges B). It asks when the
+    (`find … \; -print <<'A' … bash <<'B' rm … B` judges B) as long as each
+    line holds one heredoc (see the known limits). It asks when the
     names it looks for can be a settings file: from a
     literal folder above `~/.claude`; from the current folder whenever a
     start option comes first (`-H`, `-L`, `-P`, `-O3`, `-D opts`, `--`), as
@@ -335,8 +336,13 @@ including known-malicious ones, instead of blocking them.
     nothing was split (`find ~ -delete -name nothing`, `-exec rm {} + -name
     nothing`, `-print0 -name nothing | xargs -0 rm`); a shell or interpreter
     run by `-exec` that reads find's stdin (`find X -exec bash \; <<'B' rm F
-    B`, also a here-string, `sh`, `bash -s`, `python3 -`); a heredoc on a
-    glued `-exec cat {} \;` piece followed by a shell heredoc; and writes
+    B`, also a here-string, `sh`, `bash -s`, `python3 -`, and in a glued find
+    with a here-string or `< file`: `find X -exec true {} \; -exec bash \;
+    <<< 'rm F'`); a heredoc on a glued `-exec cat {} \;` piece followed by a
+    shell heredoc; several heredocs on one line (only the first body on a
+    line is read in order, so a later shell heredoc's body can go unjudged:
+    `find X <<'A' -exec true {} \; -print <<'C'` … then `bash <<'B'`, or
+    `cat <<'A' > /dev/null; cat <<'C'` on one line); and writes
     inside `-exec` that the rules above do not read
     (`-exec python3 -c "open('F','w')" \;`, `-exec cp -r /tmp/d/.claude ~/ \;`);
   - sed: the GNU `e` command (`sed '1e rm F' X`) and a script read from a
