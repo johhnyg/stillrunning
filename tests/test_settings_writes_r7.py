@@ -5,7 +5,7 @@
 1B: a heredoc on the glued piece misaligned the later heredoc bodies, so the payload of
     `find … \\; -print <<'A' … bash <<'B' rm … B` was never judged. Fix: the glue carries a heredoc
     count, `here` and `stdin_file`.
-Spellings are review 6's (/root/research/reviews/pr9-round6-run/probe/g7.py, g3.py). Cwds: H = ~,
+Spellings are review 6's (its probes g7 and g3). Cwds: H = ~,
 N = ~/work, P = ~/proj (holds .claude/settings.json), W = a folder outside ~."""
 import pytest
 

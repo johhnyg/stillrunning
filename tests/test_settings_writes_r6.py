@@ -5,7 +5,7 @@
     from ~), or is that .claude folder.
 Floor: with a start option (-H -L -P -O<n> -D opts --) the current folder is judged too, as main did,
 so everything main asked about still asks.
-Spellings are review 5's (/root/research/reviews/pr9-round5-run/REPORT.md). Cwds: H = ~, N = ~/work,
+Spellings are review 5's (its report). Cwds: H = ~, N = ~/work,
 P = ~/proj (holds .claude/settings.json), W = a folder outside ~. Each WRITES entry deletes or rewrites a
 protected file with real GNU find and must ask; each READS entry (review 5 section 5's no-false-ask list)
 must not ask from any of the four folders."""
