@@ -48,9 +48,16 @@ jobs:
           python3 -m build
           python3 -m twine check --strict dist/*
       - name: Test the built wheel
+        # Same command as the "wheel" job in tests.yml, which runs it on every PR, so
+        # a red result here is never the first time anyone sees it. The three
+        # deselected tests are the known-stale ones tests.yml also skips (they assert
+        # exit codes and a version from before v2.9.0); keep the three lists equal.
         run: |
           python3 -m pip install --no-cache-dir dist/*.whl pytest
-          python3 -m pytest -q -x tests -k "not test_s135_" -p no:cacheprovider
+          python3 -m pytest -q -x tests -k "not test_s135_" -p no:cacheprovider \
+            --deselect tests/test_v230_fixes.py::TestScanCommand::test_scan_blocked_package_returns_1 \
+            --deselect tests/test_v230_fixes.py::TestScanCommand::test_scan_nonexistent_package_returns_2 \
+            --deselect tests/test_v250_fixes.py::TestVersionUpdate::test_version_is_250
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: dist
