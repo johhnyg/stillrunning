@@ -50,7 +50,9 @@ asks you before running the command. (The advisory id above is an example.)
 
 **Undo it:** `stillrunning --uninstall-hook-claude-code` puts your Claude Code
 settings file back exactly as it was. Then `pip uninstall stillrunning` if you
-want it gone completely (see "Troubleshooting" for a clean removal).
+want it gone completely (see "Troubleshooting" for a clean removal). Removed in
+the other order, the hook stays registered with protection off: Claude Code
+then shows "stillrunning: protection is off" on every tool call until you remove it.
 
 Without an account you are on the free tier: a limited number of lookups per
 day. After that a listed package is still refused, and every other install

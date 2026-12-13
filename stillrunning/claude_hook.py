@@ -80,6 +80,7 @@ _DYNAMIC_INSTALL = re.compile(
 _FILE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 HOOK_MATCHER = "Bash|Write|Edit|MultiEdit|NotebookEdit"
 _SETTINGS_NAMES = ("settings.json", "settings.local.json")
+LAUNCHER_NAME = "stillrunning_hook.py"     # in ~/.claude/hooks; see hook_command() (BUG-2)
 # Organisation-wide Claude Code settings: the same switch, one level up.
 _MANAGED_SETTINGS = "managed-settings.json"
 # Files a shell reads at start-up. A STILLRUNNING_* switch written into one of
@@ -440,6 +441,9 @@ def _path_kinds(word, cwds):
                         kinds.add("claude_dir")
                     elif any(_comp_match(parts[at + 1], name) for name in _SETTINGS_NAMES):
                         kinds.add("settings")
+                    elif at + 2 < len(parts) and _comp_match(parts[at + 1], "hooks") \
+                            and _comp_match(parts[at + 2], LAUNCHER_NAME):
+                        kinds.add("settings")       # the hook launcher (BUG-2)
     if os.name == "nt":
         candidates += _win_candidates(text, cwds)
         if has_glob:
@@ -448,6 +452,7 @@ def _path_kinds(word, cwds):
         candidates += [_realpath(c) for c in list(candidates)]
     state = _path_comps(_realpath(_state_dir()))
     claude = _path_comps(os.path.join(home, ".claude"))
+    launcher = _path_comps(os.path.join(home, ".claude", "hooks", LAUNCHER_NAME))
     pkg = _path_comps(_realpath(__file__, parent=True))
     for candidate in candidates:
         parts = _path_comps(candidate)
@@ -464,6 +469,12 @@ def _path_kinds(word, cwds):
         if len(parts) >= 2 and _comp_match(parts[-2], ".claude") and any(
                 _comp_match(parts[-1], name) for name in _SETTINGS_NAMES):
             kinds.add("settings")
+        # The hook launcher (BUG-2): settings.json runs it, so it is the hook.
+        rel = _relation(parts, launcher)
+        if rel == "equal":
+            kinds.add("settings")
+        elif rel == "ancestor" and len(parts) > len(claude):
+            kinds.add("ancestor")           # ~/.claude/hooks itself
         # exact name anywhere; a wildcard only inside Claude Code's own
         # system folder (a bare `*` or find's `{}` matches every file name)
         if parts and (parts[-1] == _MANAGED_SETTINGS or (
@@ -5948,9 +5959,70 @@ def _settings_path():
     return os.path.join(_home(), ".claude", "settings.json")
 
 
+# BUG-2: settings.json does not name this file directly. `pip uninstall` removes
+# it, and `python -I -S <missing file>` exits 2, which BLOCKS every tool call in
+# Claude Code. install() writes this launcher outside site-packages and registers
+# `python -I -S <launcher> <this file>`. While this file exists, the launcher runs
+# it unchanged (a crash or timeout still blocks: onFailure). When it is gone, the
+# launcher lets the call through and says, on every call, that protection is off.
+LAUNCHER_SOURCE = '''\
+"""stillrunning: Claude Code hook launcher, written by `stillrunning --hook-claude-code`.
+Runs the installed stillrunning hook. If the stillrunning package has been removed,
+the tool call goes ahead with a notice on every call, instead of blocking Claude Code."""
+import json
+import os
+import runpy
+import sys
+
+
+
+def block(reason):
+    # Exit 2 blocks the tool call, whatever "onFailure" says.
+    sys.stderr.write("stillrunning: " + reason + " - blocked\\n")
+    sys.exit(2)
+
+
+hook = sys.argv[1] if len(sys.argv) > 1 else ""
+if not hook:
+    block("the hook launcher was run without the hook's path")
+try:
+    os.stat(hook)
+    gone = False
+except (FileNotFoundError, NotADirectoryError):
+    gone = True          # the package was removed: the ONLY case that lets calls through
+except OSError as exc:
+    block("the hook (" + hook + ") could not be read (" + type(exc).__name__ + ")")
+if gone:
+    sys.stdout.write(json.dumps({"systemMessage": (
+        "\\U0001F6E1 stillrunning: protection is off. The hook is still registered, but the "
+        "stillrunning package it runs is gone (" + (hook or "no path") + "), so nothing is "
+        "checked. To remove the hook: pip install stillrunning, then run "
+        "stillrunning --uninstall-hook-claude-code (or delete the stillrunning entry under "
+        "hooks > PreToolUse in ~/.claude/settings.json). To protect again: pip install "
+        "stillrunning, then stillrunning --hook-claude-code.")}) + "\\n")
+    sys.exit(0)
+if not os.path.isfile(hook):
+    block("the hook (" + hook + ") is not a file")
+sys.argv = [hook]
+try:
+    runpy.run_path(hook, run_name="__main__")
+except SystemExit:
+    raise
+except BaseException as exc:     # the hook failed to load: never let the call through
+    block("the hook failed to start (" + type(exc).__name__ + ")")
+'''
+
+
+def launcher_path():
+    # Beside settings.json, not in ~/.stillrunning: deleting stillrunning's data
+    # folder must not leave Claude Code with a registered hook that cannot start.
+    return os.path.join(_home(), ".claude", "hooks", LAUNCHER_NAME)
+
+
 def hook_command():
     import shlex
-    return f"{shlex.quote(sys.executable)} -I -S {shlex.quote(os.path.abspath(__file__))}"
+    return (f"{shlex.quote(sys.executable)} -I -S {shlex.quote(launcher_path())} "
+            f"{shlex.quote(os.path.abspath(__file__))}")
 
 
 def statusline_command():
@@ -6203,6 +6275,7 @@ def install(statusline=False, panel=True):
         original = None
     if existed:
         messages.append(f"Backup: {_backup(path)}")
+    _atomic_write(launcher_path(), LAUNCHER_SOURCE)     # before settings.json names it
     hooks = data.setdefault("hooks", {})
     groups = _strip_ours(hooks.get("PreToolUse", []))
     groups.append({"matcher": HOOK_MATCHER, "hooks": [
@@ -6233,6 +6306,7 @@ def uninstall():
     # Nothing else changed the file since install → put it back byte for byte.
     if existed and _restore_exact(path, _load_receipt(path)):
         _forget_receipt()
+        _remove_launcher()
         _clean_legacy_hooks_json(messages)
         messages.insert(0, "Claude Code hook removed. settings.json is exactly as it was "
                            "before stillrunning was installed.")
@@ -6258,10 +6332,20 @@ def uninstall():
         if changed:
             messages.append(f"Backup: {_backup(path)}")
             _atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    _remove_launcher()
     _clean_legacy_hooks_json(messages)
     messages.insert(0, "Claude Code hook removed." if changed
                     else "No stillrunning hook found in settings.json.")
     return messages
+
+
+def _remove_launcher():
+    """Only after settings.json no longer names it: a registered launcher that
+    is missing would block every tool call again (BUG-2)."""
+    try:
+        os.remove(launcher_path())
+    except FileNotFoundError:  # lint: allowed-silent(never installed, or already removed)
+        pass
 
 
 def verify_install():
@@ -6301,11 +6385,13 @@ def verify_install():
     except ValueError:
         return "not_verified", "registered, but the hook command could not be parsed"
     interpreter = parts[0] if parts else ""
-    script = next((p for p in parts if p.endswith("claude_hook.py")), "")
+    # Since BUG-2 the command is `python -I -S <launcher> <real hook>`: both must exist.
+    scripts = [p for p in parts if p.endswith(("claude_hook.py", LAUNCHER_NAME))] or [""]
     if not (os.path.isfile(interpreter) and os.access(interpreter, os.X_OK)):
         return "off", f"registered, but its Python ({interpreter}) no longer exists"
-    if not (os.path.isfile(script) and os.access(script, os.R_OK)):
-        return "off", f"registered, but the hook script ({script}) no longer exists"
+    for script in scripts:
+        if not (os.path.isfile(script) and os.access(script, os.R_OK)):
+            return "off", f"registered, but the hook script ({script}) no longer exists"
     return "on", "registered in ~/.claude/settings.json; hook script found"
 
 
