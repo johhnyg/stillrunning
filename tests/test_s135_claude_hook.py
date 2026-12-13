@@ -488,6 +488,7 @@ def test_non_install_commands_pass_silently_with_no_network_or_files(hook, home,
     assert not (home / ".stillrunning").exists()
 
 
+@pytest.mark.network   # reaches api.osv.dev (osv.py opens URLs itself, past the urlopen stub)
 def test_allow_output_shows_the_user_a_line_but_makes_no_permission_decision(hook):
     code, out = hook(event("pip install requests"))
     assert code == 0 and list(out) == ["systemMessage"]
@@ -566,6 +567,7 @@ def test_hook_file_runs_standalone_in_isolated_mode(home):
 
 
 # ── counters and decisions log ───────────────────────────────────────────
+@pytest.mark.network   # reaches api.osv.dev (osv.py opens URLs itself, past the urlopen stub)
 def test_counters_and_decision_log(hook, home):
     hook(event("pip install requests reqeusts"))
     hook(event("pip install flask"))
@@ -773,6 +775,7 @@ def test_shield_report_fits_80_columns_without_colour(hook, home):
     assert len({len(line) for line in box}) == 1
 
 
+@pytest.mark.network   # reaches api.osv.dev (osv.py opens URLs itself, past the urlopen stub)
 def test_shield_json_shape_is_stable(hook, home, capsys):
     _sample_day(hook)
     capsys.readouterr()

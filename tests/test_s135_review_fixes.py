@@ -134,6 +134,7 @@ def test_equivalent_spelling_of_a_listed_version_is_denied(monkeypatch, pin):
     assert ch.decide(f"pip install axios=={pin}", env={})["action"] == "deny"
 
 
+@pytest.mark.network   # reaches api.osv.dev (osv.py opens URLs itself, past the urlopen stub)
 def test_unpinned_with_no_flags_still_resolves_the_latest(monkeypatch):
     _stub_engine(monkeypatch, {"1.14.1": "blocked"}, latest="1.15.0")
     decision = ch.decide("pip install axios", env={})
@@ -373,6 +374,7 @@ def test_override_of_a_locally_listed_package_asks_offline(home):
     assert outcome["status"] == "override_blocked"
 
 
+@pytest.mark.network   # reaches api.osv.dev (osv.py opens URLs itself, past the urlopen stub)
 def test_override_still_allows_an_unlisted_package(home, monkeypatch):
     _overrides(home, allow=["corp-internal"])
     # the server answered "not listed" (without vouching for its list's age)

@@ -3,8 +3,9 @@
 # the official python:<version>-slim image, as the support claims were
 # verified locally (2026-11-20). Windows and macOS: Python 3.12 on GitHub's
 # own runners (added 2026-11-21). Nothing is published from here.
-# Not hermetic: some hook tests (test_s135_*) probe live package registries,
-# so a network problem on the runner can turn a run red without a code change.
+# Not hermetic: the tests marked "network" reach api.osv.dev, so a network
+# problem on the runner can turn the test job red without a code change. The
+# "wheel" job (and release.yml) skips them with -m "not network".
 # Actions are pinned to full commit SHAs (tag in the comment).
 name: tests
 
@@ -51,14 +52,9 @@ jobs:
           python -c "import sys, platform, stillrunning; print(sys.version.split()[0], platform.system(), stillrunning.__file__)"
           stillrunning --version
       - name: Run the tests
-        # Three tests fail on main and are tracked separately; they are
-        # skipped here so a red run always means something new broke.
-        # The same three are skipped in the "wheel" job below and in release.yml.
+        # Every test runs here, the "network" ones included (they reach api.osv.dev).
         run: >
           python -m pytest -q -p no:cacheprovider -rxs tests/
-          --deselect tests/test_v230_fixes.py::TestScanCommand::test_scan_blocked_package_returns_1
-          --deselect tests/test_v230_fixes.py::TestScanCommand::test_scan_nonexistent_package_returns_2
-          --deselect tests/test_v250_fixes.py::TestVersionUpdate::test_version_is_250
 
   wheel:
     # Exactly what release.yml's "Build and check" job does before a PyPI upload,
@@ -80,10 +76,10 @@ jobs:
           python3 -m build
           python3 -m twine check --strict dist/*
       - name: Test the built wheel
-        # Keep this command (and its environment: none) equal to release.yml's.
+        # Keep this command equal to release.yml's. -P keeps the source folder off
+        # sys.path, so the tests import the installed wheel; STILLRUNNING_TEST_INSTALLED=1
+        # makes conftest stop the run if they do not. "network" tests are left to the
+        # test job above, so a release never depends on api.osv.dev answering.
         run: |
           python3 -m pip install --no-cache-dir dist/*.whl pytest
-          python3 -m pytest -q -x tests -k "not test_s135_" -p no:cacheprovider \
-            --deselect tests/test_v230_fixes.py::TestScanCommand::test_scan_blocked_package_returns_1 \
-            --deselect tests/test_v230_fixes.py::TestScanCommand::test_scan_nonexistent_package_returns_2 \
-            --deselect tests/test_v250_fixes.py::TestVersionUpdate::test_version_is_250
+          STILLRUNNING_TEST_INSTALLED=1 python3 -P -m pytest -q -x tests -m "not network" -p no:cacheprovider
