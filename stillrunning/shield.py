@@ -13,7 +13,8 @@ are only ever added, never renamed or removed):
       "today": {"checked": int, "blocked": int, "needs_approval": int} | null,
       "week":  {"checked": int, "blocked": int, "needs_approval": int,
                 "days_with_data": int} | null,
-      "blocklist": {"size": int | null, "age_hours": float | null},
+      "blocklist": {"size": int | null, "age_hours": float | null,
+                    "checked_hours": float | null},
       "decisions": [            # newest first
         {"v": 1, "ts": <unix seconds>,
          "verdict": "no_known_threat" | "blocked" | "needs_approval" | "override" | "note",
@@ -30,6 +31,11 @@ are only ever added, never renamed or removed):
 The text report adds one line on known vulnerabilities (`stillrunning cve`).
 
 `today` and `week` are null — not zeros — when nothing has been recorded.
+
+`blocklist.checked_hours` is how long ago the hook last heard the server say
+how old its list is (it hears that only on a package lookup). `age_hours` is
+the list's age, and is null once `checked_hours` is over 24: the age is then
+unknown (the list itself may well be current).
 """
 import json
 import os
@@ -40,6 +46,8 @@ import time
 from . import claude_hook
 
 WIDTH = 80
+# Same rule as statusline.LIST_AGE_KNOWN_S and the panel's AGE_KNOWN_HOURS.
+LIST_AGE_KNOWN_HOURS = 24
 MARK = {"no_known_threat": ("✓", "32"), "blocked": ("✗", "1;31"),
         "needs_approval": ("⚠", "33"), "override": ("·", "2"), "note": ("·", "2")}
 
@@ -79,7 +87,7 @@ def collect(now=None, limit=8):
     decisions = _read_decisions(claude_hook.decisions_path(), limit)
     has_data = bool(stats and isinstance(stats.get("days"), dict) and stats["days"]) or bool(decisions)
     today = week = None
-    blocklist = {"size": None, "age_hours": None}
+    blocklist = {"size": None, "age_hours": None, "checked_hours": None}
     if has_data and stats:
         days = stats.get("days") if isinstance(stats.get("days"), dict) else {}
 
@@ -100,8 +108,12 @@ def collect(now=None, limit=8):
         if isinstance(size, int) and not isinstance(size, bool) and size > 0:
             blocklist["size"] = size
         age, seen = stats.get("feed_age_h"), stats.get("feed_seen_ts")
-        if isinstance(age, (int, float)) and isinstance(seen, (int, float)):
-            blocklist["age_hours"] = round(float(age) + max(0.0, now - seen) / 3600, 1)
+        if isinstance(age, (int, float)) and isinstance(seen, (int, float)) \
+                and not isinstance(age, bool) and not isinstance(seen, bool):
+            since = max(0.0, now - seen) / 3600
+            blocklist["checked_hours"] = round(since, 1)
+            if since <= LIST_AGE_KNOWN_HOURS:
+                blocklist["age_hours"] = round(float(age) + since, 1)
     elif has_data:
         today = week = None
     text = " ".join([r.get("subject") or "" for r in decisions]
@@ -177,8 +189,12 @@ def render(data, color=False, width=WIDTH):
             out.append(row(f"{label:<14}{block['checked']:>10}{block['blocked']:>10}"
                            f"{block['needs_approval']:>17}"))
     size, age = data["blocklist"]["size"], data["blocklist"]["age_hours"]
+    checked = data["blocklist"].get("checked_hours")
     size_text = f"{size:,} packages reported as malicious" if size else "size not reported yet"
-    if age is None:
+    if age is None and checked is not None:
+        days = int(checked // 24)
+        age_text = f"age unknown, last checked {days} day{'s' if days != 1 else ''} ago"
+    elif age is None:
         age_text = "age not reported yet"
     elif age < 1:
         age_text = "updated within the last hour"

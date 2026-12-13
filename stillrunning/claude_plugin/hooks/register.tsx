@@ -21,6 +21,9 @@ const REFRESH_MS = 5000
 // Without a change in the hook's files, the panel re-reads this often.
 const IDLE_REFRESH_MS = 5 * 60 * 1000
 const STALE_HOURS = 48
+// The hook hears the list's age only on a package lookup. Once that was more than
+// this long ago the age is unknown (same rule as shield.py and statusline.py).
+const AGE_KNOWN_HOURS = 24
 // Known-vulnerability data older than this is not proof of anything.
 const CVE_FRESH_S = 24 * 3600
 const RESCAN_AFTER_S = 12 * 3600
@@ -116,6 +119,7 @@ function problem(text: string): Shield {
     week: null,
     blocklistSize: null,
     blocklistAgeHours: null,
+    blocklistCheckedHours: null,
     decisions: [],
     remembered: [],
   }
@@ -144,6 +148,7 @@ export function parse(stdout: string): Shield {
     week: counts(o.week),
     blocklistSize: num(blocklist.size),
     blocklistAgeHours: num(blocklist.age_hours),
+    blocklistCheckedHours: num(blocklist.checked_hours),
     decisions: (Array.isArray(o.decisions) ? o.decisions : [])
       .map(decision)
       .filter((d): d is Decision => d !== null)
@@ -694,7 +699,11 @@ function ago(ts: number): string {
   return `${Math.round(min / 1440)} days ago`
 }
 
-function age(hours: number | null): string {
+function age(hours: number | null, checked: number | null = null): string {
+  if (hours === null && checked !== null && checked > AGE_KNOWN_HOURS) {
+    const days = Math.floor(checked / 24)
+    return `age unknown, last checked ${days} day${days === 1 ? '' : 's'} ago`
+  }
   if (hours === null) return 'age unknown'
   if (hours < 1) return 'updated under an hour ago'
   if (hours < 48) return `updated about ${Math.round(hours)}h ago`
@@ -854,6 +863,11 @@ export const register: Register = on => {
     const hookOn = g ? g.state === 'on' : s.hook === 'active'
     const stale =
       s.blocklistAgeHours !== null && s.blocklistAgeHours > STALE_HOURS
+    // Not stale, just not asked lately: amber, with an honest line (below).
+    const unknownAge =
+      s.blocklistAgeHours === null &&
+      s.blocklistCheckedHours !== null &&
+      s.blocklistCheckedHours > AGE_KNOWN_HOURS
     const rows = e.viewport?.rows ?? 30
     const scan = g?.scan ?? null
     const findings = scan?.findings ?? []
@@ -946,10 +960,10 @@ export const register: Register = on => {
           </Text>
           {line('Last 7 days', s.week)}
           <Text wrap="wrap">Claude Code hook: {hookOn ? 'on' : 'off'}</Text>
-          <Text wrap="wrap" color={stale ? 'yellow' : undefined}>
+          <Text wrap="wrap" color={stale || unknownAge ? 'yellow' : undefined}>
             {s.blocklistSize === null
               ? 'Threat list: not downloaded yet'
-              : `Threat list: ${s.blocklistSize.toLocaleString('en-US')} packages reported as malicious, ${age(s.blocklistAgeHours)}`}
+              : `Threat list: ${s.blocklistSize.toLocaleString('en-US')} packages reported as malicious, ${age(s.blocklistAgeHours, s.blocklistCheckedHours)}`}
           </Text>
           <Text> </Text>
           <Text bold>Scan of this project and machine</Text>
@@ -1153,6 +1167,12 @@ export const register: Register = on => {
         {stale && (
           <Text color="yellow" wrap="wrap">
             ⚠ The threat list was last {age(s.blocklistAgeHours)}: newer threats may be missing.
+          </Text>
+        )}
+        {unknownAge && (
+          <Text color="yellow" wrap="wrap">
+            ⚠ Threat list {age(null, s.blocklistCheckedHours)}: this machine hears the list's
+            age only when a package is checked. Each check asks the server live.
           </Text>
         )}
         {rule}

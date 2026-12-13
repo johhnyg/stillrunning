@@ -11,7 +11,10 @@ Labels are the same ones the side panel uses, and the scope is always
     couldn't check    could not be verified; a person decided   amber
     blocked           on the blocklist                          red
 When the list was updated is the proof the shield is live, so it comes
-right after the name and is never dropped when space is short.
+right after the name and is never dropped when space is short. The hook
+learns the list's age only when it looks a package up; when that was more
+than a day ago the age is not known and the line says when it last asked:
+    list age unknown, checked 9d ago                amber
 
 Then one segment for known vulnerabilities (CVE monitoring), read from
 ~/.stillrunning/cve_state.json (written by `stillrunning cve --refresh`;
@@ -33,6 +36,9 @@ import time
 
 SHIELD = "\U0001F6E1"
 FALLBACK = f"{SHIELD} stillrunning · on guard · no installs checked yet"
+# The list's age is shown only while the server's last word on it is at most this
+# old; after that the age is unknown (shield.py and the panel use the same rule).
+LIST_AGE_KNOWN_S = 86400
 
 
 def _age(seconds):
@@ -221,9 +227,16 @@ def render(path=None, now=None, color=None, width=None, cve_path=None, cwd=None)
         return _piece(text, code, color)
 
     if isinstance(feed_age, (int, float)) and not isinstance(feed_age, bool) and feed_seen:
-        seconds = float(feed_age) * 3600 + max(0.0, now - feed_seen)
-        fresh = piece("list updated " + ("<1h ago" if seconds < 3600 else _age(seconds)),
-                      "33" if seconds > 86400 else "")
+        since = max(0.0, now - feed_seen)
+        if since > LIST_AGE_KNOWN_S:
+            # The server last said how old its list is more than a day ago (the hook
+            # only hears it on a package lookup), so today's age is not known; the
+            # list itself may well be current. Say when this machine last asked.
+            fresh = piece("list age unknown, checked " + _age(since), "33")
+        else:
+            seconds = float(feed_age) * 3600 + since
+            fresh = piece("list updated " + ("<1h ago" if seconds < 3600 else _age(seconds)),
+                          "33" if seconds > 86400 else "")
     else:
         fresh = piece("list age unknown", "33")
     head = piece(f"{SHIELD} stillrunning", "1;31" if blocked else ("33" if unverified else "32"))

@@ -7,6 +7,25 @@
 > installer is not tested. SIEM, SSO and compliance were tier flags only,
 > never built.
 
+## Unreleased (not published)
+
+### The threat list's age is no longer guessed after a day without a lookup (2026-12-13)
+
+Display only; nothing checked or blocked changes.
+
+- The hook learns how old the server's threat list is only when it looks a
+  package up. The panel, the status line and `stillrunning shield` added the
+  time since then to that age, so after 10 days without an install the panel
+  said the list was "updated about 10 days ago" while the server's list was
+  hours old (it updates daily).
+- Now, once the hook last heard more than 24 h ago, all three say the age is
+  unknown and when this machine last checked, in amber: status line
+  "list age unknown, checked 9d ago"; panel and `stillrunning shield`
+  "age unknown, last checked 9 days ago". Within 24 h nothing changes.
+- `stillrunning shield --json`: new field `blocklist.checked_hours`;
+  `blocklist.age_hours` is null once that is over 24 (schema 1, fields only
+  added).
+
 ## 2.15.0 — December 13, 2026
 
 Seven batches since 2.14.3, newest first below. Four change behaviour: the
