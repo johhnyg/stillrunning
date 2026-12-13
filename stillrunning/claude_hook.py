@@ -4875,21 +4875,29 @@ def cve_check_enabled():
     return os.environ.get(CVE_CHECK_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
 
 
-def cve_finding(pkg):
+def cve_answer(pkg):
+    """cve_lookup(pkg), where a crash is "could not run", never a pass."""
+    try:
+        return cve_lookup(pkg)
+    except Exception as exc:
+        _warn(f"vulnerability check for {pkg.get('name')} crashed ({type(exc).__name__})")
+        return {"status": "failed", "why": "error"}
+
+
+def cve_finding(pkg, cve=None):
     """The vulnerability check for `stillrunning scan` and the pip wrapper
     (BUG-48), with the same rules as decide(). → None when nothing is to be said
     (nothing found, or the check is switched off), else (kind, text):
       "held"       — a critical (or unknown-severity) known vulnerability in
                      reach: a person decides; STILLRUNNING_ALLOW_UNVERIFIED does not apply
       "unverified" — the check could not run: approval needed, the opt-out applies
-      "note"       — a non-critical known vulnerability: shown, not held."""
+      "note"       — a non-critical known vulnerability: shown, not held.
+    `cve`: an answer already fetched (cve_lookup's result), to judge instead
+    of asking again — `scan-manifest` fetches its own, under one deadline."""
     if not cve_check_enabled():
         return None
-    try:
-        cve = cve_lookup(pkg)
-    except Exception as exc:    # a crash is "could not run", never a pass
-        _warn(f"vulnerability check for {pkg.get('name')} crashed ({type(exc).__name__})")
-        cve = {"status": "failed", "why": "error"}
+    if cve is None:
+        cve = cve_answer(pkg)
     cve = cve if isinstance(cve, dict) else {}
     name = pkg.get("name")
     vuln_pkg = dict(pkg, version=str(cve.get("resolved_version") or pkg.get("version") or "") or None)

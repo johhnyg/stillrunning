@@ -2650,12 +2650,22 @@ def _split_spec(spec: str, npm: bool = False) -> tuple:
     return _split_spec3(spec, npm=npm)[:2]
 
 
-def _check_one(ecosystem: str, name: str, version=None, spec=None, uncertain=False) -> tuple:
+def _with_cve(outcome: dict, finding) -> dict:
+    """The vulnerability finding counts only for a package the blocklist let
+    through ("ok", or allowed by the user's own override)."""
+    if finding and outcome.get("status") in ("ok", "override"):
+        return dict(outcome, cve=finding)
+    return outcome
+
+
+def _check_one(ecosystem: str, name: str, version=None, spec=None, uncertain=False,
+               run_cve=True) -> tuple:
     """One package through the same engine the Claude Code hook uses
     (blocklist API, unmetered fallback when the free allowance is used up,
     registry existence, look-alike names, version resolution for entries that
     name specific bad versions). Returns (pkg, outcome); never raises — any
-    crash is "could not check"."""
+    crash is "could not check". run_cve=False leaves out the vulnerability
+    check: `scan-manifest` runs those itself, under one deadline (BUILD-8)."""
     from . import claude_hook as ch
     pkg = {"eco": ecosystem, "name": name.strip().lower(), "version": version,
            "spec": spec, "uncertain": bool(uncertain)}
@@ -2664,8 +2674,8 @@ def _check_one(ecosystem: str, name: str, version=None, spec=None, uncertain=Fal
     # not a pass when it found a critical vulnerability (exit 14: a person
     # decides) or could not run (exit 1).
     from concurrent.futures import ThreadPoolExecutor
-    cve_pool = ThreadPoolExecutor(max_workers=1)
-    cve_future = cve_pool.submit(ch.cve_finding, dict(pkg))
+    cve_pool = ThreadPoolExecutor(max_workers=1) if run_cve else None
+    cve_future = cve_pool.submit(ch.cve_finding, dict(pkg)) if run_cve else None
     try:
         outcome = ch.lookup(pkg, token=ch.resolve_token()[0])
     except Exception as exc:
@@ -2674,7 +2684,7 @@ def _check_one(ecosystem: str, name: str, version=None, spec=None, uncertain=Fal
         outcome = {"status": "unverified", "why": "server"}
     if outcome.get("resolved_version") and not version:
         pkg = dict(pkg, version=str(outcome["resolved_version"]))
-    if outcome.get("status") in ("ok", "override"):
+    if cve_future is not None and outcome.get("status") in ("ok", "override"):
         try:
             finding = cve_future.result()   # bounded by the check's own timeouts
         except Exception as exc:            # a crash is "could not run", never a pass
@@ -2682,12 +2692,12 @@ def _check_one(ecosystem: str, name: str, version=None, spec=None, uncertain=Fal
                   f"({type(exc).__name__})", file=sys.stderr)
             finding = ("unverified", "Known vulnerabilities (OSV.dev): not checked "
                                      "(the check hit an internal error)")
-        if finding:
-            outcome = dict(outcome, cve=finding)
+        outcome = _with_cve(outcome, finding)
     # The check never outlives this call, whatever the lookup said (PR #23: a
     # check left running reached the network after its caller had returned).
     # The CLI waited anyway: Python joins these threads when the process exits.
-    cve_pool.shutdown(wait=True)
+    if cve_pool is not None:
+        cve_pool.shutdown(wait=True)
     return pkg, outcome
 
 
@@ -2826,6 +2836,69 @@ def _exit_after_scan(run) -> None:
 
 
 MAX_MANIFEST_PACKAGES = 400
+# BUILD-8: the vulnerability checks of one manifest run side by side under one
+# deadline. When the first MANIFEST_CVE_BREAKER answers all say OSV.dev could
+# not be reached (or took too long), no more are sent.
+MANIFEST_CVE_DEADLINE_S = 30.0
+MANIFEST_CVE_WORKERS = 8            # as many at once as the Claude Code hook
+MANIFEST_CVE_BREAKER = 8
+
+
+def _manifest_cve_findings(pkgs: list) -> list:
+    """The vulnerability finding (claude_hook.cve_finding) for each package,
+    in order. A check not answered by the deadline, or not sent because OSV.dev
+    is down, is "could not run" — never a pass. Every check has finished when
+    this returns (none outlives it, PR #23); a late answer is not used."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from . import claude_hook as ch
+    if not pkgs or not ch.cve_check_enabled():
+        return [None] * len(pkgs)
+    deadline = time.monotonic() + MANIFEST_CVE_DEADLINE_S
+    answers = [None] * len(pkgs)
+    state = {"started": 0, "answered": 0, "unreachable": 0, "stop": False, "tripped": False}
+    turn = threading.Condition()
+
+    def may_start() -> bool:
+        with turn:
+            while True:
+                if state["stop"] or time.monotonic() >= deadline:
+                    return False
+                if state["answered"] or state["started"] < MANIFEST_CVE_BREAKER:
+                    state["started"] += 1
+                    return True
+                if state["unreachable"] >= MANIFEST_CVE_BREAKER:
+                    state["stop"] = state["tripped"] = True
+                    turn.notify_all()
+                    return False
+                turn.wait(timeout=max(0.01, deadline - time.monotonic()))
+
+    def one(index: int) -> None:
+        if not may_start():
+            return
+        raw = ch.cve_answer(pkgs[index])
+        with turn:
+            if isinstance(raw, dict) and raw.get("status") == "failed" \
+                    and raw.get("why") in ("offline", "timeout") and not raw.get("some"):
+                state["unreachable"] += 1
+            else:
+                state["answered"] += 1
+            if not state["stop"]:
+                answers[index] = raw
+            turn.notify_all()
+
+    pool = ThreadPoolExecutor(max_workers=MANIFEST_CVE_WORKERS)
+    try:
+        wait([pool.submit(one, i) for i in range(len(pkgs))],
+             timeout=max(0.0, deadline - time.monotonic()))
+        with turn:
+            state["stop"] = True            # nothing new starts; late answers are dropped
+            turn.notify_all()
+            got = list(answers)
+            why = "offline" if state["tripped"] else "budget"
+    finally:
+        pool.shutdown(wait=True)            # in-flight checks end on their own timeouts
+    return [ch.cve_finding(pkg, cve=raw if raw is not None else {"status": "failed", "why": why})
+            for pkg, raw in zip(pkgs, got)]
 
 
 def _scan_manifest(path_str: str) -> int:
@@ -2879,8 +2952,16 @@ def _scan_manifest(path_str: str) -> int:
         not_checked_extra = len(todo) - MAX_MANIFEST_PACKAGES
         todo = todo[:MAX_MANIFEST_PACKAGES]
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        results = list(pool.map(lambda k: _check_one(*k), todo))
+    # The vulnerability checks start first and run beside the blocklist lookups,
+    # under one deadline for the whole manifest (BUILD-8)
+    cve_pkgs = [{"eco": eco, "name": name.strip().lower(), "version": version, "spec": ranged,
+                 "uncertain": False} for eco, name, version, ranged in todo]
+    with ThreadPoolExecutor(max_workers=1) as cve_runner:
+        cve_future = cve_runner.submit(_manifest_cve_findings, cve_pkgs)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda k: _check_one(*k, run_cve=False), todo))
+        findings = cve_future.result()
+    results = [(pkg, _with_cve(outcome, finding)) for (pkg, outcome), finding in zip(results, findings)]
 
     counts = {"no known threat": 0, "blocked": 0, "suspicious": 0, "not on the registry": 0,
               "not checked": not_checked_extra}
