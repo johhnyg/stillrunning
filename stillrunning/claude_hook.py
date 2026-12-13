@@ -6047,6 +6047,33 @@ except BaseException as exc:     # the hook failed to load: never let the call t
 '''
 
 
+# FROZEN (BUG-41): users keep the launcher an older version wrote until they run
+# --hook-claude-code again, and status checks it by hash. Change LAUNCHER_SOURCE
+# only if you must: then add its sha256 here as "current", relabel the old one,
+# and NEVER drop an entry (tests/test_bug2_round3.py pins this).
+KNOWN_LAUNCHERS = {
+    "d439d845f77e2cbb48f1218168ea9f610b8ea482727a2c6be851b436d0549642": "current",
+    "377c54d3f4ca066082b56b4f3b49d28898099996a2269d61c35a1173b11126a0": "fix-BUG-2 r1 test build",
+}
+OUTDATED_LAUNCHER_ADVICE = ("using a launcher written by an older version of stillrunning (it still "
+                            "works); refresh it: stillrunning --hook-claude-code")
+
+
+def _launcher_kind(text):
+    """"current", "older" (a launcher stillrunning once wrote), or None (anything else)."""
+    import hashlib
+    label = KNOWN_LAUNCHERS.get(hashlib.sha256(text.encode("utf-8")).hexdigest())
+    return None if label is None else ("current" if label == "current" else "older")
+
+
+def _launcher_outdated():
+    try:
+        with open(launcher_path(), encoding="utf-8") as handle:
+            return _launcher_kind(handle.read()) == "older"
+    except (OSError, UnicodeDecodeError):  # lint: allowed-silent(verify_install reports an unreadable launcher)
+        return False
+
+
 def launcher_path():
     # Beside settings.json, not in ~/.stillrunning: deleting stillrunning's data
     # folder must not leave Claude Code with a registered hook that cannot start.
@@ -6446,8 +6473,8 @@ def _script_problem(script):
     except (OSError, UnicodeDecodeError) as exc:
         return (f"cannot be read ({type(exc).__name__}, check its permissions); "
                 f"repair: stillrunning --hook-claude-code")
-    if script.endswith(LAUNCHER_NAME) and text != LAUNCHER_SOURCE:
-        return ("was modified, or written by another version of stillrunning, so it may "
+    if script.endswith(LAUNCHER_NAME) and _launcher_kind(text) is None:
+        return ("was modified (it is not a launcher any stillrunning version wrote), so it may "
                 "check nothing; repair: stillrunning --hook-claude-code")
     return None
 
@@ -6495,6 +6522,8 @@ def reregister_advice():
     """The re-register advice status, --doctor and the panel show, or None."""
     if registered_old_format():
         return OLD_REGISTRATION_ADVICE
+    if _launcher_outdated():
+        return OUTDATED_LAUNCHER_ADVICE
     if registered_fail_open():
         return REREGISTER_ADVICE
     return None
