@@ -12,6 +12,7 @@ import contextlib
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -101,7 +102,9 @@ def test_launcher_answers_exactly_as_the_hook_run_directly(tmp_path):
                   "tool_input": {"command": "npm i axois"}, "cwd": os.getcwd()})):
         a = _run_registered(entry["command"], home, stdin=stdin)
         b = _run_registered(direct, home, stdin=stdin)
-        assert (a.returncode, a.stdout) == (b.returncode, b.stdout), (a.returncode, b.returncode)
+        untimed = lambda text: re.sub(r"\\u00b7 \d+ ms", "TIMING", text)  # noqa: E731
+        assert (a.returncode, untimed(a.stdout)) == (b.returncode, untimed(b.stdout)), \
+            (a.returncode, b.returncode)
     assert _run_registered(entry["command"], home, stdin=deep).returncode == 2
 
 

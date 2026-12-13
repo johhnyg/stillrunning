@@ -5796,8 +5796,9 @@ def log_decisions(records):
 # ─────────────────────────────── hook entry ───────────────────────────────
 def _emit(decision):
     out = {}
-    if decision["lines"]:
-        out["systemMessage"] = "\n".join(decision["lines"])
+    lines = _NOTICE + list(decision["lines"])        # text only: never changes the decision
+    if lines:
+        out["systemMessage"] = "\n".join(lines)
     if decision["action"] in ("ask", "deny"):
         out["hookSpecificOutput"] = {
             "hookEventName": "PreToolUse",
@@ -5822,7 +5823,40 @@ def _emit(decision):
                 _ANSWERED.append(2)
                 return 2
     _ANSWERED.append(0)
+    if _NOTICE and out:
+        del _NOTICE[:]
+        _old_registration_notice_shown()
     return 0
+
+
+# BUG-36: a hook registered by 2.14.3 or older runs this file directly, not
+# through the launcher, so `pip uninstall` would still block Claude Code. The
+# hook never rewrites settings.json; it tells the user, at most once a day.
+_NOTICE = []
+_NOTICE_STAMP = "old_registration_notice"
+
+
+def _old_registration_notice_due():
+    """Fills _NOTICE when it is due. Never raises: a notice must not stop a check."""
+    try:
+        stamp = os.path.join(_state_dir(), _NOTICE_STAMP)
+        try:
+            if time.time() - os.stat(stamp).st_mtime < 24 * 3600:
+                return
+        except OSError:  # lint: allowed-silent(no stamp yet: due)
+            pass
+        if registered_old_format():
+            _NOTICE.append(f"{SHIELD} stillrunning: this hook is {OLD_REGISTRATION_ADVICE}. "
+                           f"(Shown once a day.)")
+    except Exception:  # lint: allowed-silent(notice only; the check goes on)
+        del _NOTICE[:]
+
+
+def _old_registration_notice_shown():
+    try:
+        _atomic_write(os.path.join(_state_dir(), _NOTICE_STAMP), time.strftime("%Y-%m-%dT%H:%M:%S") + "\n")
+    except Exception:  # lint: allowed-silent(shown again tomorrow at the latest, or next call)
+        pass
 
 
 def _run_file_tool(tool_input, cwd):
@@ -6003,7 +6037,7 @@ if gone:
     sys.exit(0)
 if not os.path.isfile(hook):
     block("the hook (" + hook + ") is not a file")
-sys.argv = [hook]
+sys.argv = [hook, "--via-launcher"]
 try:
     runpy.run_path(hook, run_name="__main__")
 except SystemExit:
@@ -6276,6 +6310,7 @@ def install(statusline=False, panel=True):
     if existed:
         messages.append(f"Backup: {_backup(path)}")
     _atomic_write(launcher_path(), LAUNCHER_SOURCE)     # before settings.json names it
+    os.chmod(launcher_path(), 0o600)    # _atomic_write keeps an old mode, even 000 (BUG-39)
     hooks = data.setdefault("hooks", {})
     groups = _strip_ours(hooks.get("PreToolUse", []))
     groups.append({"matcher": HOOK_MATCHER, "hooks": [
@@ -6346,6 +6381,10 @@ def _remove_launcher():
         os.remove(launcher_path())
     except FileNotFoundError:  # lint: allowed-silent(never installed, or already removed)
         pass
+    try:
+        os.rmdir(os.path.dirname(launcher_path()))     # only succeeds when it is empty
+    except OSError:  # lint: allowed-silent(absent, or holds the user's own hooks: kept)
+        pass
 
 
 def verify_install():
@@ -6390,9 +6429,27 @@ def verify_install():
     if not (os.path.isfile(interpreter) and os.access(interpreter, os.X_OK)):
         return "off", f"registered, but its Python ({interpreter}) no longer exists"
     for script in scripts:
-        if not (os.path.isfile(script) and os.access(script, os.R_OK)):
-            return "off", f"registered, but the hook script ({script}) no longer exists"
+        problem = _script_problem(script)
+        if problem:
+            return "off", f"registered, but the hook script ({script}) {problem}"
     return "on", "registered in ~/.claude/settings.json; hook script found"
+
+
+def _script_problem(script):
+    """Why a script the hook command runs cannot do its job, or None (BUG-39/40):
+    missing, unreadable, or (the launcher) not the exact file install() wrote."""
+    if not os.path.isfile(script):
+        return "no longer exists"
+    try:
+        with open(script, encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        return (f"cannot be read ({type(exc).__name__}, check its permissions); "
+                f"repair: stillrunning --hook-claude-code")
+    if script.endswith(LAUNCHER_NAME) and text != LAUNCHER_SOURCE:
+        return ("was modified, or written by another version of stillrunning, so it may "
+                "check nothing; repair: stillrunning --hook-claude-code")
+    return None
 
 
 REREGISTER_ADVICE = ("registered without \"onFailure\": \"block\", so a crash or timeout of the "
@@ -6413,6 +6470,34 @@ def registered_fail_open():
                for group in data.get("hooks", {}).get("PreToolUse", [])
                if isinstance(group, dict) and isinstance(group.get("hooks"), list)
                for h in group["hooks"] if isinstance(h, dict) and _is_ours(h.get("command", "")))
+
+
+OLD_REGISTRATION_ADVICE = ("registered by an older version of stillrunning: uninstalling stillrunning "
+                           "now would block every Claude Code tool call; first run: "
+                           "stillrunning --hook-claude-code")
+
+
+def registered_old_format():
+    """True when one of our entries runs claude_hook.py directly, without the
+    launcher (2.14.3 and older, BUG-36): `pip uninstall` would then make it
+    exit 2 and block Claude Code. Read-only; only --hook-claude-code rewrites it."""
+    try:
+        data, _ = _load_settings(_settings_path())
+    except (InstallError, OSError):  # lint: allowed-silent(unreadable settings are reported by verify_install)
+        return False
+    return any(LAUNCHER_NAME not in str(h.get("command", ""))
+               for group in data.get("hooks", {}).get("PreToolUse", [])
+               if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+               for h in group["hooks"] if isinstance(h, dict) and _is_ours(h.get("command", "")))
+
+
+def reregister_advice():
+    """The re-register advice status, --doctor and the panel show, or None."""
+    if registered_old_format():
+        return OLD_REGISTRATION_ADVICE
+    if registered_fail_open():
+        return REREGISTER_ADVICE
+    return None
 
 
 def installed_state():
@@ -6501,7 +6586,12 @@ def _guarded_run():
     """run_hook on stdin; any failure of the hook itself blocks (exit 2)."""
     _arm_deadline()
     try:
-        return run_hook(sys.stdin.read())
+        if "--via-launcher" not in sys.argv[1:]:
+            _old_registration_notice_due()
+        code = run_hook(sys.stdin.read())
+        if code == 0 and _NOTICE and not _ANSWERED:     # allowed with nothing said yet
+            code = _emit({"action": "allow", "lines": [], "reason": ""})
+        return code
     except SystemExit:
         raise
     except BaseException as exc:      # RecursionError, MemoryError, KeyboardInterrupt, …
