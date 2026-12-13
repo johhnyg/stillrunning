@@ -338,18 +338,28 @@ def call_ai_scan(package: str, ecosystem: str = "pip") -> tuple[str, str] | None
 
 def _engine_verdict(ecosystem: str, package: str, version: str = None) -> tuple[str, str]:
     """One package through the same engine as the Claude Code hook and
-    `stillrunning scan`. → ("BLOCKED" | "WARN" | "OK", plain reason).
-    "OK" means "not on the blocklist" — it is not a statement that the package
-    is harmless. Anything that could not be checked is WARN, never OK."""
+    `stillrunning scan`. → ("BLOCKED" | "WARN" | "UNVERIFIED" | "OK", plain reason).
+    "OK" means "not on the blocklist" and every check ran — it is not a statement
+    that the package is harmless. Anything that could not be checked is
+    UNVERIFIED (STILLRUNNING_ALLOW_UNVERIFIED=1 may let it through); WARN is a
+    finding a person must look at (never waved through), never OK."""
     from . import claude_hook as ch
     exact = version if version and ch._SAFE_VERSION.match(str(version)) else None
     pkg = {"eco": ecosystem, "name": package.strip().lower(), "version": exact}
+    # BUG-48: the vulnerability check runs alongside the lookup, as in the hook
+    from concurrent.futures import ThreadPoolExecutor
+    cve_pool = ThreadPoolExecutor(max_workers=1)
+    cve_future = cve_pool.submit(ch.cve_finding, dict(pkg, spec=version) if version and not exact
+                                 else dict(pkg))
     try:
         outcome = ch.lookup(pkg, token=ch.resolve_token()[0])
     except Exception as exc:
         print(f"[stillrunning] WARNING: lookup for {package} failed ({type(exc).__name__}: {exc})",
               file=sys.stderr)
-        return "WARN", f"'{package}' was NOT checked (lookup failed)"
+        return "UNVERIFIED", f"'{package}' was NOT checked (lookup failed)"
+    finally:
+        # the check never outlives this call, whatever the lookup said (PR #23)
+        cve_pool.shutdown(wait=True)
     status = outcome.get("status")
     registry = ch.REGISTRY_NAME.get(ecosystem, "the public registry")
     if status == "blocked":
@@ -362,11 +372,28 @@ def _engine_verdict(ecosystem: str, package: str, version: str = None) -> tuple[
     if status == "suspicious":
         return "WARN", f"'{package}' is on an older watch list with no public report behind it"
     if status == "not_found":
-        return "WARN", f"Package '{package}' not found on {registry}"
+        return "UNVERIFIED", f"Package '{package}' not found on {registry}"
+    note = ""
     if status in ("ok", "override"):
-        return "OK", "Not on the blocklist (this is not a guarantee)"
+        # BUG-48: the vulnerability check, with the Claude Code hook's rules
+        try:
+            finding = cve_future.result()   # bounded by the check's own timeouts
+        except Exception as exc:            # a crash is "could not run", never a pass
+            print(f"[stillrunning] WARNING: vulnerability check for {package} crashed "
+                  f"({type(exc).__name__})", file=sys.stderr)
+            finding = ("unverified", "Known vulnerabilities (OSV.dev): not checked "
+                                     "(the check hit an internal error)")
+        kind, text = finding or (None, "")
+        if kind == "held":          # a person decides; the unverified opt-out does not apply
+            return "WARN", text
+        if kind == "unverified":
+            return "UNVERIFIED", (f"'{package}' was NOT fully checked — it is not on the blocklist, "
+                                  f"but that is all that could be verified: {text}")
+        if kind == "note":
+            note = f" · {text} — not held"
+        return "OK", "Not on the blocklist (this is not a guarantee)" + note
     why = ch.CHECK_FAILED_WHY.get(outcome.get("why", "server"), ch.CHECK_FAILED_WHY["server"])
-    return "WARN", f"'{package}' was NOT checked — {why}"
+    return "UNVERIFIED", f"'{package}' was NOT checked — {why}"
 
 
 def check_pypi_package(package: str, version: str = None) -> tuple[str, str]:
@@ -431,7 +458,8 @@ def extract_packages_and_manifests(args: list, manager: str) -> tuple[list, list
 
 
 def _check_packages(packages: list, ecosystem: str) -> tuple[list, list]:
-    """Check packages and return (blocked, warnings)."""
+    """Check packages and return (blocked, warnings). A warning is (pkg, reason,
+    kind): kind "UNVERIFIED" (could not be checked) or "WARN" (a finding)."""
     blocked = []
     warnings = []
 
@@ -446,12 +474,15 @@ def _check_packages(packages: list, ecosystem: str) -> tuple[list, list]:
             print(f"{RED}{BOLD}\U0001F6A8 BLOCKED{RESET} — {pkg}")
             print(f"   {reason}")
             send_telegram_alert(pkg, reason)
-        elif status == "WARN":
-            warnings.append((pkg, reason))
-            print(f"{YELLOW}⚠ WARNING{RESET} — {pkg}")
+        elif status in ("WARN", "UNVERIFIED"):
+            warnings.append((pkg, reason, status))
+            print(f"{YELLOW}⚠ {'NOT CHECKED' if status == 'UNVERIFIED' else 'WARNING'}{RESET} — {pkg}")
             print(f"   {reason}")
         else:
-            print(f"{GREEN}✅ CLEAN{RESET} — {pkg}")
+            # never "CLEAN" (BUG-48): only that no known report matches
+            print(f"{GREEN}✓{RESET} {pkg} — not on the blocklist (this is not a guarantee)")
+            if reason and reason != "Not on the blocklist (this is not a guarantee)":
+                print(f"   {reason}")
 
     return blocked, warnings
 
@@ -544,18 +575,35 @@ def main():
         sys.exit(1)
 
     if warnings:
+        # BUG-48: the same policy as the shell wrappers (cli._WRAPPER_VERDICT_FN).
+        # STILLRUNNING_FAIL_CLOSED=1 always stops; STILLRUNNING_ALLOW_UNVERIFIED=1
+        # lets through what could not be checked (with a warning), never a finding;
+        # otherwise a person at a terminal decides, and with nobody there it stops.
         print()
-        try:
-            if sys.stdin.isatty():
-                response = input(f"{YELLOW}Continue anyway? [y/N]{RESET} ")
-                if response.lower() != "y":
-                    print("Installation cancelled.")
-                    sys.exit(1)
-            else:
-                print(f"{YELLOW}Non-interactive mode — proceeding despite warnings{RESET}")
-        except (EOFError, KeyboardInterrupt):
-            print("\nInstallation cancelled.")
+        names = ", ".join(pkg for pkg, _reason, _kind in warnings)
+        held = any(kind != "UNVERIFIED" for _pkg, _reason, kind in warnings)
+        if os.environ.get("STILLRUNNING_FAIL_CLOSED", "0") == "1":
+            print(f"Installation stopped — {names} needs a person's approval, and "
+                  f"STILLRUNNING_FAIL_CLOSED=1 is set.")
             sys.exit(1)
+        if not held and os.environ.get("STILLRUNNING_ALLOW_UNVERIFIED", "0") == "1":
+            print(f"{YELLOW}WARNING — {names} NOT fully checked. Installing anyway "
+                  f"(STILLRUNNING_ALLOW_UNVERIFIED=1).{RESET}")
+        else:
+            try:
+                if sys.stdin.isatty():
+                    response = input(f"{YELLOW}Install anyway? [y/N]{RESET} ")
+                    if response.lower() != "y":
+                        print("Installation cancelled.")
+                        sys.exit(1)
+                else:
+                    print(f"Installation stopped — nobody is at the keyboard to approve {names}"
+                          + ("." if held else " (set STILLRUNNING_ALLOW_UNVERIFIED=1 to install "
+                                              "packages that could not be checked anyway)."))
+                    sys.exit(1)
+            except (EOFError, KeyboardInterrupt):
+                print("\nInstallation cancelled.")
+                sys.exit(1)
 
     print()
     print(f"{GREEN}Proceeding with install...{RESET}")

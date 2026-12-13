@@ -188,6 +188,9 @@ def cli_scan(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "Path", cli.Path)
     monkeypatch.setattr(cli.Path, "home", classmethod(lambda c: Path("/nonexistent-home")))
     monkeypatch.setattr("stillrunning.hook._get_api_token", lambda: None)
+    # scan also runs the vulnerability check (BUG-48); these tests script the
+    # blocklist and the registry, and the check answers "none found"
+    monkeypatch.setattr("stillrunning.claude_hook.cve_lookup", lambda *a, **k: {"status": "none"})
     def run(routes, npm=False):
         net = _Net(routes)
         monkeypatch.setattr(urllib.request, "urlopen", net)

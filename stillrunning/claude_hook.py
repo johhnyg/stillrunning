@@ -4875,6 +4875,44 @@ def cve_check_enabled():
     return os.environ.get(CVE_CHECK_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
 
 
+def cve_finding(pkg):
+    """The vulnerability check for `stillrunning scan` and the pip wrapper
+    (BUG-48), with the same rules as decide(). → None when nothing is to be said
+    (nothing found, or the check is switched off), else (kind, text):
+      "held"       — a critical (or unknown-severity) known vulnerability in
+                     reach: a person decides; STILLRUNNING_ALLOW_UNVERIFIED does not apply
+      "unverified" — the check could not run: approval needed, the opt-out applies
+      "note"       — a non-critical known vulnerability: shown, not held."""
+    if not cve_check_enabled():
+        return None
+    try:
+        cve = cve_lookup(pkg)
+    except Exception as exc:    # a crash is "could not run", never a pass
+        _warn(f"vulnerability check for {pkg.get('name')} crashed ({type(exc).__name__})")
+        cve = {"status": "failed", "why": "error"}
+    cve = cve if isinstance(cve, dict) else {}
+    name = pkg.get("name")
+    vuln_pkg = dict(pkg, version=str(cve.get("resolved_version") or pkg.get("version") or "") or None)
+    kind, evidence = _cve_report(cve, vuln_pkg)
+    if kind in ("critical", "unknown_severity"):
+        top = cve["top"]
+        key = "cve_critical" if kind == "critical" else "cve_unknown"
+        return "held", (explain(key + "_fixed", name=name, version=vuln_pkg["version"],
+                                advisory=top["id"], fixed=top["fixed"]) if top.get("fixed") else
+                        explain(key + "_nofix", name=name, version=vuln_pkg["version"],
+                                advisory=top["id"]))
+    if kind == "failed" and (cve.get("some") or {}).get("id"):
+        some = cve["some"]
+        return "held", explain("cve_some_critical" if some.get("severity") == "CRITICAL"
+                               else "cve_some_unknown", name=name, cve_why=cve.get("why"),
+                               advisory=some["id"])
+    if kind == "failed":
+        return "unverified", evidence["text"]
+    if kind == "noncritical":
+        return "note", evidence["text"]
+    return None
+
+
 def _osv_module():
     """osv.py, loaded only when an install is checked (bare-script safe)."""
     if not _OSV:

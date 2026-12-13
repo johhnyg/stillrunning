@@ -123,8 +123,21 @@ def pytest_collection_modifyitems(config, items):
                 item.add_marker(mangled)
 
 
+class _NoOsvNetwork:
+    """Stands in for osv._opener(): answers "api.osv.dev could not be reached"
+    without a DNS lookup or a socket (osv.py opens URLs with build_opener(), so
+    the urlopen stub below never covered it)."""
+    def open(self, *args, **kwargs):
+        import urllib.error
+        raise urllib.error.URLError("network access is disabled in tests")
+
+
 @pytest.fixture(autouse=True)
-def _isolated(monkeypatch, tmp_path):
+def _isolated(monkeypatch, tmp_path, request):
+    if request.node.get_closest_marker("network") is None:
+        # Only tests marked `network` may reach api.osv.dev (BUILD-4, PR #23)
+        from stillrunning import osv
+        monkeypatch.setattr(osv, "_opener", lambda: _NoOsvNetwork())
     if os.name == "nt":
         # Windows finds the home folder through USERPROFILE and ignores HOME, so
         # a test's HOME never reached the code under test and every test shared

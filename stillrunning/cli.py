@@ -2659,6 +2659,13 @@ def _check_one(ecosystem: str, name: str, version=None, spec=None, uncertain=Fal
     from . import claude_hook as ch
     pkg = {"eco": ecosystem, "name": name.strip().lower(), "version": version,
            "spec": spec, "uncertain": bool(uncertain)}
+    # BUG-48: the vulnerability check, with the Claude Code hook's rules, runs
+    # alongside the blocklist lookup (as in the hook). "Not on the blocklist" is
+    # not a pass when it found a critical vulnerability (exit 14: a person
+    # decides) or could not run (exit 1).
+    from concurrent.futures import ThreadPoolExecutor
+    cve_pool = ThreadPoolExecutor(max_workers=1)
+    cve_future = cve_pool.submit(ch.cve_finding, dict(pkg))
     try:
         outcome = ch.lookup(pkg, token=ch.resolve_token()[0])
     except Exception as exc:
@@ -2667,11 +2674,30 @@ def _check_one(ecosystem: str, name: str, version=None, spec=None, uncertain=Fal
         outcome = {"status": "unverified", "why": "server"}
     if outcome.get("resolved_version") and not version:
         pkg = dict(pkg, version=str(outcome["resolved_version"]))
+    if outcome.get("status") in ("ok", "override"):
+        try:
+            finding = cve_future.result()   # bounded by the check's own timeouts
+        except Exception as exc:            # a crash is "could not run", never a pass
+            print(f"[stillrunning] WARNING: vulnerability check for {name} crashed "
+                  f"({type(exc).__name__})", file=sys.stderr)
+            finding = ("unverified", "Known vulnerabilities (OSV.dev): not checked "
+                                     "(the check hit an internal error)")
+        if finding:
+            outcome = dict(outcome, cve=finding)
+    # The check never outlives this call, whatever the lookup said (PR #23: a
+    # check left running reached the network after its caller had returned).
+    # The CLI waited anyway: Python joins these threads when the process exits.
+    cve_pool.shutdown(wait=True)
     return pkg, outcome
 
 
 def _outcome_exit(outcome: dict) -> int:
     status = outcome.get("status")
+    cve_kind = (outcome.get("cve") or (None,))[0] if status in ("ok", "override") else None
+    if cve_kind == "held":
+        return EXIT_NEEDS_PERSON    # a critical known vulnerability in reach (BUG-48)
+    if cve_kind == "unverified":
+        return EXIT_ERROR           # not fully checked (BUG-48)
     if status in ("ok", "override"):
         return EXIT_CLEAN
     if status == "blocked":
@@ -2693,6 +2719,7 @@ def _print_outcome(pkg: dict, outcome: dict, indent: str = "") -> int:
     label = name + (f" {pkg['version']}" if pkg.get("version") else "")
     rc = _outcome_exit(outcome)
     status = outcome.get("status")
+    cve_kind = (outcome.get("cve") or (None,))[0]
     twin = ch.lookalike_of(eco, name)
     registry = ch.REGISTRY_NAME.get(eco, "the public registry")
     evidence = ch.build_evidence(pkg, outcome)
@@ -2720,6 +2747,14 @@ def _print_outcome(pkg: dict, outcome: dict, indent: str = "") -> int:
         if twin:
             print(f"{indent}   Its name is one letter off from the popular `{twin}`. "
                   f"If you meant `{twin}`, use that.")
+    elif status in ("ok", "override") and cve_kind == "held":
+        print(f"{indent}⚠ stillrunning: {label} has a known vulnerability — approval needed [exit {rc}]")
+        print(f"{indent}   {outcome['cve'][1]}")
+    elif status in ("ok", "override") and cve_kind == "unverified":
+        print(f"{indent}⚠ stillrunning: {label} was NOT fully checked [exit {rc}]")
+        print(f"{indent}   It is not on the blocklist"
+              + (" (allowed by your own override)" if status == "override" else "")
+              + f", but that is all that could be verified: {outcome['cve'][1]}.")
     elif status == "override":
         print(f"{indent}· stillrunning: {label} — allowed by your own override [exit {rc}]")
     elif status == "override_blocked":
@@ -2737,6 +2772,8 @@ def _print_outcome(pkg: dict, outcome: dict, indent: str = "") -> int:
     else:
         why = ch.CHECK_FAILED_WHY.get(outcome.get("why", "server"), ch.CHECK_FAILED_WHY["server"])
         print(f"{indent}WARNING: {label} was NOT checked — {why} [exit {rc}]")
+    if cve_kind == "note":          # non-critical: shown, not held (as in the hook)
+        print(f"{indent}   {outcome['cve'][1]} — not held")
     for line in ch.top_evidence(evidence, limit=4):
         print(f"{indent}     • {line}")
     return rc
