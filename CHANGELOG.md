@@ -7,7 +7,53 @@
 > installer is not tested. SIEM, SSO and compliance were tier flags only,
 > never built.
 
-## Unreleased (not published)
+## 2.15.1 — December 13, 2026
+
+Fixes since 2.15.0, newest first. One changes what is asked: `cp -t` and
+`install -t` copying a protected file *out* are no longer asked about
+(BUILD-2). Nothing else changes what is checked or blocked.
+
+### The client runs with a missing or read-only HOME (BUG-45, PR #21)
+
+- Four modules (guard, hook, intercept, docker_agent) created
+  `~/.stillrunning` when imported, so with HOME missing or read-only every
+  command, `import stillrunning` included, crashed with FileNotFoundError or
+  PermissionError.
+- Importing now never touches the disk. The folder is created only when
+  something writes there; if it cannot be, one line on stderr says why and the
+  command carries on without local state.
+- The Claude Code hook stays fail-closed with a broken HOME: a known-bad
+  package is still denied and one it could not check is asked about, never
+  allowed.
+
+### Each fix command is named once (BUG-44, PR #20; BUG-46, PR #21)
+
+Text only.
+
+- With no layer checking installs, `status` named each fix command twice and
+  `--doctor` three times. The footer now names a command only when no layer
+  shows it as its next step; the doctor's problem line points at the layer
+  above.
+- The footer says what to do in words ("run the next step shown above for the
+  Claude Code hook (or for the terminal wrappers)") instead of promising a
+  command and then pointing elsewhere.
+- `--setup`, ending unprotected, no longer lists both fix commands again after
+  the layers and the footer.
+
+### `cp -t` / `install -t`: the other words are read as sources (BUILD-2, PR #20)
+
+- `cp -t /tmp/out ~/.claude/settings.json` was asked about although it only
+  reads settings.json. With `-t DIR` (any spelling), every other word of `cp`
+  or `install` is a source, as without `-t` every word but the last is.
+- A protected `-t` folder is still asked about (BUG-43). `mv` (removes its
+  source) and `ln` (links through it) are unchanged.
+
+### Build and docs (PR #16, #19)
+
+- README: the broken Glama badge is replaced by a text link.
+- Tests: the three stale tests assert today's behaviour and are no longer
+  skipped; tests that reach OSV.dev carry a `network` marker; the release
+  workflow's wheel check tests the built wheel.
 
 ### The threat list's age is no longer guessed after a day without a lookup (2026-12-13)
 
