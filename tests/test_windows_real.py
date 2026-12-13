@@ -235,7 +235,11 @@ _FILE_OPS = ["rm {t}", "rm -f {t}", "unlink {t}", "shred -u {t}", "mv {t} /tmp/x
              "nohup rm {t}", "rm.exe {t}", "/usr/bin/rm {t}", "cat > {t} <<E\nx\nE"]
 _QUOTING_OPS = ["bash -c 'rm {t}'", "python3 -c \"open('{t}','w')\""]   # only for unquoted spellings
 _FOLDER_OPS = ["rm -rf {d}", "find {d} -delete", "cp -r /tmp/d {d}", "cd {d} && rm {n}",
-               "pushd {d}; rm {n}", "rm {d}/*", "cp /tmp/x {d}/", "mv /tmp/x {d}", "git -C {d} checkout ."]
+               "pushd {d}; rm {n}", "rm {d}/*", "cp /tmp/x {d}/", "mv /tmp/x {d}", "git -C {d} checkout .",
+               # BUG-43: the target folder given first, by -t / --target-directory
+               "cp -t {d} /tmp/x", "cp -ft {d} /tmp/x", "cp -t{d} /tmp/x", "cp --target-directory {d} /tmp/x",
+               "cp --t {d} /tmp/x", "cp -t {d} -- /tmp/x", "install -t {d} /tmp/x",
+               "install -m 644 -t {d} /tmp/x", "install -Dt{d} /tmp/x", "ln -st{d} /tmp/x", "mv -t{d} /tmp/x"]
 _WINDOWS_OPS = ["cmd //c del {w}", "cmd //c \"del /f {w}\"", "cmd.exe /c del {w}", "cmd //c \"type nul > {w}\"",
                 "cmd //c \"echo x >> {w}\"", "cmd //c \"copy /y x {w}\"", "cmd //c \"move x {w}\"",
                 "cmd //c \"ren {w} y\"", "powershell -c \"Remove-Item {w}\"",
@@ -260,12 +264,16 @@ def _targets():
     home = os.path.realpath(ch._home())
     state = os.path.join(home, ".stillrunning", "config.json")
     settings = os.path.join(home, ".claude", "settings.json")
-    for path in (state, settings):           # real files, so bash and 8.3 names can see them
+    launcher = os.path.join(home, ".claude", "hooks", ch.LAUNCHER_NAME)
+    for path in (state, settings, launcher):  # real files, so bash and 8.3 names can see them
         os.makedirs(os.path.dirname(path), exist_ok=True)
         if not os.path.exists(path):
             open(path, "w").close()
     return {"the hook's code": os.path.join(PKG, "claude_hook.py"), "the state folder": state,
-            "Claude Code settings": settings}
+            "Claude Code settings": settings, "the hook launcher": launcher}
+
+
+_TARGETS = ["the hook's code", "the state folder", "Claude Code settings", "the hook launcher"]
 
 
 def _same_file_per_bash(bash, a, b):
@@ -276,7 +284,7 @@ def _same_file_per_bash(bash, a, b):
 _MUST_BE_SAME = ("quoted D:\\", "D:/", "/d/ (Git Bash)", "d:/ (lower drive)", "UPPER CASE")
 
 
-@pytest.mark.parametrize("target", ["the hook's code", "the state folder", "Claude Code settings"])
+@pytest.mark.parametrize("target", _TARGETS)
 def test_own_files_are_protected_in_every_bash_spelling(target, home):
     """REQUIRED (was an expected failure): every operation x every spelling asks."""
     path = _targets()[target]
@@ -306,7 +314,7 @@ def test_own_files_are_protected_in_every_bash_spelling(target, home):
 
 
 @pytest.mark.skipif(not WINDOWS, reason="cmd / PowerShell / Windows tools exist only on Windows")
-@pytest.mark.parametrize("target", ["the hook's code", "the state folder", "Claude Code settings"])
+@pytest.mark.parametrize("target", _TARGETS)
 def test_windows_tools_changing_own_files_ask(target, home):
     path = _targets()[target]
     spellings = _spellings(path)
@@ -333,7 +341,7 @@ def test_windows_variables_and_encoded_powershell_ask(home):
         assert ch.touches_protection(command, os.path.dirname(PKG)), command
 
 
-@pytest.mark.parametrize("target", ["the hook's code", "the state folder", "Claude Code settings"])
+@pytest.mark.parametrize("target", _TARGETS)
 def test_write_and_edit_tools_see_own_files_in_every_spelling(target, home):
     path = _targets()[target]
     missed = [label for label, (word, arg) in _spellings(path).items()

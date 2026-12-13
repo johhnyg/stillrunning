@@ -80,6 +80,7 @@ _DYNAMIC_INSTALL = re.compile(
 _FILE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 HOOK_MATCHER = "Bash|Write|Edit|MultiEdit|NotebookEdit"
 _SETTINGS_NAMES = ("settings.json", "settings.local.json")
+LAUNCHER_NAME = "stillrunning_hook.py"     # in ~/.claude/hooks; see hook_command() (BUG-2)
 # Organisation-wide Claude Code settings: the same switch, one level up.
 _MANAGED_SETTINGS = "managed-settings.json"
 # Files a shell reads at start-up. A STILLRUNNING_* switch written into one of
@@ -125,6 +126,45 @@ _DESTRUCTIVE = {"rm", "rmdir", "mv", "shred", "unlink", "chmod", "chown", "chgrp
 _FILE_WRITERS = _DESTRUCTIVE | {"cp", "tee", "sed", "perl", "dd", "ln", "install", "patch",
                                 "touch", "ed", "ex", "sponge", "rsync", "scp", "ruby"}
 _LAST_ARG_WRITERS = {"cp", "scp", "rsync", "install", "ln"}
+# BUG-43: GNU cp / install / ln / mv can name the folder written into FIRST:
+# -t DIR, -tDIR, in a cluster (-ft DIR, -Dt DIR), or --target-directory[=]DIR
+# (any unambiguous prefix, down to --t). The short options that take their own
+# value, per program, so `install -m 644 -t DIR` and `cp -S t` read right:
+_TARGET_DIR_PROGRAMS = {"cp": "S", "ln": "S", "mv": "S", "install": "Sgmo"}
+
+
+def _target_dirs(program, args):
+    """The folders a cp / install / ln / mv command writes into by -t or
+    --target-directory, read as coreutils reads them (stops at `--`)."""
+    takes_value = _TARGET_DIR_PROGRAMS.get(program)
+    if takes_value is None:
+        return []
+    found, i = [], 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name, eq, value = arg.partition("=")
+            if len(name) >= 3 and "--target-directory".startswith(name):
+                if eq:
+                    found.append(value)
+                elif i + 1 < len(args):
+                    i += 1
+                    found.append(args[i])
+        elif arg.startswith("-") and len(arg) > 1:
+            for at in range(1, len(arg)):
+                letter = arg[at]
+                if letter == "t" or letter in takes_value:
+                    value = arg[at + 1:]
+                    if not value and i + 1 < len(args):
+                        i += 1
+                        value = args[i]
+                    if letter == "t" and value:
+                        found.append(value)
+                    break
+        i += 1
+    return found
 _CODE_RUNNERS = re.compile(r"^(python|pypy)[\d.]*$|^(py|perl|ruby|node|nodejs|php|lua|deno|bun|awk|gawk)$")
 
 
@@ -440,6 +480,11 @@ def _path_kinds(word, cwds):
                         kinds.add("claude_dir")
                     elif any(_comp_match(parts[at + 1], name) for name in _SETTINGS_NAMES):
                         kinds.add("settings")
+                    elif at + 2 < len(parts) and _comp_match(parts[at + 1], "hooks") \
+                            and _comp_match(parts[at + 2], LAUNCHER_NAME):
+                        kinds.add("settings")       # the hook launcher (BUG-2)
+                    elif at + 2 == len(parts) and _comp_match(parts[at + 1], "hooks"):
+                        kinds.add("claude_dir")     # its folder
     if os.name == "nt":
         candidates += _win_candidates(text, cwds)
         if has_glob:
@@ -448,6 +493,7 @@ def _path_kinds(word, cwds):
         candidates += [_realpath(c) for c in list(candidates)]
     state = _path_comps(_realpath(_state_dir()))
     claude = _path_comps(os.path.join(home, ".claude"))
+    launcher = _path_comps(os.path.join(home, ".claude", "hooks", LAUNCHER_NAME))
     pkg = _path_comps(_realpath(__file__, parent=True))
     for candidate in candidates:
         parts = _path_comps(candidate)
@@ -464,6 +510,12 @@ def _path_kinds(word, cwds):
         if len(parts) >= 2 and _comp_match(parts[-2], ".claude") and any(
                 _comp_match(parts[-1], name) for name in _SETTINGS_NAMES):
             kinds.add("settings")
+        # The hook launcher (BUG-2): settings.json runs it, so it is the hook.
+        rel = _relation(parts, launcher)
+        if rel == "equal":
+            kinds.add("settings")
+        elif rel == "ancestor" and len(parts) > len(claude):
+            kinds.add("claude_dir")         # ~/.claude/hooks itself: a copy or move into it can replace the launcher
         # exact name anywhere; a wildcard only inside Claude Code's own
         # system folder (a bare `*` or find's `{}` matches every file name)
         if parts and (parts[-1] == _MANAGED_SETTINGS or (
@@ -1158,6 +1210,8 @@ def _paths_touch_protection(command, cwds, depth):
                 if (" " in arg or "(" in arg) and _code_touches(arg, cwds):
                     return True
         plain = [a for a in args if not a.startswith("-")]
+        targets = _target_dirs(program, args)            # BUG-43: written into, never a source
+        words += [(t, False) for t in targets]           # -tDIR: the folder sits inside an option
         if program == "git":
             verbs = [a for a in plain[:4] if a in _GIT_FILE_REWRITES]
             if not verbs:
@@ -1223,7 +1277,7 @@ def _paths_touch_protection(command, cwds, depth):
                 continue
             # (`ln` is not exempt: a link to a protected place is a way to write through it)
             source_only = (program in _LAST_ARG_WRITERS and program != "ln" and len(plain) > 1
-                           and word != plain[-1] and not forced)
+                           and word != plain[-1] and word not in targets and not forced)
             if kinds & {"state", "settings", "claude_dir"} and not (read_only and not forced) \
                     and not source_only:
                 return True
@@ -1339,6 +1393,8 @@ def protected_path(path, cwd=None):
         return True
     if re.match(r"^stillrunning[\w.-]*\.pth$", name, re.I):
         return True
+    if _relation(_path_comps(real), _path_comps(os.path.realpath(launcher_path()))) == "equal":
+        return True                         # the hook launcher (BUG-2): settings.json runs it
     return _inside(real, _package_dir())
 
 # ───────────────────────── plain-language templates ─────────────────────────
@@ -5785,8 +5841,9 @@ def log_decisions(records):
 # ─────────────────────────────── hook entry ───────────────────────────────
 def _emit(decision):
     out = {}
-    if decision["lines"]:
-        out["systemMessage"] = "\n".join(decision["lines"])
+    lines = _NOTICE + list(decision["lines"])        # text only: never changes the decision
+    if lines:
+        out["systemMessage"] = "\n".join(lines)
     if decision["action"] in ("ask", "deny"):
         out["hookSpecificOutput"] = {
             "hookEventName": "PreToolUse",
@@ -5811,7 +5868,40 @@ def _emit(decision):
                 _ANSWERED.append(2)
                 return 2
     _ANSWERED.append(0)
+    if _NOTICE and out:
+        del _NOTICE[:]
+        _old_registration_notice_shown()
     return 0
+
+
+# BUG-36: a hook registered by 2.14.3 or older runs this file directly, not
+# through the launcher, so `pip uninstall` would still block Claude Code. The
+# hook never rewrites settings.json; it tells the user, at most once a day.
+_NOTICE = []
+_NOTICE_STAMP = "old_registration_notice"
+
+
+def _old_registration_notice_due():
+    """Fills _NOTICE when it is due. Never raises: a notice must not stop a check."""
+    try:
+        stamp = os.path.join(_state_dir(), _NOTICE_STAMP)
+        try:
+            if time.time() - os.stat(stamp).st_mtime < 24 * 3600:
+                return
+        except OSError:  # lint: allowed-silent(no stamp yet: due)
+            pass
+        if registered_old_format():
+            _NOTICE.append(f"{SHIELD} stillrunning: this hook is {OLD_REGISTRATION_ADVICE}. "
+                           f"(Shown once a day.)")
+    except Exception:  # lint: allowed-silent(notice only; the check goes on)
+        del _NOTICE[:]
+
+
+def _old_registration_notice_shown():
+    try:
+        _atomic_write(os.path.join(_state_dir(), _NOTICE_STAMP), time.strftime("%Y-%m-%dT%H:%M:%S") + "\n")
+    except Exception:  # lint: allowed-silent(shown again tomorrow at the latest, or next call)
+        pass
 
 
 def _run_file_tool(tool_input, cwd):
@@ -5948,9 +6038,97 @@ def _settings_path():
     return os.path.join(_home(), ".claude", "settings.json")
 
 
+# BUG-2: settings.json does not name this file directly. `pip uninstall` removes
+# it, and `python -I -S <missing file>` exits 2, which BLOCKS every tool call in
+# Claude Code. install() writes this launcher outside site-packages and registers
+# `python -I -S <launcher> <this file>`. While this file exists, the launcher runs
+# it unchanged (a crash or timeout still blocks: onFailure). When it is gone, the
+# launcher lets the call through and says, on every call, that protection is off.
+LAUNCHER_SOURCE = '''\
+"""stillrunning: Claude Code hook launcher, written by `stillrunning --hook-claude-code`.
+Runs the installed stillrunning hook. If the stillrunning package has been removed,
+the tool call goes ahead with a notice on every call, instead of blocking Claude Code."""
+import json
+import os
+import runpy
+import sys
+
+
+
+def block(reason):
+    # Exit 2 blocks the tool call, whatever "onFailure" says.
+    sys.stderr.write("stillrunning: " + reason + " - blocked\\n")
+    sys.exit(2)
+
+
+hook = sys.argv[1] if len(sys.argv) > 1 else ""
+if not hook:
+    block("the hook launcher was run without the hook's path")
+try:
+    os.stat(hook)
+    gone = False
+except (FileNotFoundError, NotADirectoryError):
+    gone = True          # the package was removed: the ONLY case that lets calls through
+except OSError as exc:
+    block("the hook (" + hook + ") could not be read (" + type(exc).__name__ + ")")
+if gone:
+    sys.stdout.write(json.dumps({"systemMessage": (
+        "\\U0001F6E1 stillrunning: protection is off. The hook is still registered, but the "
+        "stillrunning package it runs is gone (" + (hook or "no path") + "), so nothing is "
+        "checked. To remove the hook: pip install stillrunning, then run "
+        "stillrunning --uninstall-hook-claude-code (or delete the stillrunning entry under "
+        "hooks > PreToolUse in ~/.claude/settings.json). To protect again: pip install "
+        "stillrunning, then stillrunning --hook-claude-code.")}) + "\\n")
+    sys.exit(0)
+if not os.path.isfile(hook):
+    block("the hook (" + hook + ") is not a file")
+sys.argv = [hook, "--via-launcher"]
+try:
+    runpy.run_path(hook, run_name="__main__")
+except SystemExit:
+    raise
+except BaseException as exc:     # the hook failed to load: never let the call through
+    block("the hook failed to start (" + type(exc).__name__ + ")")
+'''
+
+
+# FROZEN (BUG-41): users keep the launcher an older version wrote until they run
+# --hook-claude-code again, and status checks it by hash. Change LAUNCHER_SOURCE
+# only if you must: then add its sha256 here as "current", relabel the old one,
+# and NEVER drop an entry (tests/test_bug2_round3.py pins this).
+KNOWN_LAUNCHERS = {
+    "d439d845f77e2cbb48f1218168ea9f610b8ea482727a2c6be851b436d0549642": "current",
+    "377c54d3f4ca066082b56b4f3b49d28898099996a2269d61c35a1173b11126a0": "fix-BUG-2 r1 test build",
+}
+OUTDATED_LAUNCHER_ADVICE = ("using a launcher written by an older version of stillrunning (it still "
+                            "works); refresh it: stillrunning --hook-claude-code")
+
+
+def _launcher_kind(text):
+    """"current", "older" (a launcher stillrunning once wrote), or None (anything else)."""
+    import hashlib
+    label = KNOWN_LAUNCHERS.get(hashlib.sha256(text.encode("utf-8")).hexdigest())
+    return None if label is None else ("current" if label == "current" else "older")
+
+
+def _launcher_outdated():
+    try:
+        with open(launcher_path(), encoding="utf-8") as handle:
+            return _launcher_kind(handle.read()) == "older"
+    except (OSError, UnicodeDecodeError):  # lint: allowed-silent(verify_install reports an unreadable launcher)
+        return False
+
+
+def launcher_path():
+    # Beside settings.json, not in ~/.stillrunning: deleting stillrunning's data
+    # folder must not leave Claude Code with a registered hook that cannot start.
+    return os.path.join(_home(), ".claude", "hooks", LAUNCHER_NAME)
+
+
 def hook_command():
     import shlex
-    return f"{shlex.quote(sys.executable)} -I -S {shlex.quote(os.path.abspath(__file__))}"
+    return (f"{shlex.quote(sys.executable)} -I -S {shlex.quote(launcher_path())} "
+            f"{shlex.quote(os.path.abspath(__file__))}")
 
 
 def statusline_command():
@@ -6203,6 +6381,8 @@ def install(statusline=False, panel=True):
         original = None
     if existed:
         messages.append(f"Backup: {_backup(path)}")
+    _atomic_write(launcher_path(), LAUNCHER_SOURCE)     # before settings.json names it
+    os.chmod(launcher_path(), 0o600)    # _atomic_write keeps an old mode, even 000 (BUG-39)
     hooks = data.setdefault("hooks", {})
     groups = _strip_ours(hooks.get("PreToolUse", []))
     groups.append({"matcher": HOOK_MATCHER, "hooks": [
@@ -6233,6 +6413,7 @@ def uninstall():
     # Nothing else changed the file since install → put it back byte for byte.
     if existed and _restore_exact(path, _load_receipt(path)):
         _forget_receipt()
+        _remove_launcher()
         _clean_legacy_hooks_json(messages)
         messages.insert(0, "Claude Code hook removed. settings.json is exactly as it was "
                            "before stillrunning was installed.")
@@ -6258,10 +6439,24 @@ def uninstall():
         if changed:
             messages.append(f"Backup: {_backup(path)}")
             _atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    _remove_launcher()
     _clean_legacy_hooks_json(messages)
     messages.insert(0, "Claude Code hook removed." if changed
                     else "No stillrunning hook found in settings.json.")
     return messages
+
+
+def _remove_launcher():
+    """Only after settings.json no longer names it: a registered launcher that
+    is missing would block every tool call again (BUG-2)."""
+    try:
+        os.remove(launcher_path())
+    except FileNotFoundError:  # lint: allowed-silent(never installed, or already removed)
+        pass
+    try:
+        os.rmdir(os.path.dirname(launcher_path()))     # only succeeds when it is empty
+    except OSError:  # lint: allowed-silent(absent, or holds the user's own hooks: kept)
+        pass
 
 
 def verify_install():
@@ -6301,12 +6496,32 @@ def verify_install():
     except ValueError:
         return "not_verified", "registered, but the hook command could not be parsed"
     interpreter = parts[0] if parts else ""
-    script = next((p for p in parts if p.endswith("claude_hook.py")), "")
+    # Since BUG-2 the command is `python -I -S <launcher> <real hook>`: both must exist.
+    scripts = [p for p in parts if p.endswith(("claude_hook.py", LAUNCHER_NAME))] or [""]
     if not (os.path.isfile(interpreter) and os.access(interpreter, os.X_OK)):
         return "off", f"registered, but its Python ({interpreter}) no longer exists"
-    if not (os.path.isfile(script) and os.access(script, os.R_OK)):
-        return "off", f"registered, but the hook script ({script}) no longer exists"
+    for script in scripts:
+        problem = _script_problem(script)
+        if problem:
+            return "off", f"registered, but the hook script ({script}) {problem}"
     return "on", "registered in ~/.claude/settings.json; hook script found"
+
+
+def _script_problem(script):
+    """Why a script the hook command runs cannot do its job, or None (BUG-39/40):
+    missing, unreadable, or (the launcher) not the exact file install() wrote."""
+    if not os.path.isfile(script):
+        return "no longer exists"
+    try:
+        with open(script, encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        return (f"cannot be read ({type(exc).__name__}, check its permissions); "
+                f"repair: stillrunning --hook-claude-code")
+    if script.endswith(LAUNCHER_NAME) and _launcher_kind(text) is None:
+        return ("was modified (it is not a launcher any stillrunning version wrote), so it may "
+                "check nothing; repair: stillrunning --hook-claude-code")
+    return None
 
 
 REREGISTER_ADVICE = ("registered without \"onFailure\": \"block\", so a crash or timeout of the "
@@ -6327,6 +6542,36 @@ def registered_fail_open():
                for group in data.get("hooks", {}).get("PreToolUse", [])
                if isinstance(group, dict) and isinstance(group.get("hooks"), list)
                for h in group["hooks"] if isinstance(h, dict) and _is_ours(h.get("command", "")))
+
+
+OLD_REGISTRATION_ADVICE = ("registered by an older version of stillrunning: uninstalling stillrunning "
+                           "now would block every Claude Code tool call; first run: "
+                           "stillrunning --hook-claude-code")
+
+
+def registered_old_format():
+    """True when one of our entries runs claude_hook.py directly, without the
+    launcher (2.14.3 and older, BUG-36): `pip uninstall` would then make it
+    exit 2 and block Claude Code. Read-only; only --hook-claude-code rewrites it."""
+    try:
+        data, _ = _load_settings(_settings_path())
+    except (InstallError, OSError):  # lint: allowed-silent(unreadable settings are reported by verify_install)
+        return False
+    return any(LAUNCHER_NAME not in str(h.get("command", ""))
+               for group in data.get("hooks", {}).get("PreToolUse", [])
+               if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+               for h in group["hooks"] if isinstance(h, dict) and _is_ours(h.get("command", "")))
+
+
+def reregister_advice():
+    """The re-register advice status, --doctor and the panel show, or None."""
+    if registered_old_format():
+        return OLD_REGISTRATION_ADVICE
+    if _launcher_outdated():
+        return OUTDATED_LAUNCHER_ADVICE
+    if registered_fail_open():
+        return REREGISTER_ADVICE
+    return None
 
 
 def installed_state():
@@ -6415,7 +6660,12 @@ def _guarded_run():
     """run_hook on stdin; any failure of the hook itself blocks (exit 2)."""
     _arm_deadline()
     try:
-        return run_hook(sys.stdin.read())
+        if "--via-launcher" not in sys.argv[1:]:
+            _old_registration_notice_due()
+        code = run_hook(sys.stdin.read())
+        if code == 0 and _NOTICE and not _ANSWERED:     # allowed with nothing said yet
+            code = _emit({"action": "allow", "lines": [], "reason": ""})
+        return code
     except SystemExit:
         raise
     except BaseException as exc:      # RecursionError, MemoryError, KeyboardInterrupt, …
