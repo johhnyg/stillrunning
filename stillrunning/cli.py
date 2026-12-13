@@ -2837,9 +2837,13 @@ def _exit_after_scan(run) -> None:
 
 MAX_MANIFEST_PACKAGES = 400
 # BUILD-8: the vulnerability checks of one manifest run side by side under one
-# deadline. When the first MANIFEST_CVE_BREAKER answers all say OSV.dev could
-# not be reached (or took too long), no more are sent.
+# deadline: 30 s plus 0.1 s per line, at most 90 s (400 lines: 70 s, so every
+# line is checked while OSV.dev answers within 1.4 s). When the first
+# MANIFEST_CVE_BREAKER answers all say OSV.dev could not be reached (or took
+# too long), no more are sent.
 MANIFEST_CVE_DEADLINE_S = 30.0
+MANIFEST_CVE_PER_LINE_S = 0.1
+MANIFEST_CVE_DEADLINE_CAP_S = 90.0
 MANIFEST_CVE_WORKERS = 8            # as many at once as the Claude Code hook
 MANIFEST_CVE_BREAKER = 8
 
@@ -2853,7 +2857,8 @@ def _manifest_cve_findings(pkgs: list) -> list:
     from . import claude_hook as ch
     if not pkgs or not ch.cve_check_enabled():
         return [None] * len(pkgs)
-    deadline = time.monotonic() + MANIFEST_CVE_DEADLINE_S
+    deadline = time.monotonic() + min(MANIFEST_CVE_DEADLINE_CAP_S,
+                                      MANIFEST_CVE_DEADLINE_S + MANIFEST_CVE_PER_LINE_S * len(pkgs))
     answers = [None] * len(pkgs)
     state = {"started": 0, "answered": 0, "unreachable": 0, "stop": False, "tripped": False}
     turn = threading.Condition()

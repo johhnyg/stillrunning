@@ -79,6 +79,7 @@ def test_osv_timing_out_on_every_line_costs_one_timeout_not_one_per_line(osv, tm
 
 def test_a_check_past_the_deadline_is_not_checked_never_a_pass(osv, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "MANIFEST_CVE_DEADLINE_S", 1.0, raising=False)
+    monkeypatch.setattr(cli, "MANIFEST_CVE_PER_LINE_S", 0.0, raising=False)    # a fixed 1 s limit
     osv["answer"], osv["delay"] = CVE_NONE, 0.3
     rc, took = _run(_manifest(tmp_path, 60))       # 60 x 0.3 s / 8 at a time = 2.3 s > 1 s
     out = capsys.readouterr().out
@@ -89,6 +90,29 @@ def test_a_check_past_the_deadline_is_not_checked_never_a_pass(osv, tmp_path, mo
     checked = int(summary.split("Summary: ")[1].split(" no known threat")[0])
     unchecked = int(summary.split(", ")[4].split(" not checked")[0])
     assert 0 < unchecked and checked + unchecked == 60, summary
+
+
+def test_the_deadline_grows_with_the_manifest_so_a_slow_osv_still_checks_every_line(
+        osv, tmp_path, monkeypatch, capsys):
+    # scaled down: 1 s + 0.05 s per line = 3 s for 40 lines; 40 x 0.4 s / 8 at a time = 2 s
+    monkeypatch.setattr(cli, "MANIFEST_CVE_DEADLINE_S", 1.0, raising=False)
+    monkeypatch.setattr(cli, "MANIFEST_CVE_PER_LINE_S", 0.05, raising=False)
+    monkeypatch.setattr(cli, "MANIFEST_CVE_DEADLINE_CAP_S", 60.0, raising=False)
+    osv["answer"], osv["delay"] = CVE_NONE, 0.4
+    rc, _ = _run(_manifest(tmp_path, 40))
+    out = capsys.readouterr().out
+    assert rc == cli.EXIT_CLEAN and "40 no known threat" in out, out
+
+
+def test_the_deadline_never_grows_past_its_cap(osv, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "MANIFEST_CVE_DEADLINE_S", 1.0, raising=False)
+    monkeypatch.setattr(cli, "MANIFEST_CVE_PER_LINE_S", 0.05, raising=False)
+    monkeypatch.setattr(cli, "MANIFEST_CVE_DEADLINE_CAP_S", 1.0, raising=False)
+    osv["answer"], osv["delay"] = CVE_NONE, 0.4
+    rc, took = _run(_manifest(tmp_path, 40))
+    out = capsys.readouterr().out
+    assert rc == cli.EXIT_ERROR and "the time allowed for the check ran out" in out, out
+    assert took < 2.0, f"took {took:.1f} s with a 1 s cap"
 
 
 def test_osv_down_stops_after_the_first_eight_checks(osv, tmp_path, capsys):

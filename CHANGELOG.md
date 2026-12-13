@@ -7,14 +7,7 @@
 > installer is not tested. SIEM, SSO and compliance were tier flags only,
 > never built.
 
-## 2.16.0 — December 13, 2026
-
-**BREAKING (BUG-48):** `stillrunning scan` exit 0 now means every
-check ran: not on the blocklist, and the vulnerability check ran. The pip/npm
-wrappers and `stillrunning-intercept` now stop when a check can't run and
-nobody is at the keyboard, where before they installed.
-`STILLRUNNING_ALLOW_UNVERIFIED=1` is the way out: it installs with a warning.
-It never applies to a blocklisted package or a critical vulnerability.
+## Unreleased (not published)
 
 ### `scan-manifest` no longer waits for OSV.dev line by line (BUILD-8, 2026-12-13)
 
@@ -23,11 +16,21 @@ Speed only; every verdict and exit code is unchanged.
 - With api.osv.dev unreachable or very slow, `scan-manifest` waited for each
   line's vulnerability check in turn: 50 lines took about 45 s.
 - Now it starts the checks at once (8 at a time, as the Claude Code hook
-  does), beside the blocklist lookups, under one 30-second limit for the
-  whole file. When the first 8 checks all find OSV.dev unreachable, it stops
-  asking. The same 50 lines take about 5 s.
+  does), beside the blocklist lookups, under one limit for the whole file:
+  30 s plus 0.1 s per line, at most 90 s (400 lines: 70 s, enough for every
+  line while OSV.dev answers within 1.4 s). When the first 8 checks all find
+  OSV.dev unreachable, it stops asking. The same 50 lines take about 5 s.
 - A check not finished in time is reported as "not checked — the time
   allowed for the check ran out" (exit 1), never as a pass.
+
+## 2.16.0 — December 13, 2026
+
+**BREAKING (BUG-48):** `stillrunning scan` exit 0 now means every
+check ran: not on the blocklist, and the vulnerability check ran. The pip/npm
+wrappers and `stillrunning-intercept` now stop when a check can't run and
+nobody is at the keyboard, where before they installed.
+`STILLRUNNING_ALLOW_UNVERIFIED=1` is the way out: it installs with a warning.
+It never applies to a blocklisted package or a critical vulnerability.
 
 ### `scan`, the terminal wrappers and `stillrunning-intercept` no longer pass what could not be checked (BUG-48, BREAKING, 2026-12-13)
 
