@@ -12,6 +12,22 @@ import pytest
 
 os.environ["STILLRUNNING_DISABLE"] = "1"
 
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "network: reaches the real network (api.osv.dev); offline runs use -m 'not network'")
+    # The wheel check (tests.yml "wheel", release.yml) sets STILLRUNNING_TEST_INSTALLED=1:
+    # the tests must then run against the installed wheel, never the source folder
+    # next to them (`python -m pytest` puts the current folder first on sys.path).
+    if os.environ.get("STILLRUNNING_TEST_INSTALLED") == "1":
+        import stillrunning
+        source = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "stillrunning")
+        loaded = os.path.dirname(os.path.abspath(stillrunning.__file__))
+        if os.path.normcase(loaded) == os.path.normcase(source):
+            raise pytest.UsageError(f"STILLRUNNING_TEST_INSTALLED=1 but stillrunning was imported from the "
+                                    f"source folder {loaded}, not the installed wheel (run python -P -m pytest)")
+
+
 # Tests that only make sense on POSIX, skipped on Windows by exact name.
 _WINDOWS_SKIP = {
     # The pip/npm shell wrappers (`stillrunning shell-install`) are POSIX shell

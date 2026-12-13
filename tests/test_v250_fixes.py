@@ -71,12 +71,21 @@ class TestLoggingInfrastructure:
 
 
 class TestVersionUpdate:
-    """Version should be 2.5.0."""
+    """The version strings agree (this test used to pin 2.5.0)."""
 
-    def test_version_is_250(self):
-        """VERSION constant should be 2.5.0."""
+    def test_version_strings_agree(self):
+        """cli.VERSION, __version__ and the installed metadata name one version;
+        in a source checkout, so does pyproject.toml."""
+        import re
+        from importlib import metadata
+
+        import stillrunning
         from stillrunning.cli import VERSION
-        assert VERSION == "2.5.0"
+        assert VERSION == stillrunning.__version__ == metadata.version("stillrunning")
+        pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        if pyproject.is_file():
+            found = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject.read_text(encoding="utf-8"))
+            assert found and found.group(1) == VERSION
 
 
 class TestScanManifestStillWorks:

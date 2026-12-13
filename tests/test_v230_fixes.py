@@ -45,20 +45,22 @@ class TestScanCommand:
         from stillrunning.cli import _scan_package
         assert callable(_scan_package)
 
-    def test_scan_blocked_package_returns_1(self):
-        """Blocked package must return exit code 1."""
-        from stillrunning.cli import _scan_package
+    def test_scan_blocked_package_returns_blocked(self):
+        """A blocked package exits EXIT_BLOCKED (10 since v2.9.0; it was 1)."""
+        from stillrunning.cli import EXIT_BLOCKED, _scan_package
 
         # Mock the network calls
         with mock.patch("stillrunning.cli.urllib.request.urlopen") as mock_urlopen:
             # _scan_package checks hardcoded blocklist first, no network needed
             result = _scan_package("logutilkit")
-            assert result == 1  # BLOCKED
+            assert result == EXIT_BLOCKED == 10
 
-    def test_scan_nonexistent_package_returns_2(self):
-        """Nonexistent package must return exit code 2."""
+    def test_scan_with_every_lookup_failing_is_not_a_pass(self):
+        """Every URL answering 404 means the check could not run: EXIT_ERROR (1),
+        never 0. (A real "not on the registry" exits 3:
+        test_v2137_fixes.py::test_scan_not_on_registry_is_3.)"""
         import urllib.error
-        from stillrunning.cli import _scan_package
+        from stillrunning.cli import EXIT_ERROR, _scan_package
 
         # Mock PyPI to return 404
         with mock.patch("stillrunning.cli.urllib.request.urlopen") as mock_urlopen:
@@ -66,7 +68,7 @@ class TestScanCommand:
                 "https://pypi.org", 404, "Not Found", {}, None
             )
             result = _scan_package("nonexistent_xyz_12345_abc")
-            assert result == 2  # ERROR
+            assert result == EXIT_ERROR == 1
 
 
 class TestUvInterception:
