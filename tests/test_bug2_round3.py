@@ -45,7 +45,7 @@ def test_launcher_from_an_older_version_is_on_with_advice(tmp_path):
         state, reason = hook.verify_install()
         assert state == "on", reason
         advice = hook.reregister_advice()
-        assert advice and "older version" in advice and "--hook-claude-code" in advice
+        assert advice and "older version" in advice      # the command: status "next step" (BUG-42)
         hook.install(statusline=False, panel=False)       # refresh: current launcher, no advice
         assert hook.verify_install()[0] == "on" and hook.reregister_advice() is None
     r = _run_registered(entry["command"], home, "npm i axois")

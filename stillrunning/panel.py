@@ -71,7 +71,7 @@ def protection():
                 watches_edits = matcher in ("", "*") or {"Write", "Edit"} <= tools
         advice = claude_hook.reregister_advice() if state == "on" else None
         if advice:
-            problems.append("The hook is " + advice + ".")
+            problems.append("The hook is " + advice + ". Fix: stillrunning --hook-claude-code")
         if state == "on" and not watches_edits:
             problems.append("The hook does not watch file edits, so its own settings could be changed "
                             "without asking you. Fix: stillrunning --hook-claude-code")
