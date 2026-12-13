@@ -116,6 +116,12 @@ def render(layers):
     else:
         lines.append("NOT PROTECTED YET: no layer that checks installs is ON, so nothing is "
                      "looking up the packages you install.")
-        lines.append("Fix it with one command:  stillrunning --hook-claude-code   (for Claude Code)")
-        lines.append("                     or:  stillrunning shell-install        (for your terminal)")
+        # BUG-44: a command a layer already shows as its "next step" is not named again.
+        shown = {layer["next"] for layer in layers}
+        fixes = [(command if command not in shown else f"{whose} next step above", what)
+                 for command, what, whose in (
+                     ("stillrunning --hook-claude-code", "for Claude Code", "the Claude Code hook's"),
+                     ("stillrunning shell-install", "for your terminal", "the terminal wrappers'"))]
+        lines.append(f"Fix it with one command:  {fixes[0][0]}   ({fixes[0][1]})")
+        lines.append(f"                     or:  {fixes[1][0]}   ({fixes[1][1]})")
     return "\n".join(lines)

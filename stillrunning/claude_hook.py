@@ -1276,8 +1276,11 @@ def _paths_touch_protection(command, cwds, depth):
             if not kinds:
                 continue
             # (`ln` is not exempt: a link to a protected place is a way to write through it)
-            source_only = (program in _LAST_ARG_WRITERS and program != "ln" and len(plain) > 1
-                           and word != plain[-1] and word not in targets and not forced)
+            # BUILD-2: with -t DIR every other word is a source (cp / install only:
+            # mv is never source-only here, ln is excluded above)
+            source_only = (program in _LAST_ARG_WRITERS and program != "ln"
+                           and ((len(plain) > 1 and word != plain[-1]) or bool(targets))
+                           and word not in targets and not forced)
             if kinds & {"state", "settings", "claude_dir"} and not (read_only and not forced) \
                     and not source_only:
                 return True

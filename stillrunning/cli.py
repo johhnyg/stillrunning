@@ -2253,8 +2253,7 @@ def run_doctor() -> int:
     for line in layers_mod.render(layers).splitlines():
         print("  " + line)
     if not layers_mod.install_time_protection(layers):
-        issues.append("No layer that checks installs is ON "
-                      "(fix: stillrunning --hook-claude-code, or stillrunning shell-install)")
+        issues.append("No layer that checks installs is ON (how to fix: see [1/6] above)")   # BUG-44
 
     # 2. Can the blocklist be reached, and does it answer?
     print("\n[2/6] Blocklist lookup (a known-malicious test name)...")
