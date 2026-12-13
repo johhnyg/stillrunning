@@ -15,6 +15,7 @@ v2.4.0: Added support for poetry, pdm, pipenv, conda, pixi, bun, pnpm.
 from __future__ import annotations  # annotations stay strings: Python 3.8/3.9 can import this module
 
 from stillrunning.apibase import api_base, api_url
+from stillrunning._statedir import ensure_dir
 import json
 import os
 import subprocess
@@ -25,8 +26,7 @@ from pathlib import Path
 
 # ─── Constants ───────────────────────────────────────────────────────────────
 
-STILLRUNNING_DIR = Path.home() / ".stillrunning"
-STILLRUNNING_DIR.mkdir(exist_ok=True)
+STILLRUNNING_DIR = Path.home() / ".stillrunning"      # created when first written (BUG-45)
 
 _server_env = Path.home() / "my-app" / ".env"
 _server_known_bad = Path.home() / "my-app" / "known_bad_packages.json"
@@ -128,6 +128,8 @@ def _get_scan_usage() -> dict:
 def _increment_scan_usage(pkg_count: int = 1) -> int:
     usage = _get_scan_usage()
     usage["count"] += pkg_count
+    if not ensure_dir(SCAN_USAGE_FILE.parent):
+        return usage["count"]                   # counted for this run only (BUG-45)
     tmp = SCAN_USAGE_FILE.with_suffix(".tmp")
     with open(tmp, "w") as f:
         json.dump(usage, f)
@@ -184,6 +186,8 @@ def _fetch_threat_rules_from_api():
                 packages = data.get("packages", {})
                 cache_data = {"packages": packages, "cached_at": time.time(), "version": data.get("version")}
                 try:
+                    if not ensure_dir(THREAT_CACHE_JSON.parent):
+                        return packages
                     tmp_path = str(THREAT_CACHE_JSON) + ".tmp"
                     with open(tmp_path, "w") as f:
                         json.dump(cache_data, f, indent=2)

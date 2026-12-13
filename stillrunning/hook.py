@@ -18,6 +18,7 @@ Always-on:
 """
 
 from stillrunning.apibase import api_base, api_url
+from stillrunning._statedir import ensure_dir
 import importlib.abc
 import importlib.machinery
 import importlib.util
@@ -37,7 +38,8 @@ from typing import Optional
 
 # XDG-compliant paths with fallbacks
 _STILLRUNNING_DIR = Path(os.environ.get("STILLRUNNING_DIR", "")) if os.environ.get("STILLRUNNING_DIR") else Path.home() / ".stillrunning"
-_STILLRUNNING_DIR.mkdir(parents=True, exist_ok=True)
+# Created when first written (BUG-45); parents only for a folder the user named.
+_STATE_DIR_NAMED = bool(os.environ.get("STILLRUNNING_DIR"))
 
 # Database path — user's local cache
 DB_PATH = _STILLRUNNING_DIR / "package_security.db"
@@ -120,6 +122,8 @@ def _init_local_db():
     """Initialize local database if needed."""
     db_path = _get_db_path()
     if not db_path.exists():
+        if not ensure_dir(db_path.parent, parents=_STATE_DIR_NAMED):
+            return                              # checks run without the local database
         conn = sqlite3.connect(str(db_path))
         conn.execute("""
             CREATE TABLE IF NOT EXISTS packages (
@@ -444,7 +448,8 @@ def _remember_checked(dist: str, status: str) -> None:
             now = time.time()
             seen = {k: v for k, v in seen.items() if now - v.get("ts", 0) < SEEN_TTL}
             seen[dist.lower()] = {"status": status, "ts": now}
-            SEEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+            if not ensure_dir(SEEN_PATH.parent):            # never creates a missing HOME (BUG-45)
+                return
             tmp = SEEN_PATH.with_suffix(f".{os.getpid()}.tmp")
             tmp.write_text(json.dumps(seen))
             os.replace(tmp, SEEN_PATH)
@@ -616,7 +621,8 @@ def install():
     if _hook_installed:
         return
 
-    _init_local_db()
+    # The local database is created by its first write (_save_flagged), not here:
+    # importing stillrunning must not touch the disk (BUG-45). Readers skip a missing one.
     _finder_instance = StillRunningFinder()
 
     # Insert at the beginning to intercept before other finders

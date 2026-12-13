@@ -17,14 +17,15 @@ import traceback
 from datetime import datetime, timezone
 from typing import Dict, List, Any, Optional
 
+from stillrunning._statedir import ensure_dir
+
 # ─── Configuration ────────────────────────────────────────────────────────────
 
 DOCKER_SOCKET = "/var/run/docker.sock"
 POLL_INTERVAL = 10  # seconds
 
 # Use ~/.stillrunning for customer installs (not ~/my-app which is server-only)
-STILLRUNNING_DIR = os.path.expanduser("~/.stillrunning")
-os.makedirs(STILLRUNNING_DIR, exist_ok=True)
+STILLRUNNING_DIR = os.path.expanduser("~/.stillrunning")   # created when first written (BUG-45)
 
 # For backwards compatibility with server install
 _server_status = os.path.expanduser("~/my-app/docker_status.json")
@@ -282,6 +283,8 @@ class DockerAgentState:
             "last_update": datetime.now(timezone.utc).isoformat()
         }
 
+        if not ensure_dir(os.path.dirname(STATUS_FILE)):
+            return
         try:
             with open(STATUS_FILE + ".tmp", "w") as f:
                 json.dump(status, f, indent=2)
