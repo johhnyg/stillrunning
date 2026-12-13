@@ -7,9 +7,9 @@
 > installer is not tested. SIEM, SSO and compliance were tier flags only,
 > never built.
 
-## Unreleased (not published)
+## 2.16.0 — December 13, 2026
 
-**BREAKING (BUG-48), for 2.16.0:** `stillrunning scan` exit 0 now means every
+**BREAKING (BUG-48):** `stillrunning scan` exit 0 now means every
 check ran: not on the blocklist, and the vulnerability check ran. The pip/npm
 wrappers and `stillrunning-intercept` now stop when a check can't run and
 nobody is at the keyboard, where before they installed.
