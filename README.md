@@ -13,7 +13,7 @@ malicious package nobody has reported yet.
 
 Listed on [Glama](https://glama.ai/mcp/connectors/io.stillrunning/stillrunning).
 
-> This README describes version 2.15.0. If you have 2.13.7, upgrade
+> This README describes version 2.15.1. If you have 2.13.7, upgrade
 > (`pip install -U stillrunning`): its Claude Code hook does not stop
 > blocklisted packages. Tested on Linux.
 
