@@ -18,11 +18,12 @@ from pathlib import Path
 from datetime import datetime, timezone
 from collections import defaultdict
 
+from stillrunning._statedir import ensure_dir
+
 # ─── Constants ───────────────────────────────────────────────────────────────
 
 # Use ~/.stillrunning for customer installs (not ~/my-app which is server-only)
-STILLRUNNING_DIR = Path.home() / ".stillrunning"
-STILLRUNNING_DIR.mkdir(exist_ok=True)
+STILLRUNNING_DIR = Path.home() / ".stillrunning"      # created when first written (BUG-45)
 STATUS_FILE = STILLRUNNING_DIR / "guard_status.json"
 LEARNED_FILE = STILLRUNNING_DIR / "guard_learned.json"
 CONFIG_FILE = STILLRUNNING_DIR / "config.json"
@@ -244,6 +245,8 @@ def load_learned_whitelist():
 
 def save_learned_whitelist():
     """Save learned whitelist to disk."""
+    if not ensure_dir(STILLRUNNING_DIR):
+        return
     try:
         tmp = LEARNED_FILE.with_suffix(".tmp")
         with open(tmp, "w") as f:
@@ -748,6 +751,8 @@ def write_status():
         "started_at": datetime.fromtimestamp(_started_at, tz=timezone.utc).isoformat() if _started_at else None
     }
 
+    if not ensure_dir(STILLRUNNING_DIR):
+        return
     try:
         tmp = STATUS_FILE.with_suffix(".tmp")
         with open(tmp, "w") as f:
