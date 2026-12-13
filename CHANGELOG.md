@@ -9,6 +9,32 @@
 
 ## Unreleased (not published)
 
+### Look-alikes and names the registry does not have need a person (BUG-51, BUG-3, BREAKING, 2026-12-13)
+
+- **BREAKING: `scan` exits 14, not 3, for a name that is not on the registry.** "Not on
+  the registry" was treated as "could not check", so `STILLRUNNING_ALLOW_UNVERIFIED=1` let
+  `reqeusts` install through the terminal wrappers and `stillrunning-intercept`, and the
+  Claude Code hook's ask turned into an allow. It is now a finding, like a critical
+  vulnerability: only a person at the keyboard approves it, and it is never remembered.
+  Wrappers installed before this release already stop on 14. For a private package,
+  `stillrunning allow <name>` is the lasting way through.
+- **A one-letter look-alike of a popular package needs a person even when every check
+  passed** (hook, `scan` / `scan-manifest` exit 14, intercept), including when the answer
+  comes from the hook's local verdict cache, and `STILLRUNNING_ALLOW_UNVERIFIED=1` does not
+  apply. A blocked look-alike is still blocked. 86 long-established packages that only look
+  like one (`preact`, `boto`, `psycopg`, `color`, …) are left alone; the list was built from
+  PyPI and npm registry data. `stillrunning allow <name>` stops the question for any other.
+- **Wrappers: exit 14 no longer says "is on the blocklist"**, which was wrong for a
+  vulnerability, a look-alike or a missing name. It says the install needs your approval
+  and which command shows why (`scan-manifest` for a requirements file). A 3 from an older
+  stillrunning is treated like 14. Run `stillrunning shell-install` again to get the new
+  wording.
+- **`scan-manifest`:** a line that needs a person (14) now outranks a line that could not be
+  checked (1), so a wrapper with `STILLRUNNING_ALLOW_UNVERIFIED=1` no longer installs a file
+  that has both. The summary counts these lines as "need approval", not "not checked"
+  (BUG-53). Lines not sent because OSV.dev kept timing out say it "took too long to
+  answer", not "could not be reached" (BUG-54).
+
 ### `scan-manifest` no longer waits for OSV.dev line by line (BUILD-8, 2026-12-13)
 
 Speed only; every verdict and exit code is unchanged.

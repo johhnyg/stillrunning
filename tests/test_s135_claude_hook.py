@@ -942,7 +942,7 @@ def test_pip_wrapper_skips_flag_values_and_scans_requirement_files(tmp_path):
     assert calls[:2] == ["scan-manifest requirements.txt", "scan pkg"]
 
 
-@pytest.mark.parametrize("rc,phrase", [(3, "not on the public registry"), (1, "could not run"),
+@pytest.mark.parametrize("rc,phrase", [(1, "could not run"),     # 3: a finding since BUG-51
                                        (12, "quota"), (127, "not installed")])
 def test_wrapper_unverified_stops_without_a_terminal(tmp_path, rc, phrase):
     r, calls = run_wrapper(tmp_path, "pip", ["install", "pkg"], scan_rc=rc)

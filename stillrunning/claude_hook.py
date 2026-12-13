@@ -1435,6 +1435,10 @@ EXPLANATIONS = {
         "site for these packages), and its name is one letter off from the popular "
         "`{lookalike}`. This is probably a typo. If you meant `{lookalike}`, install that "
         "instead."),
+    "lookalike": (
+        "`{name}` is one letter off the popular `{lookalike}`. Attackers publish look-alikes "
+        "hoping someone mistypes (typosquatting). If you meant `{lookalike}`, use that. Approve "
+        "only if you meant this one; `stillrunning allow {name}` stops this question for good."),
     "check_failed": (
         "Could not look up `{name}`: {why}. That means it was NOT checked — not that it passed. "
         "Approve only if you already know and trust this package; otherwise try again in a "
@@ -1798,6 +1802,30 @@ POPULAR = {
     ).split(),
 }
 
+# BUG-3: a look-alike of a POPULAR name needs a person even when every check
+# passed — except these, which are long-established packages in their own
+# right (`preact` is not a mistyped `react`). Built from registry data on
+# 2026-12-13, not from memory. pip: ≥ 5 years on PyPI and ≥ 20 releases.
+# npm: ≥ 100,000 downloads a week, ≥ 3 years and ≥ 3 versions. Placeholder,
+# holding and deprecated packages are left out. Normalised names.
+KNOWN_DISTINCT = {
+    "pip": frozenset((
+        "blask", "boto", "botocove", "botok", "botoy", "bpython", "bxml", "bypy", "cattrs",
+        "clink", "djangox", "djongo", "dpytest", "dredis", "fastai", "flaskz", "glask",
+        "gqlalchemy", "gumpy", "hytest", "ipytest", "iredis", "lick", "lkml", "lxmf", "mjango",
+        "nqdm", "numpi", "numpyx", "nuvpy", "panddas", "pedantic", "psycopg", "ptest",
+        "pyaml", "pydbantic", "pyjet", "pyline", "pyqint", "pywwt", "pyzint", "radis", "redisq",
+        "rediz", "rick", "rocker", "scapy", "scipp", "scirpy", "spython", "ssort", "udocker",
+        "unicorn", "usort", "uvicore", "vpython", "vtorch", "willow", "xflask", "xoto3",
+    )),
+    "npm": frozenset((
+        "args", "axiom", "blob", "chat", "color", "colord", "crypt", "cuid", "dargs",
+        "enquirer", "fs.extra", "gaxios", "globs", "jslint", "mimer", "mquery", "nuxt",
+        "preact", "semiver", "tslab", "tslint", "ttypescript", "ulid", "uuid4", "vasync",
+        "vike",
+    )),
+}
+
 
 def normalize(eco: str, name: str) -> str:
     name = name.strip().lower()
@@ -1830,6 +1858,15 @@ def lookalike_of(eco: str, name: str):
     for candidate in popular:
         if len(candidate) >= 4 and _one_edit_apart(name, candidate):
             return candidate
+    return None
+
+
+def held_lookalike(eco: str, name: str):
+    """The popular name a person must be shown before `name` installs (BUG-3),
+    or None: a look-alike that is not a known package in its own right."""
+    twin = lookalike_of(eco, name)
+    if twin and normalize(eco, name) not in KNOWN_DISTINCT.get(eco, ()):
+        return twin
     return None
 
 
@@ -5495,6 +5532,11 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
             pkg = dict(pkg, version=str(outcome["resolved_version"]))
         status, name, eco = outcome["status"], pkg["name"], pkg["eco"]
         twin = lookalike_of(eco, name)
+        # BUG-3: a look-alike needs a person whatever else the checks said —
+        # unless it is blocked anyway, or the user's own override allows it
+        held_twin = (held_lookalike(eco, name)
+                     if status not in ("blocked", "suspicious", "override", "override_blocked")
+                     else None)
         evidence = build_evidence(pkg, outcome)
         stats["checked"] += 1
         for key in ("feed_age_h", "feed_size"):
@@ -5502,7 +5544,14 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                 stats[key] = outcome[key]
         first_record = len(records)
         unverified_before = stats["unverified"]
-        if index in served:
+        if held_twin and (index in served or status == "ok"):
+            lines.append(status_line("unverified", _label(pkg),
+                                     f"one letter off the popular `{held_twin}` — approval needed",
+                                     ms, color))
+            record("needs_approval", _label(pkg), evidence,
+                   explain("lookalike", name=name, lookalike=held_twin), pkg, ms)
+            stats["unverified"] += 1
+        elif index in served:
             # the live check could not complete; this exact release passed both
             # checks here before (local verdict cache) — counted as no known threat
             stats["ok"] += 1
@@ -5587,6 +5636,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                     if twin else explain("not_found", name=name, registry=eco))
             record("needs_approval", _label(pkg), evidence, text, pkg, ms)
             stats["unverified"] += 1
+            hold = True             # BUG-51: the registry answered "no such package" — a finding
             escalate("ask")
         else:
             lines.append(status_line("unverified", _label(pkg),
@@ -5597,6 +5647,15 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
             stats["unverified"] += 1
             if outcome.get("why") == "override_unchecked":
                 hold = True         # an override is in play: the opt-out does not apply
+            escalate("ask")
+        if held_twin:
+            if status not in ("ok", "not_found") and index not in served:
+                lines.append(status_line("unverified", _label(pkg),
+                                         f"one letter off the popular `{held_twin}` — approval needed",
+                                         None, color))
+                record("needs_approval", _label(pkg), [],
+                       explain("lookalike", name=name, lookalike=held_twin), pkg)
+            hold = True             # a look-alike: the unverified opt-out does not apply
             escalate("ask")
         cve = cve_results.get(index) if status not in ("blocked", "suspicious") else None
         if isinstance(cve, dict):

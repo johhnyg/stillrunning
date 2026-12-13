@@ -88,7 +88,7 @@ def test_a_check_past_the_deadline_is_not_checked_never_a_pass(osv, tmp_path, mo
     assert took < 2.5, f"took {took:.1f} s with a 1 s deadline and 0.3 s checks"
     summary = [line for line in out.splitlines() if line.startswith("Summary:")][0]
     checked = int(summary.split("Summary: ")[1].split(" no known threat")[0])
-    unchecked = int(summary.split(", ")[4].split(" not checked")[0])
+    unchecked = int(summary.split(" not checked")[0].split(", ")[-1])
     assert 0 < unchecked and checked + unchecked == 60, summary
 
 

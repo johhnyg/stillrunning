@@ -295,9 +295,12 @@ detail" below.
 
 - A package **on the blocklist** is refused.
 - A package that **could not be checked** — the server unreachable, the
-  free allowance used up, a name that is not on the registry, a command the
-  hook cannot read — is **put to you**, never passed silently. `STILLRUNNING_HOOK_STRICT=1`
-  refuses instead of asking.
+  free allowance used up, a command the hook cannot read — is **put to
+  you**, never passed silently. `STILLRUNNING_HOOK_STRICT=1` refuses instead
+  of asking.
+- A name that is **not on the registry**, or a one-letter **look-alike** of a
+  popular package, is put to you too, and `STILLRUNNING_ALLOW_UNVERIFIED=1`
+  does not wave it through.
 - If the hook **misreads a command** (an option it does not know, an odd
   spelling), the words it could not place are still looked up on the
   blocklist, so a misreading errs toward blocking.
@@ -312,8 +315,8 @@ spellings (each one is a test):
 | You or your agent types | What happens |
 |---|---|
 | `pip install <listed package>` (pip, pip3, `python -m pip`, uv, poetry, pdm, pipenv, pipx, uvx, npm, pnpm, yarn, bun, npx) | Blocked, with the advisory id |
-| A one-letter look-alike of a popular name (`reqeusts`) | Blocked if listed, otherwise asked about |
-| A name that is not on the registry (an AI-invented name) | Asked about |
+| A one-letter look-alike of a popular name (`reqeusts`) | Blocked if listed, otherwise asked about, even when every check passed and even with `STILLRUNNING_ALLOW_UNVERIFIED=1`. Long-established packages that only look like one (`preact`, `boto`) are not asked about; `stillrunning allow <name>` stops the question for any other |
+| A name that is not on the registry (an AI-invented name) | Asked about, even with `STILLRUNNING_ALLOW_UNVERIFIED=1`; a private package: `stillrunning allow <name>` |
 | A listed **version** (`litellm==1.82.8`, `axios@1.14.1`) | Blocked; a range or tag for such a package is asked about |
 | A requirements file, in this folder or one reached by `cd` / `pushd` / a subshell | Every name in it is looked up |
 | Clustered flags (`pip install -Ur requirements.txt`), notebook cells (`!pip`, `%pip`) | Read correctly |
@@ -652,7 +655,9 @@ What it does not cover, stated plainly.
   ("NOT fully checked"): the wrappers ask, or stop when nobody is at the
   keyboard, and `STILLRUNNING_ALLOW_UNVERIFIED=1` lets it through with a
   warning. A critical or unknown-severity vulnerability makes it exit 14,
-  which only a person at the keyboard can approve. Unlike the hook, `scan`
+  which only a person at the keyboard can approve; so do a name the
+  registry does not have and a one-letter look-alike of a popular name
+  (in 2.16.0 and earlier, a name not on the registry made `scan` exit 3). Unlike the hook, `scan`
   keeps no saved state, so each run asks OSV.dev again. `scan-manifest` asks
   for up to 8 packages at once under one limit for the whole file (30 s plus
   0.1 s per line, at most 90 s),
@@ -731,7 +736,7 @@ What it does not cover, stated plainly.
 | `BLOCKLIST_MAX_AGE_DAYS=730` | Max age for blocklist entries (default 2 years) |
 | `STILLRUNNING_TOKEN` | API token (enables import-time checks) |
 | `STILLRUNNING_API_BASE=<url>` | Point the client at a test server **on this machine** (`localhost`, `127.0.0.1` or `::1`). Any other host is refused with a warning and `https://stillrunning.io` is used. The account token is never sent to a test server |
-| `STILLRUNNING_ALLOW_UNVERIFIED=1` | Install packages that could not be checked without asking (a warning is printed every time). Default: ask, or stop when nobody is at the keyboard. It never installs a package that is on the blocklist, and it does not apply when only some versions of a package are listed |
+| `STILLRUNNING_ALLOW_UNVERIFIED=1` | Install packages that could not be checked without asking (a warning is printed every time). Default: ask, or stop when nobody is at the keyboard. It never installs a package that is on the blocklist, and it does not apply when only some versions of a package are listed, to a critical known vulnerability, to a name the registry does not have, or to a look-alike of a popular name |
 | `STILLRUNNING_FAIL_CLOSED=1` | Wrappers always stop (never ask) when a package could not be checked |
 | `STILLRUNNING_HOOK_STRICT=1` | Claude Code hook denies instead of asking when a package could not be checked |
 | `STILLRUNNING_CACHE=0` | Turn the Claude Code hook's local verdict cache off (no read, no write). Default on |

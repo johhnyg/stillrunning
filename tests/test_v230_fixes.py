@@ -57,8 +57,8 @@ class TestScanCommand:
 
     def test_scan_with_every_lookup_failing_is_not_a_pass(self):
         """Every URL answering 404 means the check could not run: EXIT_ERROR (1),
-        never 0. (A real "not on the registry" exits 3:
-        test_v2137_fixes.py::test_scan_not_on_registry_is_3.)"""
+        never 0. (A real "not on the registry" exits 14 since BUG-51:
+        test_v2137_fixes.py::test_scan_not_on_registry_needs_a_person.)"""
         import urllib.error
         from stillrunning.cli import EXIT_ERROR, _scan_package
 

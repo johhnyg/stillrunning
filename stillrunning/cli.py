@@ -37,14 +37,17 @@ VERSION = "2.16.0"
 # Exit codes (v2.9.0 standardization)
 EXIT_CLEAN = 0          # not on the blocklist (NOT a clean bill of health)
 EXIT_ERROR = 1          # the check could not run (offline / server error / stale data)
-EXIT_NOT_FOUND = 3      # name not on the registry (typo, typosquat or private index)
+EXIT_NOT_FOUND = 3      # before BUG-51: not on the registry. scan now exits 14 for it; the
+                        # wrappers still treat a 3 from an older stillrunning like 14
 EXIT_USAGE = 2
 EXIT_BLOCKED = 10
 EXIT_SUSPICIOUS = 11
 EXIT_RATE_LIMITED = 12
 EXIT_WITHDRAWN = 13
-EXIT_NEEDS_PERSON = 14  # part of it IS on the blocklist (some versions, or a local override
-                        # allows a listed package): only a person at the keyboard may continue
+EXIT_NEEDS_PERSON = 14  # a finding: part of it IS on the blocklist (some versions, or a local
+                        # override allows a listed package), a critical known vulnerability, a
+                        # look-alike of a popular name, or a name the registry does not have.
+                        # Only a person at the keyboard may continue
 EXIT_NOT_PROTECTED = 4  # --setup ended with no layer checking installs
 
 # v2.5.0: Simple logger for exception visibility
@@ -2698,14 +2701,23 @@ def _check_one(ecosystem: str, name: str, version=None, spec=None, uncertain=Fal
     # The CLI waited anyway: Python joins these threads when the process exits.
     if cve_pool is not None:
         cve_pool.shutdown(wait=True)
+    # BUG-3: a look-alike of a popular name needs a person, whatever else was
+    # found — unless it is blocked anyway or the user's own override allows it
+    if outcome.get("status") not in ("blocked", "suspicious", "override", "override_blocked"):
+        twin = ch.held_lookalike(ecosystem, name)
+        if twin:
+            outcome = dict(outcome, lookalike=twin)
     return pkg, outcome
 
 
 def _outcome_exit(outcome: dict) -> int:
     status = outcome.get("status")
     cve_kind = (outcome.get("cve") or (None,))[0] if status in ("ok", "override") else None
-    if cve_kind == "held":
-        return EXIT_NEEDS_PERSON    # a critical known vulnerability in reach (BUG-48)
+    if cve_kind == "held" or outcome.get("lookalike") or status == "not_found":
+        # a critical known vulnerability in reach (BUG-48), a look-alike of a
+        # popular name (BUG-3), a name the registry does not have (BUG-51):
+        # findings a person decides on — the unverified opt-out never applies
+        return EXIT_NEEDS_PERSON
     if cve_kind == "unverified":
         return EXIT_ERROR           # not fully checked (BUG-48)
     if status in ("ok", "override"):
@@ -2714,8 +2726,6 @@ def _outcome_exit(outcome: dict) -> int:
         return EXIT_BLOCKED
     if status == "suspicious":
         return EXIT_SUSPICIOUS
-    if status == "not_found":
-        return EXIT_NOT_FOUND
     if status == "override_blocked" or outcome.get("why") in ("version", "version_range",
                                                               "override_unchecked"):
         return EXIT_NEEDS_PERSON
@@ -2757,6 +2767,13 @@ def _print_outcome(pkg: dict, outcome: dict, indent: str = "") -> int:
         if twin:
             print(f"{indent}   Its name is one letter off from the popular `{twin}`. "
                   f"If you meant `{twin}`, use that.")
+        print(f"{indent}   Only a person decides: STILLRUNNING_ALLOW_UNVERIFIED does not apply.")
+    elif outcome.get("lookalike") and status in ("ok", "override"):
+        print(f"{indent}⚠ stillrunning: {label} is one letter off the popular "
+              f"`{outcome['lookalike']}` — approval needed [exit {rc}]")
+        print(f"{indent}   {ch.explain('lookalike', name=name, lookalike=outcome['lookalike'])}")
+        if cve_kind in ("held", "unverified"):
+            print(f"{indent}   Also: {outcome['cve'][1]}")
     elif status in ("ok", "override") and cve_kind == "held":
         print(f"{indent}⚠ stillrunning: {label} has a known vulnerability — approval needed [exit {rc}]")
         print(f"{indent}   {outcome['cve'][1]}")
@@ -2770,7 +2787,8 @@ def _print_outcome(pkg: dict, outcome: dict, indent: str = "") -> int:
     elif status == "override_blocked":
         print(f"{indent}⚠ stillrunning: {label} is ON THE BLOCKLIST and a local override allows it [exit {rc}]")
         print(f"{indent}   {ch.explain('override_blocked', name=name)}")
-    elif rc == EXIT_NEEDS_PERSON:
+    elif rc == EXIT_NEEDS_PERSON and outcome.get("why") in ("version", "version_range",
+                                                            "override_unchecked"):
         print(f"{indent}⚠ stillrunning: {label} — some versions are reported as malicious [exit {rc}]")
         bad = ", ".join(a for a in outcome.get("affected") or [] if isinstance(a, str))
         print(f"{indent}   " + (ch.explain("version_range", name=name, affected=bad)
@@ -2782,6 +2800,11 @@ def _print_outcome(pkg: dict, outcome: dict, indent: str = "") -> int:
     else:
         why = ch.CHECK_FAILED_WHY.get(outcome.get("why", "server"), ch.CHECK_FAILED_WHY["server"])
         print(f"{indent}WARNING: {label} was NOT checked — {why} [exit {rc}]")
+    if outcome.get("lookalike") and status not in ("ok", "override", "not_found"):
+        # BUG-3: the blocklist fact above comes first; the look-alike is why it needs a person
+        print(f"{indent}   It is also one letter off the popular `{outcome['lookalike']}` — "
+              f"approval needed. "
+              + ch.explain("lookalike", name=name, lookalike=outcome["lookalike"]))
     if cve_kind == "note":          # non-critical: shown, not held (as in the hook)
         print(f"{indent}   {outcome['cve'][1]} — not held")
     for line in ch.top_evidence(evidence, limit=4):
@@ -2792,8 +2815,8 @@ def _print_outcome(pkg: dict, outcome: dict, indent: str = "") -> int:
 def _scan_package(pkg_name: str, npm: bool = False, not_latest: bool = False) -> int:
     """Check one package (optionally `name==version` / `name@version`).
     Returns 0 not on blocklist, 10 BLOCKED, 11 SUSPICIOUS, 12 free allowance
-    used up and the fallback failed, 1 could not check, 3 not on the registry,
-    2 timeout/usage."""
+    used up and the fallback failed, 1 could not check, 14 a person must decide
+    (look-alike, not on the registry, critical vulnerability), 2 timeout/usage."""
     import signal
 
     ecosystem = "npm" if npm else "pip"
@@ -2860,7 +2883,8 @@ def _manifest_cve_findings(pkgs: list) -> list:
     deadline = time.monotonic() + min(MANIFEST_CVE_DEADLINE_CAP_S,
                                       MANIFEST_CVE_DEADLINE_S + MANIFEST_CVE_PER_LINE_S * len(pkgs))
     answers = [None] * len(pkgs)
-    state = {"started": 0, "answered": 0, "unreachable": 0, "stop": False, "tripped": False}
+    state = {"started": 0, "answered": 0, "unreachable": 0, "stop": False, "tripped": False,
+             "slow": False}
     turn = threading.Condition()
 
     def may_start() -> bool:
@@ -2885,6 +2909,7 @@ def _manifest_cve_findings(pkgs: list) -> list:
             if isinstance(raw, dict) and raw.get("status") == "failed" \
                     and raw.get("why") in ("offline", "timeout") and not raw.get("some"):
                 state["unreachable"] += 1
+                state["slow"] = state["slow"] or raw.get("why") == "timeout"
             else:
                 state["answered"] += 1
             if not state["stop"]:
@@ -2899,7 +2924,9 @@ def _manifest_cve_findings(pkgs: list) -> list:
             state["stop"] = True            # nothing new starts; late answers are dropped
             turn.notify_all()
             got = list(answers)
-            why = "offline" if state["tripped"] else "budget"
+            # BUG-54: checks never sent carry the reason the cut-off saw — a slow
+            # OSV.dev is "took too long", not "could not be reached"
+            why = ("budget" if not state["tripped"] else "timeout" if state["slow"] else "offline")
     finally:
         pool.shutdown(wait=True)            # in-flight checks end on their own timeouts
     return [ch.cve_finding(pkg, cve=raw if raw is not None else {"status": "failed", "why": why})
@@ -2908,10 +2935,10 @@ def _manifest_cve_findings(pkgs: list) -> list:
 
 def _scan_manifest(path_str: str) -> int:
     """Check every package named in a requirements / lock / manifest file.
-    Returns 0 nothing on the blocklist, 10 BLOCKED, 11 SUSPICIOUS, 3 a name is
-    not on the registry, 12/1 one or more could not be checked, 2 the file
-    could not be read as a manifest. Worst result wins; "could not check" is
-    never reported as a pass."""
+    Returns 0 nothing on the blocklist, 10 BLOCKED, 11 SUSPICIOUS, 14 a line a
+    person must decide on, 12/1 one or more could not be checked, 2 the file
+    could not be read as a manifest. Worst result wins (14 outranks 12/1);
+    "could not check" is never reported as a pass."""
     from pathlib import Path
     from concurrent.futures import ThreadPoolExecutor
 
@@ -2968,11 +2995,13 @@ def _scan_manifest(path_str: str) -> int:
         findings = cve_future.result()
     results = [(pkg, _with_cve(outcome, finding)) for (pkg, outcome), finding in zip(results, findings)]
 
-    counts = {"no known threat": 0, "blocked": 0, "suspicious": 0, "not on the registry": 0,
-              "not checked": not_checked_extra}
+    counts = {"no known threat": 0, "blocked": 0, "suspicious": 0, "need approval": 0,
+              "not on the registry": 0, "not checked": not_checked_extra}
     worst = EXIT_CLEAN
-    rank = {EXIT_CLEAN: 0, EXIT_NOT_FOUND: 1, EXIT_ERROR: 2, EXIT_RATE_LIMITED: 2,
-            EXIT_SUSPICIOUS: 3, EXIT_BLOCKED: 4}
+    # a line a person must decide on (14) outranks one that could not be checked
+    # (1/12): STILLRUNNING_ALLOW_UNVERIFIED lets a wrapper go on after 1, never 14
+    rank = {EXIT_CLEAN: 0, EXIT_ERROR: 2, EXIT_RATE_LIMITED: 2,
+            EXIT_NEEDS_PERSON: 3, EXIT_SUSPICIOUS: 4, EXIT_BLOCKED: 5}
     for pkg, outcome in results:
         rc = _outcome_exit(outcome)
         if rc == EXIT_CLEAN:
@@ -2980,8 +3009,10 @@ def _scan_manifest(path_str: str) -> int:
         else:
             _print_outcome(pkg, outcome)
             print()
-            counts[{EXIT_BLOCKED: "blocked", EXIT_SUSPICIOUS: "suspicious",
-                    EXIT_NOT_FOUND: "not on the registry"}.get(rc, "not checked")] += 1
+            # BUG-53: counted by what was found, not by exit code alone
+            counts["not on the registry" if outcome.get("status") == "not_found" else
+                   {EXIT_BLOCKED: "blocked", EXIT_SUSPICIOUS: "suspicious",
+                    EXIT_NEEDS_PERSON: "need approval"}.get(rc, "not checked")] += 1
         if rank.get(rc, 2) > rank.get(worst, 0):
             worst = rc
     if not_checked_extra:
@@ -3174,19 +3205,22 @@ _WRAPPER_VERDICT_FN = '''__stillrunning_verdict() {
         0|13) return 0 ;;
         10) echo "stillrunning: BLOCKED '$pkg' — known malicious. See https://stillrunning.io/blocked?pkg=$pkg" >&2; return 1 ;;
         11) echo "stillrunning: BLOCKED '$pkg' — suspicious. Review: https://stillrunning.io/blocked?pkg=$pkg" >&2; return 1 ;;
-        14)
-            # Part of it IS on the blocklist (some versions, or a local override
-            # allows a listed package). Only a person at the keyboard may go on;
-            # STILLRUNNING_ALLOW_UNVERIFIED does not apply.
+        14|3)
+            # A finding a person must decide on: part of it on the blocklist, a
+            # critical known vulnerability, a look-alike of a popular name, or a
+            # name the registry does not have (3 from an older stillrunning).
+            # Only a person at the keyboard may go on; STILLRUNNING_ALLOW_UNVERIFIED
+            # does not apply.
+            local see="stillrunning scan $pkg"
+            [[ -f "$pkg" ]] && see="stillrunning scan-manifest $pkg"
             if [[ "${STILLRUNNING_FAIL_CLOSED:-0}" != "1" && -t 0 && -t 2 ]]; then
-                read -r -p "stillrunning: '$pkg' is on the blocklist (some versions, or allowed only by a local override). Run 'stillrunning scan $pkg' for details. Install anyway? [y/N] " answer
+                read -r -p "stillrunning: '$pkg' needs your approval — run '$see' to see why. Install anyway? [y/N] " answer
                 if [[ "$answer" == "y" || "$answer" == "Y" ]]; then
                     return 0
                 fi
             fi
-            echo "stillrunning: install of '$pkg' stopped — it is on the blocklist (some versions, or allowed only by a local override). Name an exact version, or run 'stillrunning scan $pkg' for details." >&2
+            echo "stillrunning: install of '$pkg' stopped — it needs a person's approval (STILLRUNNING_ALLOW_UNVERIFIED does not apply). Run '$see' to see why." >&2
             return 1 ;;
-        3) why="it is not on the public registry (typo, invented name or private package)" ;;
         12) why="daily scan quota exhausted" ;;
         127) why="the stillrunning CLI is not installed or not on PATH" ;;
         url) why="it installs from a web address or repository, which cannot be looked up" ;;
