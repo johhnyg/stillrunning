@@ -653,7 +653,11 @@ What it does not cover, stated plainly.
   keyboard, and `STILLRUNNING_ALLOW_UNVERIFIED=1` lets it through with a
   warning. A critical or unknown-severity vulnerability makes it exit 14,
   which only a person at the keyboard can approve. Unlike the hook, `scan`
-  keeps no saved state, so each run asks OSV.dev again. An install that names a range, a tag or `--pre` is held
+  keeps no saved state, so each run asks OSV.dev again. `scan-manifest` asks
+  for up to 8 packages at once under one limit for the whole file (30 s plus
+  0.1 s per line, at most 90 s),
+  and stops asking once its first 8 checks all find OSV.dev unreachable; a
+  check that did not finish is "not checked", never a pass. An install that names a range, a tag or `--pre` is held
   when any version of that package has a critical vulnerability, because the
   version it would fetch cannot be worked out. `STILLRUNNING_ALLOW_UNVERIFIED=1`
   lets a "could not run" hold through (with a warning), never a hold for a
