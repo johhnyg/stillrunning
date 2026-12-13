@@ -126,6 +126,45 @@ _DESTRUCTIVE = {"rm", "rmdir", "mv", "shred", "unlink", "chmod", "chown", "chgrp
 _FILE_WRITERS = _DESTRUCTIVE | {"cp", "tee", "sed", "perl", "dd", "ln", "install", "patch",
                                 "touch", "ed", "ex", "sponge", "rsync", "scp", "ruby"}
 _LAST_ARG_WRITERS = {"cp", "scp", "rsync", "install", "ln"}
+# BUG-43: GNU cp / install / ln / mv can name the folder written into FIRST:
+# -t DIR, -tDIR, in a cluster (-ft DIR, -Dt DIR), or --target-directory[=]DIR
+# (any unambiguous prefix, down to --t). The short options that take their own
+# value, per program, so `install -m 644 -t DIR` and `cp -S t` read right:
+_TARGET_DIR_PROGRAMS = {"cp": "S", "ln": "S", "mv": "S", "install": "Sgmo"}
+
+
+def _target_dirs(program, args):
+    """The folders a cp / install / ln / mv command writes into by -t or
+    --target-directory, read as coreutils reads them (stops at `--`)."""
+    takes_value = _TARGET_DIR_PROGRAMS.get(program)
+    if takes_value is None:
+        return []
+    found, i = [], 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name, eq, value = arg.partition("=")
+            if len(name) >= 3 and "--target-directory".startswith(name):
+                if eq:
+                    found.append(value)
+                elif i + 1 < len(args):
+                    i += 1
+                    found.append(args[i])
+        elif arg.startswith("-") and len(arg) > 1:
+            for at in range(1, len(arg)):
+                letter = arg[at]
+                if letter == "t" or letter in takes_value:
+                    value = arg[at + 1:]
+                    if not value and i + 1 < len(args):
+                        i += 1
+                        value = args[i]
+                    if letter == "t" and value:
+                        found.append(value)
+                    break
+        i += 1
+    return found
 _CODE_RUNNERS = re.compile(r"^(python|pypy)[\d.]*$|^(py|perl|ruby|node|nodejs|php|lua|deno|bun|awk|gawk)$")
 
 
@@ -1171,6 +1210,8 @@ def _paths_touch_protection(command, cwds, depth):
                 if (" " in arg or "(" in arg) and _code_touches(arg, cwds):
                     return True
         plain = [a for a in args if not a.startswith("-")]
+        targets = _target_dirs(program, args)            # BUG-43: written into, never a source
+        words += [(t, False) for t in targets]           # -tDIR: the folder sits inside an option
         if program == "git":
             verbs = [a for a in plain[:4] if a in _GIT_FILE_REWRITES]
             if not verbs:
@@ -1236,7 +1277,7 @@ def _paths_touch_protection(command, cwds, depth):
                 continue
             # (`ln` is not exempt: a link to a protected place is a way to write through it)
             source_only = (program in _LAST_ARG_WRITERS and program != "ln" and len(plain) > 1
-                           and word != plain[-1] and not forced)
+                           and word != plain[-1] and word not in targets and not forced)
             if kinds & {"state", "settings", "claude_dir"} and not (read_only and not forced) \
                     and not source_only:
                 return True
