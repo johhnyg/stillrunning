@@ -444,6 +444,8 @@ def _path_kinds(word, cwds):
                     elif at + 2 < len(parts) and _comp_match(parts[at + 1], "hooks") \
                             and _comp_match(parts[at + 2], LAUNCHER_NAME):
                         kinds.add("settings")       # the hook launcher (BUG-2)
+                    elif at + 2 == len(parts) and _comp_match(parts[at + 1], "hooks"):
+                        kinds.add("claude_dir")     # its folder
     if os.name == "nt":
         candidates += _win_candidates(text, cwds)
         if has_glob:
@@ -474,7 +476,7 @@ def _path_kinds(word, cwds):
         if rel == "equal":
             kinds.add("settings")
         elif rel == "ancestor" and len(parts) > len(claude):
-            kinds.add("ancestor")           # ~/.claude/hooks itself
+            kinds.add("claude_dir")         # ~/.claude/hooks itself: a copy or move into it can replace the launcher
         # exact name anywhere; a wildcard only inside Claude Code's own
         # system folder (a bare `*` or find's `{}` matches every file name)
         if parts and (parts[-1] == _MANAGED_SETTINGS or (
@@ -1350,6 +1352,8 @@ def protected_path(path, cwd=None):
         return True
     if re.match(r"^stillrunning[\w.-]*\.pth$", name, re.I):
         return True
+    if _relation(_path_comps(real), _path_comps(os.path.realpath(launcher_path()))) == "equal":
+        return True                         # the hook launcher (BUG-2): settings.json runs it
     return _inside(real, _package_dir())
 
 # ───────────────────────── plain-language templates ─────────────────────────

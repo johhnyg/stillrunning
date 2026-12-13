@@ -149,12 +149,14 @@ def test_touching_the_launcher_is_asked_about(tmp_path):
     home, copy, entry, hook = _install_from_copy(tmp_path)
     with _as_home(home):
         launcher = hook.launcher_path()
-        for command in (f"rm {launcher}", f"echo x > {launcher}", f"cp /dev/null {launcher}",
-                        f"rm -rf {os.path.dirname(launcher)}",
+        # Every spelling and operation, per OS: tests/test_windows_real.py ("the hook launcher").
+        # A bare `C:\…` word is not used: unquoted, bash reads the backslashes as escapes.
+        for command in (f"rm '{launcher}'", f"echo x > '{launcher}'",
                         "cd \"$X\" && echo x > .claude/hooks/stillrunning_hook.py"):
             assert hook.decide(command, env={})["action"] in ("ask", "deny"), command
         other = os.path.join(os.path.dirname(launcher), "my_own_hook.py")   # the user's own hooks
-        assert hook.decide(f"echo x > {other}", env={})["action"] == "allow"
+        assert hook.decide(f"echo x > '{other}'", env={})["action"] == "allow"
+        assert not hook.protected_path(other)
 
 
 # ── status and uninstall ──
