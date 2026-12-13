@@ -2429,9 +2429,7 @@ def _finish_setup(interactive: bool) -> bool:
     print("  YOU ARE NOT PROTECTED. Setup finished, but nothing checks the packages you install.")
     if not (interactive and sys.stdin.isatty()):
         print("  (Setup changes your Claude Code settings only when you type yes in a terminal.)")
-    print("  To get protected, run one of:")
-    print("      stillrunning --hook-claude-code    (installs made by Claude Code)")
-    print("      stillrunning shell-install         (installs typed in your terminal)")
+    print('  To get protected, follow "To fix it" above.')        # the commands are named there once
     print("  " + "!" * 60)
     print()
     return False
