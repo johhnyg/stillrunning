@@ -18,6 +18,8 @@ import shutil
 import subprocess
 import sys
 
+from test_fail_closed import _ordinary_stack
+
 PKG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "stillrunning")
 
 
@@ -55,7 +57,7 @@ def _install_from_copy(tmp_path):
     return home, copy, entries[0], hook
 
 
-def _run_registered(command, home, shell_command=None, stdin=None):
+def _run_registered(command, home, shell_command=None, stdin=None, preexec_fn=None):
     """Run the exact command settings.json registers, as Claude Code does."""
     env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
     if os.name == "nt":
@@ -64,7 +66,7 @@ def _run_registered(command, home, shell_command=None, stdin=None):
         stdin = json.dumps({"tool_name": "Bash", "tool_input": {"command": shell_command},
                             "cwd": os.getcwd()})
     return subprocess.run(shlex.split(command), input=stdin, capture_output=True, text=True,
-                          encoding="utf-8", env=env, timeout=60)
+                          encoding="utf-8", env=env, timeout=60, preexec_fn=preexec_fn)
 
 
 # ── the bug ──
@@ -93,19 +95,24 @@ def test_launcher_still_runs_the_real_hook_while_the_package_is_installed(tmp_pa
 
 def test_launcher_answers_exactly_as_the_hook_run_directly(tmp_path):
     """Same exit code and output through the launcher as `python -I -S claude_hook.py`,
-    including the fail-closed exit 2 on input too deeply nested to parse."""
+    including the fail-closed exit 2 on input too deeply nested to parse.
+    The deep input runs on an ordinary 8 MB stack, as in test_fail_closed: on
+    Python 3.14+ with an unlimited stack it parses, is not a hook event, and
+    both rightly exit 0 (python:3.15-slim CI)."""
     home, copy, entry, _ = _install_from_copy(tmp_path)
     parts = shlex.split(entry["command"])
     direct = " ".join(shlex.quote(p) for p in parts[:3] + parts[4:])    # drop the launcher
     deep = "[" * 100000 + "]" * 100000
     for stdin in ("{not json", deep, json.dumps({"tool_name": "Bash",
                   "tool_input": {"command": "npm i axois"}, "cwd": os.getcwd()})):
-        a = _run_registered(entry["command"], home, stdin=stdin)
-        b = _run_registered(direct, home, stdin=stdin)
+        stack = _ordinary_stack() if stdin is deep else None
+        a = _run_registered(entry["command"], home, stdin=stdin, preexec_fn=stack)
+        b = _run_registered(direct, home, stdin=stdin, preexec_fn=stack)
         untimed = lambda text: re.sub(r"\\u00b7 \d+ ms", "TIMING", text)  # noqa: E731
         assert (a.returncode, untimed(a.stdout)) == (b.returncode, untimed(b.stdout)), \
             (a.returncode, b.returncode)
-    assert _run_registered(entry["command"], home, stdin=deep).returncode == 2
+    r = _run_registered(entry["command"], home, stdin=deep, preexec_fn=_ordinary_stack())
+    assert r.returncode == 2, (r.returncode, r.stderr[-300:])
 
 
 def test_deleting_stillrunning_data_folder_does_not_block_tool_calls(tmp_path):
