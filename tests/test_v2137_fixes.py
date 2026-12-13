@@ -146,7 +146,7 @@ def test_wrappers_share_the_verdict_function(script):
     (1, "0", False, "stopped"),          # Session 135: unverified needs approval by default
     (12, "0", False, "quota"),
     (127, "0", False, "not installed"),
-    (3, "0", False, "not on the public registry"),
+    (3, "0", False, "needs a person's approval"),   # BUG-51: 3 from an older stillrunning
     (1, "1", False, "stopped"),
     (127, "1", False, "stopped"),
     (10, "1", False, "known malicious"),
@@ -238,10 +238,11 @@ def test_scan_stale_data_is_1(cli_scan):
     assert rc == cli.EXIT_ERROR
 
 
-def test_scan_not_on_registry_is_3(cli_scan):
+def test_scan_not_on_registry_needs_a_person(cli_scan):
+    # BUG-51: was 3, which the wrappers let STILLRUNNING_ALLOW_UNVERIFIED wave through
     rc, _ = cli_scan({"check-package": {"verdict": "UNKNOWN", "status": "not_in_threat_database"},
                       "pypi.org": (404, {})})
-    assert rc == cli.EXIT_NOT_FOUND == 3
+    assert rc == cli.EXIT_NEEDS_PERSON == 14
 
 
 def test_scan_unknown_without_a_completed_lookup_is_not_a_pass(cli_scan):
@@ -264,13 +265,15 @@ def test_conda_wrapper_uses_the_same_policy():
 
 
 def test_wrapper_exit_3_needs_approval():
-    """Session 135: "not on the registry" (typo, invented or private name) is
-    unverified — it needs approval instead of passing with a note."""
+    """Session 135: "not on the registry" (typo, invented or private name) needs
+    approval instead of passing with a note. BUG-51: it is a finding, so
+    STILLRUNNING_ALLOW_UNVERIFIED does not wave it through (3 now only comes
+    from an older stillrunning; scan itself exits 14)."""
     script = _verdict_fn() + "\n__stillrunning_verdict demo 3\n"
     r = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                        env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL)
-    assert r.returncode == 1 and "not on the public registry" in r.stderr
+    assert r.returncode == 1 and "needs a person's approval" in r.stderr
     r = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                        stdin=subprocess.DEVNULL,
                        env={"PATH": "/usr/bin:/bin", "STILLRUNNING_ALLOW_UNVERIFIED": "1"})
-    assert r.returncode == 0 and "NOT checked" in r.stderr
+    assert r.returncode == 1 and "NOT checked" not in r.stderr

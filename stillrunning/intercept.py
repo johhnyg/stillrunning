@@ -362,6 +362,19 @@ def _engine_verdict(ecosystem: str, package: str, version: str = None) -> tuple[
         cve_pool.shutdown(wait=True)
     status = outcome.get("status")
     registry = ch.REGISTRY_NAME.get(ecosystem, "the public registry")
+    kind, reason = _engine_findings(ch, ecosystem, package, status, outcome, cve_future, registry)
+    # BUG-3: a look-alike of a popular name is a finding a person decides on,
+    # whatever else was found — unless it is blocked anyway or the user's own
+    # override allows it. Never waved through by STILLRUNNING_ALLOW_UNVERIFIED.
+    twin = (ch.held_lookalike(ecosystem, package)
+            if status not in ("blocked", "suspicious", "override", "override_blocked") else None)
+    if twin and kind != "BLOCKED":
+        text = ch.explain("lookalike", name=package, lookalike=twin)
+        return "WARN", text if kind == "OK" else f"{text} Also: {reason}"
+    return kind, reason
+
+
+def _engine_findings(ch, ecosystem, package, status, outcome, cve_future, registry):
     if status == "blocked":
         advisory = outcome.get("advisory")
         return "BLOCKED", (f"Package '{package}' is in known-malicious list"
@@ -372,7 +385,10 @@ def _engine_verdict(ecosystem: str, package: str, version: str = None) -> tuple[
     if status == "suspicious":
         return "WARN", f"'{package}' is on an older watch list with no public report behind it"
     if status == "not_found":
-        return "UNVERIFIED", f"Package '{package}' not found on {registry}"
+        # BUG-51: the registry answered "no such package" — a finding, not a
+        # check that could not run (typo, invented name or a private package)
+        return "WARN", (f"Package '{package}' not found on {registry} — check the spelling; "
+                        f"approve only if it comes from your own private index")
     note = ""
     if status in ("ok", "override"):
         # BUG-48: the vulnerability check, with the Claude Code hook's rules
