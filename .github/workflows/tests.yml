@@ -53,8 +53,37 @@ jobs:
       - name: Run the tests
         # Three tests fail on main and are tracked separately; they are
         # skipped here so a red run always means something new broke.
+        # The same three are skipped in the "wheel" job below and in release.yml.
         run: >
           python -m pytest -q -p no:cacheprovider -rxs tests/
           --deselect tests/test_v230_fixes.py::TestScanCommand::test_scan_blocked_package_returns_1
           --deselect tests/test_v230_fixes.py::TestScanCommand::test_scan_nonexistent_package_returns_2
           --deselect tests/test_v250_fixes.py::TestVersionUpdate::test_version_is_250
+
+  wheel:
+    # Exactly what release.yml's "Build and check" job does before a PyPI upload,
+    # minus the tag checks, so a release never meets a failure for the first time.
+    # 2.15.0's first release run failed here on a test this file had always skipped.
+    name: built wheel (release check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build sdist and wheel
+        run: |
+          python3 -m pip install --no-cache-dir "build==1.2.2" "twine==6.1.0"
+          python3 -m build
+          python3 -m twine check --strict dist/*
+      - name: Test the built wheel
+        # Keep this command (and its environment: none) equal to release.yml's.
+        run: |
+          python3 -m pip install --no-cache-dir dist/*.whl pytest
+          python3 -m pytest -q -x tests -k "not test_s135_" -p no:cacheprovider \
+            --deselect tests/test_v230_fixes.py::TestScanCommand::test_scan_blocked_package_returns_1 \
+            --deselect tests/test_v230_fixes.py::TestScanCommand::test_scan_nonexistent_package_returns_2 \
+            --deselect tests/test_v250_fixes.py::TestVersionUpdate::test_version_is_250
