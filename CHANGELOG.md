@@ -7,14 +7,48 @@
 > installer is not tested. SIEM, SSO and compliance were tier flags only,
 > never built.
 
-## Unreleased (not published)
+## 2.15.0 — December 13, 2026
 
-Six batches since 2.14.3, newest first below. Three change behaviour: the
-offline blocklist changes what is blocked (below), the hook failing closed
-changes what is blocked (a crash or timeout of the hook now blocks, and a
-command over the 128K-character limit is asked about), and setup changes the
-exit code of `--setup` (BREAKING, below). The other three change nothing that
-is checked or blocked.
+Seven batches since 2.14.3, newest first below. Four change behaviour: the
+uninstall fix changes how the hook is registered and lets a call through when
+the package has been removed (below), the offline blocklist changes what is
+blocked (below), the hook failing closed changes what is blocked (a crash or
+timeout of the hook now blocks, and a command over the 128K-character limit is
+asked about), and setup changes the exit code of `--setup` (BREAKING, below).
+The other three change nothing that is checked or blocked.
+
+### Uninstall no longer blocks Claude Code; launcher checks (PR #13, #14, 2026-12-13)
+
+- **`pip uninstall stillrunning` no longer blocks every Claude Code tool call
+  (BUG-2).** Before, settings.json kept running a claude_hook.py that no
+  longer existed; Python exited 2 and every Bash/Write/Edit call was refused
+  until settings.json was edited by hand. The hook is now registered through a
+  small launcher in `~/.claude/hooks/stillrunning_hook.py`, outside
+  site-packages and `~/.stillrunning`. Run `stillrunning --hook-claude-code`
+  once after upgrading to switch an existing registration to the launcher.
+  - Package removed (hook file not found): the call goes ahead and Claude Code
+    shows "protection is off" on every call. This is the only case that lets a
+    call through.
+  - Any other launcher problem (missing or wrong path, unreadable file, a hook
+    that fails to load) blocks the call.
+  - `--uninstall-hook-claude-code` removes the launcher after settings.json no
+    longer names it.
+- **status, `--doctor` and the panel detect old, unreadable and modified
+  launchers (BUG-36, BUG-39, BUG-40, BUG-41).** A hook registered by 2.14.3 or
+  older still runs claude_hook.py directly, so `pip uninstall` would still
+  block; status says so and names the fix. The hook shows "off" unless both
+  the launcher and the hook exist.
+- **Self-protection covers the launcher and `-t DIR` (BUG-43).** The hook asks
+  before anything changes or deletes the launcher or `~/.claude/hooks`; your
+  other hooks there are untouched. `cp -t DIR SRC`, `install -t DIR SRC` and
+  the attached forms (`-tDIR`, `-ft DIR`, `-Dt DIR`) are now read as writing
+  into DIR, for every protected folder.
+- **The remedy is shown once (BUG-42).** status, `--doctor` and the panel no
+  longer repeat `stillrunning --hook-claude-code` inside the reason and again
+  on the next-step line. Text only.
+- **By design (BUG-37, BUG-38):** a crash or timeout of the hook still blocks
+  the call; the registration's onFailure is block.
+- Not covered: a deleted venv or interpreter (exit 127), tracked separately.
 
 ### Offline blocklist; no downgrade when the lookup cannot complete (2026-11-25)
 
