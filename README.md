@@ -643,8 +643,17 @@ What it does not cover, stated plainly.
   Advisory word, else the CVSS v3 score; a record with only a CVSS v4 vector
   (or no score) has unknown severity, and an install of a version with such a
   record is held.
-- **The install-time CVE hold** runs in the Claude Code hook only, not in the
-  terminal wrappers. An install that names a range, a tag or `--pre` is held
+- **The install-time CVE hold** runs in the Claude Code hook, in `stillrunning
+  scan` / `scan-manifest` (and so in the terminal wrappers, which act on
+  scan's exit code) and in `stillrunning-intercept`, with the same rules. A
+  package that is not on the blocklist makes `scan` exit 0 only when the
+  vulnerability check also ran (or is switched off with
+  `STILLRUNNING_CVE_CHECK=0`). When the check could not run, `scan` exits 1
+  ("NOT fully checked"): the wrappers ask, or stop when nobody is at the
+  keyboard, and `STILLRUNNING_ALLOW_UNVERIFIED=1` lets it through with a
+  warning. A critical or unknown-severity vulnerability makes it exit 14,
+  which only a person at the keyboard can approve. Unlike the hook, `scan`
+  keeps no saved state, so each run asks OSV.dev again. An install that names a range, a tag or `--pre` is held
   when any version of that package has a critical vulnerability, because the
   version it would fetch cannot be worked out. `STILLRUNNING_ALLOW_UNVERIFIED=1`
   lets a "could not run" hold through (with a warning), never a hold for a

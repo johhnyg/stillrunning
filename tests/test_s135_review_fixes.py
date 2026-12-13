@@ -145,6 +145,8 @@ def test_unpinned_with_no_flags_still_resolves_the_latest(monkeypatch):
 
 def test_scan_and_wrappers_inherit_the_range_rule(monkeypatch, capsys):
     _stub_engine(monkeypatch, {"1.14.1": "blocked"})
+    # scan also runs the vulnerability check (BUG-48); here it answers "none found"
+    monkeypatch.setattr(ch, "cve_lookup", lambda *a, **k: {"status": "none"})
     monkeypatch.setattr(cli, "_SCAN_TIMEOUT", 0, raising=False)
     assert cli._split_spec3("axios<1.15") == ("axios", None, "<1.15")
     assert cli._split_spec3("axios@^1.14.0", npm=True) == ("axios", None, "^1.14.0")
