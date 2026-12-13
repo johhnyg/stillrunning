@@ -24,6 +24,8 @@ export type Shield = {
   week: Counts | null
   blocklistSize: number | null
   blocklistAgeHours: number | null
+  /** Hours since the hook last heard the list's age; age is null once this is over 24. */
+  blocklistCheckedHours: number | null
   decisions: Decision[]
   /** Ids of the commands the person chose not to be asked about again. */
   remembered: string[]
