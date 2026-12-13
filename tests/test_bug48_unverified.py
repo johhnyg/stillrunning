@@ -142,6 +142,41 @@ def test_scan_manifest_counts_it_as_not_checked(engine, tmp_path, capsys):
     assert "NOT fully checked" in out, out
 
 
+# ── no vulnerability check outlives the call that started it (PR #23, macOS CI) ──
+@pytest.fixture
+def slow_cve(engine, monkeypatch):
+    """A vulnerability check that takes a while; records whether it is still running."""
+    state = {"running": 0}
+    gate = threading.Event()
+
+    def cve(pkg, *a, **k):
+        state["running"] += 1
+        gate.wait(0.5)
+        state["running"] -= 1
+        return dict(CVE_NONE)
+    monkeypatch.setattr(ch, "cve_lookup", cve)
+    yield state
+    gate.set()
+
+
+def test_scan_of_a_blocked_package_leaves_no_check_running(engine, slow_cve, capsys):
+    engine["lookup"] = {"status": "blocked", "advisory": None}
+    assert cli._scan_package("requests") == cli.EXIT_BLOCKED
+    assert slow_cve["running"] == 0, "a vulnerability check is still running after scan returned"
+
+
+def test_intercept_of_a_blocked_package_leaves_no_check_running(engine, slow_cve):
+    engine["lookup"] = {"status": "blocked", "advisory": None}
+    assert intercept._engine_verdict("pip", "requests")[0] == "BLOCKED"
+    assert slow_cve["running"] == 0, "a vulnerability check is still running after the verdict"
+
+
+def test_intercept_of_an_unchecked_package_leaves_no_check_running(engine, slow_cve):
+    engine["lookup"] = {"status": "unverified", "why": "offline"}
+    assert intercept._engine_verdict("pip", "requests")[0] == "UNVERIFIED"
+    assert slow_cve["running"] == 0
+
+
 # ── stillrunning-intercept ──
 class _Pip:
     def __init__(self):

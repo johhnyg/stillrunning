@@ -2684,7 +2684,10 @@ def _check_one(ecosystem: str, name: str, version=None, spec=None, uncertain=Fal
                                      "(the check hit an internal error)")
         if finding:
             outcome = dict(outcome, cve=finding)
-    cve_pool.shutdown(wait=False)
+    # The check never outlives this call, whatever the lookup said (PR #23: a
+    # check left running reached the network after its caller had returned).
+    # The CLI waited anyway: Python joins these threads when the process exits.
+    cve_pool.shutdown(wait=True)
     return pkg, outcome
 
 

@@ -351,13 +351,15 @@ def _engine_verdict(ecosystem: str, package: str, version: str = None) -> tuple[
     cve_pool = ThreadPoolExecutor(max_workers=1)
     cve_future = cve_pool.submit(ch.cve_finding, dict(pkg, spec=version) if version and not exact
                                  else dict(pkg))
-    cve_pool.shutdown(wait=False)
     try:
         outcome = ch.lookup(pkg, token=ch.resolve_token()[0])
     except Exception as exc:
         print(f"[stillrunning] WARNING: lookup for {package} failed ({type(exc).__name__}: {exc})",
               file=sys.stderr)
         return "UNVERIFIED", f"'{package}' was NOT checked (lookup failed)"
+    finally:
+        # the check never outlives this call, whatever the lookup said (PR #23)
+        cve_pool.shutdown(wait=True)
     status = outcome.get("status")
     registry = ch.REGISTRY_NAME.get(ecosystem, "the public registry")
     if status == "blocked":
