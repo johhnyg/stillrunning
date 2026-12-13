@@ -7,6 +7,48 @@
 > installer is not tested. SIEM, SSO and compliance were tier flags only,
 > never built.
 
+## Unreleased (not published)
+
+**BREAKING (BUG-48), for 2.16.0:** `stillrunning scan` exit 0 now means every
+check ran: not on the blocklist, and the vulnerability check ran. The pip/npm
+wrappers and `stillrunning-intercept` now stop when a check can't run and
+nobody is at the keyboard, where before they installed.
+`STILLRUNNING_ALLOW_UNVERIFIED=1` is the way out: it installs with a warning.
+It never applies to a blocklisted package or a critical vulnerability.
+
+### `scan`, the terminal wrappers and `stillrunning-intercept` no longer pass what could not be checked (BUG-48, BREAKING, 2026-12-13)
+
+Changes behaviour: some installs that went ahead now ask, or stop when nobody
+is at the keyboard. **`stillrunning scan` exit 0 changes meaning.**
+
+- **Before:** `stillrunning scan` looked a package up on the blocklist only.
+  "Not listed" exited 0 with ✓ even when the vulnerability check (OSV.dev)
+  could not run, so the pip and npm wrappers installed without asking.
+  `stillrunning-intercept` printed "✅ CLEAN", and with no terminal went on
+  "despite warnings". In the same case the Claude Code hook asks.
+- **Now** `scan`, `scan-manifest` and `stillrunning-intercept` also run the
+  vulnerability check, alongside the lookup and with the hook's rules:
+  - **The check could not run:** `scan` exits 1 ("NOT fully checked") and
+    names what could not be verified. The wrappers ask on a terminal and stop
+    without one; `STILLRUNNING_ALLOW_UNVERIFIED=1` installs with a warning,
+    and `STILLRUNNING_FAIL_CLOSED=1` always stops.
+  - **A critical or unknown-severity known vulnerability** (or one in reach
+    of a range): `scan` exits 14. Only a person at the keyboard can approve
+    it; `STILLRUNNING_ALLOW_UNVERIFIED=1` does not apply.
+  - **Non-critical vulnerabilities** are shown as "not held" and still exit 0.
+- `stillrunning-intercept` follows the same rules as the wrappers, and never
+  says "CLEAN". Its ✓ line says "not on the blocklist (this is not a
+  guarantee)".
+- **Exit 0 now means** "not on the blocklist, and the vulnerability check ran"
+  (or was switched off with `STILLRUNNING_CVE_CHECK=0`). A script that read
+  exit 0 as "not on the blocklist" now sees 1 or 14 in the cases above.
+- **Where OSV.dev is blocked** (a proxy or firewall), wrapper installs now ask
+  or stop where they used to go ahead, as the hook already did. Set
+  `STILLRUNNING_ALLOW_UNVERIFIED=1` to keep installing with a warning.
+- Unchanged: the blocklist verdicts (10 blocked, 11 suspicious, 3 not on the
+  registry), and that "existence on PyPI not verified" alone does not hold an
+  install (as in the hook).
+
 ## 2.15.1 — December 13, 2026
 
 Fixes since 2.15.0, newest first. One changes what is asked: `cp -t` and
@@ -54,39 +96,6 @@ Text only.
 - Tests: the three stale tests assert today's behaviour and are no longer
   skipped; tests that reach OSV.dev carry a `network` marker; the release
   workflow's wheel check tests the built wheel.
-
-### `scan`, the terminal wrappers and `stillrunning-intercept` no longer pass what could not be checked (BUG-48, 2026-12-13)
-
-Changes behaviour: some installs that went ahead now ask, or stop when nobody
-is at the keyboard. **`stillrunning scan` exit 0 changes meaning.**
-
-- **Before:** `stillrunning scan` looked a package up on the blocklist only.
-  "Not listed" exited 0 with ✓ even when the vulnerability check (OSV.dev)
-  could not run, so the pip and npm wrappers installed without asking.
-  `stillrunning-intercept` printed "✅ CLEAN", and with no terminal went on
-  "despite warnings". In the same case the Claude Code hook asks.
-- **Now** `scan`, `scan-manifest` and `stillrunning-intercept` also run the
-  vulnerability check, alongside the lookup and with the hook's rules:
-  - **The check could not run:** `scan` exits 1 ("NOT fully checked") and
-    names what could not be verified. The wrappers ask on a terminal and stop
-    without one; `STILLRUNNING_ALLOW_UNVERIFIED=1` installs with a warning,
-    and `STILLRUNNING_FAIL_CLOSED=1` always stops.
-  - **A critical or unknown-severity known vulnerability** (or one in reach
-    of a range): `scan` exits 14. Only a person at the keyboard can approve
-    it; `STILLRUNNING_ALLOW_UNVERIFIED=1` does not apply.
-  - **Non-critical vulnerabilities** are shown as "not held" and still exit 0.
-- `stillrunning-intercept` follows the same rules as the wrappers, and never
-  says "CLEAN". Its ✓ line says "not on the blocklist (this is not a
-  guarantee)".
-- **Exit 0 now means** "not on the blocklist, and the vulnerability check ran"
-  (or was switched off with `STILLRUNNING_CVE_CHECK=0`). A script that read
-  exit 0 as "not on the blocklist" now sees 1 or 14 in the cases above.
-- **Where OSV.dev is blocked** (a proxy or firewall), wrapper installs now ask
-  or stop where they used to go ahead, as the hook already did. Set
-  `STILLRUNNING_ALLOW_UNVERIFIED=1` to keep installing with a warning.
-- Unchanged: the blocklist verdicts (10 blocked, 11 suspicious, 3 not on the
-  registry), and that "existence on PyPI not verified" alone does not hold an
-  install (as in the hook).
 
 ### The threat list's age is no longer guessed after a day without a lookup (2026-12-13)
 
