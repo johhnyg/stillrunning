@@ -33,7 +33,6 @@ def scan(monkeypatch):
         monkeypatch.setattr(hook, "_get_api_token", lambda: token)
         monkeypatch.setattr(hook, "_distribution_for", lambda name: dist)
         monkeypatch.setattr(hook, "_save_flagged", lambda n, s, r: flagged.append((n, s)))
-        monkeypatch.setattr(hook, "_send_alert", lambda *a, **k: None)
 
         def fake_urlopen(req, timeout=30):
             calls.append(req)

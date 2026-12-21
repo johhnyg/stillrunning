@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """
-StillRunning v1.2 — Lightweight process monitor with Telegram alerts and Shield security.
+stillrunning command line: package checks before installs, the Claude Code
+hook, setup with no questions (autosetup.py) and the protection report.
 
-Usage:
-    Quick start:  python3 stillrunning.py --setup
-    Manual:       Edit stillrunning.yaml, then run: screen -dmS stillrunning python3 stillrunning.py
-    Commands:     Text "status" or "help" to your Telegram bot
+2.17.0 removed the server monitor (process watchdog, SSH "shield", Telegram
+alerts and commands, `--add-server`). See CHANGELOG.
 
 Requires: PyYAML (pip install pyyaml)
 """
 from __future__ import annotations  # annotations stay strings: Python 3.8/3.9 can import this module
 
-from stillrunning.apibase import api_base, api_url
-import gzip
+from stillrunning.apibase import api_url
 import json
 import os
 import re
@@ -69,1306 +67,18 @@ if os.environ.get("STILLRUNNING_DEBUG", "").lower() in ("1", "true", "yes"):
 # Config
 # ---------------------------------------------------------------------------
 PACKAGE_CONFIG_FILE = Path(__file__).parent / "stillrunning.yaml"
-CONFIG: dict = {}
 
 
 def config_file(for_write: bool = False) -> Path:
-    """The --setup config: next to the package when this user can write there
-    (root, venv and --user installs), else ~/.stillrunning/stillrunning.yaml
-    (a normal user running a package root installed). Reading falls back to
-    the package copy when the user has none of their own."""
+    """The old setup / monitor config (up to 2.16.0): next to the package when
+    this user can write there, else ~/.stillrunning/stillrunning.yaml. 2.17.0
+    only reads it to migrate it (autosetup.py) and to say monitor mode is gone."""
     if os.access(PACKAGE_CONFIG_FILE.parent, os.W_OK):
         return PACKAGE_CONFIG_FILE
     user = Path.home() / ".stillrunning" / "stillrunning.yaml"
     if for_write or user.exists() or not PACKAGE_CONFIG_FILE.exists():
         return user
     return PACKAGE_CONFIG_FILE
-
-
-class SetupSaveError(Exception):
-    pass
-
-
-class SetupInputError(Exception):
-    pass
-
-
-MENU_ATTEMPTS = 5
-
-
-def _ask_menu_choice(choices: dict) -> str:
-    """Ask until the answer is one of `choices` (Enter = "1"); give up after
-    MENU_ATTEMPTS so piped junk cannot loop forever."""
-    for _ in range(MENU_ATTEMPTS):
-        answer = input("  Choose [1]: ").strip() or "1"
-        if answer in choices:
-            return answer
-        print(f"  {answer[:20]!r} is not one of the choices. Type {', '.join(choices)} and press Enter.")
-    raise SetupInputError(f"no valid choice after {MENU_ATTEMPTS} tries")
-
-
-def _save_setup_config(config: dict) -> Path:
-    """Write the setup config atomically. In the per-user file, owner-only (it
-    can hold a Telegram token), keeping a legacy `token:` / `api_token:`."""
-    path = config_file(for_write=True)
-    in_home = path != PACKAGE_CONFIG_FILE
-    tmp = path.with_suffix(".yaml.tmp")
-    try:
-        if in_home:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                with open(path) as f:
-                    old = yaml.safe_load(f)
-            except FileNotFoundError:
-                old = None
-            except (OSError, ValueError, yaml.YAMLError) as e:
-                print(f"  WARNING: could not read the old {path} ({type(e).__name__}); replacing it.")
-                old = None
-            if isinstance(old, dict):
-                config = {**{k: old[k] for k in ("token", "api_token") if old.get(k)}, **config}
-            try:
-                tmp.unlink()
-            except FileNotFoundError:
-                pass
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            if hasattr(os, "fchmod"):
-                os.fchmod(fd, 0o600)
-            f = os.fdopen(fd, "w")
-        else:
-            f = open(tmp, "w")
-        with f:
-            yaml.dump(config, f, default_flow_style=False, sort_keys=False)
-        os.replace(tmp, path)
-    except OSError as e:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise SetupSaveError(f"could not save the setup config to {path}: {e.strerror or e}") from e
-    return path
-
-
-def load_config() -> dict:
-    global CONFIG
-    config_path = config_file()
-    if not config_path.exists():
-        print(f"ERROR: Config file not found: {config_path}")
-        print("Copy stillrunning.yaml.example to stillrunning.yaml and fill in your config.")
-        sys.exit(1)
-
-    with open(config_path) as f:
-        CONFIG = yaml.safe_load(f) or {}
-
-    # Set defaults
-    CONFIG.setdefault("app_name", "StillRunning")
-    CONFIG.setdefault("working_dir", str(Path(__file__).parent))
-    CONFIG.setdefault("processes", [])
-    CONFIG.setdefault("log_files", [])
-    CONFIG.setdefault("health_file", None)
-    CONFIG.setdefault("health_max_age_sec", 180)
-    CONFIG.setdefault("thresholds", {})
-    CONFIG.setdefault("intervals", {})
-
-    # Threshold defaults
-    thresholds = CONFIG["thresholds"]
-    thresholds.setdefault("cpu_percent", 85)
-    thresholds.setdefault("mem_percent", 85)
-    thresholds.setdefault("disk_percent", 85)
-    thresholds.setdefault("process_mem_mb", 500)
-    thresholds.setdefault("latency_url", None)
-    thresholds.setdefault("latency_warn_ms", 1500)
-
-    # Interval defaults
-    intervals = CONFIG["intervals"]
-    intervals.setdefault("process_check_sec", 30)
-    intervals.setdefault("resource_check_sec", 60)
-    intervals.setdefault("log_archive_sec", 300)
-    intervals.setdefault("health_check_sec", 60)
-    intervals.setdefault("latency_check_sec", 120)
-    intervals.setdefault("heartbeat_sec", 86400)
-    intervals.setdefault("telegram_poll_sec", 5)
-
-    # Restart behavior
-    CONFIG.setdefault("restart_cooldown_sec", 120)
-    CONFIG.setdefault("max_consecutive_failures", 3)
-
-    return CONFIG
-
-
-# ---------------------------------------------------------------------------
-# Paths & state
-# ---------------------------------------------------------------------------
-def get_working_dir() -> Path:
-    return Path(CONFIG.get("working_dir", "."))
-
-
-def get_state_file() -> Path:
-    return Path(__file__).parent / ".stillrunning_state.json"
-
-
-_state: dict = {
-    "restart_cooldowns": {},       # {process_name: last_restart_timestamp}
-    "consecutive_failures": {},    # {process_name: count}
-    "disabled_processes": set(),   # processes that hit max failures
-}
-
-# Subscription features (populated on startup from token validation)
-# Default: free tier features only
-SUBSCRIPTION_FEATURES: list = ["process_monitor", "restart", "alerts"]
-
-
-def load_state() -> None:
-    global _state
-    state_file = get_state_file()
-    try:
-        if state_file.exists():
-            with open(state_file) as f:
-                data = json.load(f)
-                _state["restart_cooldowns"] = data.get("restart_cooldowns", {})
-                _state["consecutive_failures"] = data.get("consecutive_failures", {})
-                _state["disabled_processes"] = set(data.get("disabled_processes", []))
-    except Exception as e:
-        _logger.debug("load_state failed (fresh start): %s", e)
-
-
-def save_state() -> None:
-    """Save state atomically (SESSION 90: temp file + rename)."""
-    try:
-        state_file = get_state_file()
-        tmp_file = state_file.with_suffix(".tmp")
-        with open(tmp_file, "w") as f:
-            json.dump({
-                "restart_cooldowns": _state["restart_cooldowns"],
-                "consecutive_failures": _state["consecutive_failures"],
-                "disabled_processes": list(_state["disabled_processes"]),
-            }, f, indent=2)
-        import os
-        os.replace(tmp_file, state_file)
-    except Exception as e:
-        _logger.debug("save_state failed: %s", e)
-
-
-# ---------------------------------------------------------------------------
-# Telegram
-# ---------------------------------------------------------------------------
-def get_telegram_token() -> str:
-    return CONFIG.get("telegram_bot_token", "")
-
-
-def get_telegram_chat_id() -> str:
-    return str(CONFIG.get("telegram_chat_id", ""))
-
-
-def send_telegram(msg: str) -> bool:
-    """Send a message via Telegram. Returns True on success."""
-    token = get_telegram_token()
-    chat_id = get_telegram_chat_id()
-    if not token or not chat_id:
-        return False
-    try:
-        app_name = CONFIG.get("app_name", "StillRunning")
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        payload = json.dumps({
-            "chat_id": chat_id,
-            "text": f"[{app_name}] {msg}",
-        }).encode()
-        req = urllib.request.Request(
-            url, data=payload, headers={"Content-Type": "application/json"}
-        )
-        urllib.request.urlopen(req, timeout=10)
-        return True
-    except Exception:
-        return False
-
-
-def get_telegram_updates(offset: int = 0) -> list:
-    """Get updates from Telegram bot."""
-    token = get_telegram_token()
-    if not token:
-        return []
-    try:
-        url = f"https://api.telegram.org/bot{token}/getUpdates"
-        params = f"?timeout=1&offset={offset}"
-        req = urllib.request.Request(url + params)
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.load(resp)
-            return data.get("result", [])
-    except Exception:
-        return []
-
-
-def send_telegram_typing(chat_id: str) -> None:
-    """Send typing indicator to Telegram."""
-    token = get_telegram_token()
-    if not token:
-        return
-    try:
-        url = f"https://api.telegram.org/bot{token}/sendChatAction"
-        payload = json.dumps({"chat_id": chat_id, "action": "typing"}).encode()
-        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=5)
-    except Exception:
-        pass
-
-
-# ---------------------------------------------------------------------------
-# Telegram Two-Way Control (AI tier)
-# ---------------------------------------------------------------------------
-_telegram_rate_limit: dict = {}  # {chat_id: [(timestamp, ...), ...]}
-_telegram_conversation: dict = {}  # {chat_id: [{"role": "user/assistant", "content": "..."}, ...]}
-TELEGRAM_RATE_LIMIT = 20  # messages per hour
-TELEGRAM_CONV_MAX = 6  # keep last 6 messages
-
-
-def _sanitize_log_content(text: str) -> str:
-    """Remove potential secrets from log content before sending."""
-    patterns = [
-        r'sk-[a-zA-Z0-9-_]{20,}',              # Anthropic keys
-        r'sk_live_[a-zA-Z0-9]{20,}',           # Stripe live keys
-        r'sk_test_[a-zA-Z0-9]{20,}',           # Stripe test keys
-        r'[a-zA-Z0-9]{32,}:[a-zA-Z0-9-_]{32,}', # API key:secret pairs
-        r'password\s*[=:]\s*\S+',              # password=value
-        r'passwd\s*[=:]\s*\S+',                # passwd=value
-        r'secret\s*[=:]\s*\S+',                # secret=value
-        r'token\s*[=:]\s*[a-zA-Z0-9-_]{10,}',  # token=value
-        r'key\s*[=:]\s*[a-zA-Z0-9-_]{20,}',    # key=value (long)
-        r'Bearer\s+[a-zA-Z0-9-_.]{20,}',       # Bearer tokens
-        r'[0-9a-f]{64}',                       # 64-char hex (common secret format)
-    ]
-    sanitized = text
-    for pattern in patterns:
-        sanitized = re.sub(pattern, '[REDACTED]', sanitized, flags=re.IGNORECASE)
-    return sanitized
-
-
-def _check_telegram_rate_limit(chat_id: str) -> bool:
-    """Check if user is within rate limit. Returns True if allowed."""
-    now = time.time()
-    if chat_id not in _telegram_rate_limit:
-        _telegram_rate_limit[chat_id] = []
-    # Remove old entries (older than 1 hour)
-    _telegram_rate_limit[chat_id] = [ts for ts in _telegram_rate_limit[chat_id] if now - ts < 3600]
-    if len(_telegram_rate_limit[chat_id]) >= TELEGRAM_RATE_LIMIT:
-        return False
-    _telegram_rate_limit[chat_id].append(now)
-    return True
-
-
-def _get_process_logs(process_name: str, lines: int = 20) -> str | None:
-    """Get last N lines of a process log. Only for configured processes."""
-    # SECURITY FIX: Prevent path traversal attacks
-    if not process_name or "/" in process_name or "\\" in process_name or ".." in process_name:
-        return None
-    # Only allow alphanumeric, dash, underscore
-    if not all(c.isalnum() or c in "-_" for c in process_name):
-        return None
-
-    processes = CONFIG.get("processes", [])
-    # Verify process is in config
-    if not any(p.get("name") == process_name or p.get("screen") == process_name for p in processes):
-        return None
-
-    # Try common log paths
-    log_paths = CONFIG.get("log_files", [])
-    working_dir = get_working_dir()
-
-    # Also check standard locations
-    check_paths = [
-        working_dir / f"{process_name}.log",
-        working_dir / "logs" / f"{process_name}.log",
-        Path(f"/var/log/{process_name}.log"),
-    ]
-    # Add configured log files
-    for lf in log_paths:
-        check_paths.append(working_dir / lf.get("path", ""))
-
-    for path in check_paths:
-        try:
-            if path.exists() and path.is_file():
-                with open(path, "r", errors="ignore") as f:
-                    all_lines = f.readlines()
-                    content = "".join(all_lines[-lines:])
-                    return _sanitize_log_content(content)
-        except Exception:
-            continue
-    return None
-
-
-def _restart_configured_process(process_name: str) -> tuple[bool, str]:
-    """Restart a process if it's in the config. Returns (success, message)."""
-    processes = CONFIG.get("processes", [])
-    for proc in processes:
-        if proc.get("name") == process_name or proc.get("screen") == process_name:
-            success = restart_session(proc)
-            if success:
-                return True, f"Restarted {process_name}"
-            else:
-                return False, f"Failed to restart {process_name} (may be on cooldown)"
-    return False, f"Process '{process_name}' not found in config"
-
-
-def _get_ai_context() -> str:
-    """Build context string for AI chat."""
-    processes = CONFIG.get("processes", [])
-    process_status = []
-    for proc in processes:
-        name = proc.get("name", "unknown")
-        screen = proc.get("screen", name)
-        running = is_session_running(screen)
-        status = "UP" if running else "DOWN"
-        process_status.append(f"  {name}: {status}")
-
-    cpu = get_cpu_percent()
-    mem = get_mem_percent()
-    disk = get_disk_percent("/")
-
-    # Get Shield status
-    shield_status = f"Grade {_shield_stats.get('grade', 'A')}, {_shield_stats.get('attacks_today', 0)} attacks today"
-
-    # Get last 5 crashes from process history
-    crashes = []
-    for name, history in list(_process_history.items())[-5:]:
-        for ts, status in history[-5:]:
-            if status == "DOWN":
-                crashes.append(f"{name} at {datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%H:%M')}")
-
-    context = f"""System Status:
-Processes:
-{chr(10).join(process_status) if process_status else '  (none configured)'}
-
-Resources:
-  CPU: {cpu:.1f}% if cpu else 'n/a'
-  Memory: {mem:.1f}% if mem else 'n/a'
-  Disk: {disk:.1f}% if disk else 'n/a'
-
-Shield: {shield_status}
-
-Recent crashes: {', '.join(crashes[-5:]) if crashes else 'none'}
-
-Available commands: status, restart [process], logs [process], shield, help"""
-    return context
-
-
-def _ask_claude(question: str, chat_id: str) -> str | None:
-    """Ask Claude a question with system context. AI tier only."""
-    anthropic_key = CONFIG.get("anthropic_api_key", "")
-    if not anthropic_key:
-        return None
-
-    try:
-        # Get conversation history
-        history = _telegram_conversation.get(chat_id, [])
-
-        # Build context
-        context = _get_ai_context()
-
-        # Build messages
-        messages = [
-            {"role": "user", "content": f"[System context - do not repeat this to user]\n{context}\n\n[User question]\n{question}"}
-        ]
-        # Add conversation history (last 6)
-        for msg in history[-TELEGRAM_CONV_MAX:]:
-            messages.append(msg)
-        messages.append({"role": "user", "content": question})
-
-        payload = json.dumps({
-            "model": "claude-haiku-4-5-20251001",
-            "max_tokens": 500,
-            "system": "You are a helpful server monitoring assistant. Keep responses concise (under 200 words). You can explain process status, suggest fixes, and answer questions about the monitored system. Never execute commands yourself - only explain what the user can do.",
-            "messages": messages[-6:]  # Keep context small
-        }).encode()
-
-        req = urllib.request.Request(
-            "https://api.anthropic.com/v1/messages",
-            data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "x-api-key": anthropic_key,
-                "anthropic-version": "2023-06-01"
-            }
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            result = json.loads(resp.read().decode())
-            response = result.get("content", [{}])[0].get("text", "")
-
-            # Update conversation history
-            if chat_id not in _telegram_conversation:
-                _telegram_conversation[chat_id] = []
-            _telegram_conversation[chat_id].append({"role": "user", "content": question})
-            _telegram_conversation[chat_id].append({"role": "assistant", "content": response})
-            # Trim history
-            _telegram_conversation[chat_id] = _telegram_conversation[chat_id][-TELEGRAM_CONV_MAX:]
-
-            return response
-    except Exception as e:
-        print(f"[stillrunning] Claude API error: {e}", flush=True)
-        return None
-
-
-# ---------------------------------------------------------------------------
-# Screen session management
-# ---------------------------------------------------------------------------
-_restart_lock = threading.Lock()
-
-
-def is_session_running(session_name: str) -> bool:
-    """Check if a screen session exists."""
-    try:
-        result = subprocess.run(
-            ["screen", "-ls"],
-            capture_output=True, text=True, timeout=10,
-        )
-        return session_name in result.stdout
-    except Exception as e:
-        print(f"[stillrunning] WARNING: screen check failed: {e}", flush=True)
-        return True  # Assume alive to avoid false restart
-
-
-def restart_session(process_config: dict) -> bool:
-    """
-    Restart a screen session.
-    Returns True if restart was attempted, False if skipped (cooldown/disabled).
-    """
-    name = process_config["name"]
-    screen = process_config["screen"]
-    script = process_config["script"]
-    cooldown = CONFIG.get("restart_cooldown_sec", 120)
-    max_failures = CONFIG.get("max_consecutive_failures", 3)
-
-    with _restart_lock:
-        now = time.time()
-
-        # Check if disabled due to max failures
-        if name in _state["disabled_processes"]:
-            return False
-
-        # Check cooldown
-        last_restart = _state["restart_cooldowns"].get(name, 0.0)
-        if now - last_restart < cooldown:
-            return False
-
-        # Update state
-        _state["restart_cooldowns"][name] = now
-        failures = _state["consecutive_failures"].get(name, 0) + 1
-        _state["consecutive_failures"][name] = failures
-        save_state()
-
-        # Check if we've hit max failures
-        if failures >= max_failures:
-            _state["disabled_processes"].add(name)
-            save_state()
-            print(f"[stillrunning] DISABLED: {name} after {failures} consecutive failures", flush=True)
-            send_telegram(
-                f"CRITICAL: {name} disabled after {failures} consecutive restart failures.\n"
-                f"Manual intervention required.\n"
-                f"To re-enable: delete {name} from .stillrunning_state.json disabled_processes"
-            )
-            return False
-
-        # Attempt restart
-        try:
-            script_path = get_working_dir() / script
-            print(f"[stillrunning] Restarting {name} (attempt {failures}/{max_failures})", flush=True)
-            subprocess.run(
-                ["screen", "-dmS", screen, "python3", str(script_path)],
-                cwd=str(get_working_dir()),
-                timeout=30,
-            )
-            send_telegram(f"{name} crashed — restarted (attempt {failures}/{max_failures})")
-            return True
-        except Exception as exc:
-            print(f"[stillrunning] Restart failed for {name}: {exc}", flush=True)
-            return False
-
-
-def mark_process_healthy(name: str) -> None:
-    """Reset failure count when process is seen running."""
-    if _state["consecutive_failures"].get(name, 0) > 0:
-        _state["consecutive_failures"][name] = 0
-        save_state()
-
-
-# ---------------------------------------------------------------------------
-# Resource monitoring
-# ---------------------------------------------------------------------------
-def get_cpu_percent() -> float | None:
-    """Two-sample /proc/stat read — 0.5s apart."""
-    try:
-        def read_stat():
-            with open("/proc/stat") as f:
-                line = f.readline()
-            vals = list(map(int, line.split()[1:8]))
-            idle = vals[3]
-            total = sum(vals)
-            return idle, total
-
-        idle1, total1 = read_stat()
-        time.sleep(0.5)
-        idle2, total2 = read_stat()
-        diff_total = total2 - total1
-        diff_idle = idle2 - idle1
-        if diff_total == 0:
-            return None
-        return 100.0 * (1.0 - diff_idle / diff_total)
-    except Exception:
-        return None
-
-
-def get_mem_percent() -> float | None:
-    """Read memory usage from /proc/meminfo."""
-    try:
-        info: dict = {}
-        with open("/proc/meminfo") as f:
-            for line in f:
-                parts = line.split()
-                if len(parts) >= 2:
-                    info[parts[0].rstrip(":")] = int(parts[1])
-        total = info.get("MemTotal", 0)
-        available = info.get("MemAvailable", 0)
-        if total == 0:
-            return None
-        return 100.0 * (1.0 - available / total)
-    except Exception:
-        return None
-
-
-def get_disk_percent(path: str = "/") -> float | None:
-    """Get disk usage percentage for a path."""
-    try:
-        result = subprocess.run(
-            ["df", "-P", path],
-            capture_output=True, text=True, timeout=10,
-        )
-        lines = result.stdout.strip().splitlines()
-        if len(lines) < 2:
-            return None
-        parts = lines[1].split()
-        return float(parts[4].rstrip("%"))
-    except Exception:
-        return None
-
-
-def get_process_memory_kb(process_name: str) -> int | None:
-    """Get RSS memory in KB for a process by name."""
-    try:
-        pgrep_result = subprocess.run(
-            ["pgrep", "-f", process_name],
-            capture_output=True, text=True, timeout=10,
-        )
-        pids = pgrep_result.stdout.strip().split()
-        if not pids:
-            return None
-
-        pid = pids[0]
-        ps_result = subprocess.run(
-            ["ps", "-o", "rss=", "-p", pid],
-            capture_output=True, text=True, timeout=10,
-        )
-        rss_str = ps_result.stdout.strip()
-        if rss_str:
-            return int(rss_str)
-        return None
-    except Exception:
-        return None
-
-
-# ---------------------------------------------------------------------------
-# Latency monitoring
-# ---------------------------------------------------------------------------
-def measure_latency_ms(url: str) -> float | None:
-    """Measure round-trip latency to a URL in milliseconds."""
-    try:
-        start = time.monotonic()
-        req = urllib.request.Request(url, headers={"User-Agent": "StillRunning/1.0"})
-        urllib.request.urlopen(req, timeout=10)
-        return (time.monotonic() - start) * 1000.0
-    except Exception:
-        return None
-
-
-# ---------------------------------------------------------------------------
-# Log archiving
-# ---------------------------------------------------------------------------
-def archive_log(log_config: dict) -> None:
-    """Archive a log file if it exceeds max size."""
-    try:
-        log_path = get_working_dir() / log_config["path"]
-        max_bytes = log_config.get("max_mb", 10) * 1024 * 1024
-        keep = log_config.get("keep_archives", 5)
-
-        if not log_path.exists():
-            return
-        if log_path.stat().st_size < max_bytes:
-            return
-
-        archive_dir = log_path.parent / "log_archives"
-        archive_dir.mkdir(parents=True, exist_ok=True)
-
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        archive = archive_dir / f"{log_path.stem}_{ts}.log.gz"
-
-        # Compress
-        with open(log_path, "rb") as f_in, gzip.open(archive, "wb") as f_out:
-            shutil.copyfileobj(f_in, f_out)
-
-        # Truncate
-        with open(log_path, "r+b") as f:
-            f.truncate(0)
-
-        # Prune old archives
-        archives = sorted(archive_dir.glob(f"{log_path.stem}_*.log.gz"))
-        for old in archives[:-keep]:
-            try:
-                old.unlink()
-            except Exception:
-                pass
-
-        print(f"[stillrunning] Archived {log_path.name} -> {archive.name}", flush=True)
-    except Exception as exc:
-        print(f"[stillrunning] Log archive failed: {exc}", flush=True)
-
-
-def force_log_rotation(log_config: dict) -> None:
-    """Force rotation regardless of size — called when disk critical."""
-    try:
-        log_path = get_working_dir() / log_config["path"]
-        keep = log_config.get("keep_archives", 5)
-
-        if not log_path.exists():
-            return
-
-        archive_dir = log_path.parent / "log_archives"
-        archive_dir.mkdir(parents=True, exist_ok=True)
-
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        archive = archive_dir / f"{log_path.stem}_{ts}.log.gz"
-
-        with open(log_path, "rb") as f_in, gzip.open(archive, "wb") as f_out:
-            shutil.copyfileobj(f_in, f_out)
-
-        with open(log_path, "r+b") as f:
-            f.truncate(0)
-
-        archives = sorted(archive_dir.glob(f"{log_path.stem}_*.log.gz"))
-        for old in archives[:-keep]:
-            try:
-                old.unlink()
-            except Exception:
-                pass
-
-        print(f"[stillrunning] Forced rotation: {log_path.name}", flush=True)
-    except Exception as exc:
-        print(f"[stillrunning] Force rotation failed: {exc}", flush=True)
-
-
-# ---------------------------------------------------------------------------
-# Status summary
-# ---------------------------------------------------------------------------
-def get_status_summary() -> str:
-    """Generate a live status summary."""
-    lines = []
-    app_name = CONFIG.get("app_name", "StillRunning")
-    lines.append(f"=== {app_name} Status ===")
-    lines.append("")
-
-    # Process status
-    processes = CONFIG.get("processes", [])
-    if processes:
-        lines.append("Processes:")
-        for proc in processes:
-            name = proc["name"]
-            screen = proc["screen"]
-            running = is_session_running(screen)
-            disabled = name in _state["disabled_processes"]
-            failures = _state["consecutive_failures"].get(name, 0)
-
-            if disabled:
-                status = "DISABLED"
-            elif running:
-                status = "OK"
-            else:
-                status = "DOWN"
-
-            line = f"  {name}: {status}"
-            if failures > 0 and not disabled:
-                line += f" (failures: {failures})"
-            lines.append(line)
-        lines.append("")
-
-    # Resources
-    cpu = get_cpu_percent()
-    mem = get_mem_percent()
-    disk = get_disk_percent("/")
-
-    lines.append("Resources:")
-    lines.append(f"  CPU:  {cpu:.1f}%" if cpu is not None else "  CPU:  n/a")
-    lines.append(f"  Mem:  {mem:.1f}%" if mem is not None else "  Mem:  n/a")
-    lines.append(f"  Disk: {disk:.1f}%" if disk is not None else "  Disk: n/a")
-
-    # Latency
-    latency_url = CONFIG["thresholds"].get("latency_url")
-    if latency_url:
-        latency = measure_latency_ms(latency_url)
-        lines.append(f"  Latency: {latency:.0f}ms" if latency else "  Latency: n/a")
-
-    lines.append("")
-    lines.append(f"Time: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC")
-
-    return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# Startup check
-# ---------------------------------------------------------------------------
-def startup_check() -> None:
-    """Verify all configured processes are running at startup."""
-    print("[stillrunning] Running startup check...", flush=True)
-
-    processes = CONFIG.get("processes", [])
-    if not processes:
-        print("[stillrunning] No processes configured", flush=True)
-        return
-
-    all_ok = True
-    problems = []
-    ok_count = 0
-
-    for proc in processes:
-        name = proc["name"]
-        screen = proc["screen"]
-
-        if name in _state["disabled_processes"]:
-            problems.append(f"{name}: DISABLED (hit max failures)")
-            all_ok = False
-        elif not is_session_running(screen):
-            problems.append(f"{name}: NOT RUNNING")
-            all_ok = False
-        else:
-            print(f"  {name}: OK", flush=True)
-            ok_count += 1
-
-    if all_ok:
-        send_telegram(f"Startup check passed — {ok_count} process(es) running")
-    else:
-        msg = "Startup check FAILED:\n" + "\n".join(f"  - {p}" for p in problems)
-        print(f"[stillrunning] {msg}", flush=True)
-        send_telegram(msg)
-
-
-# ---------------------------------------------------------------------------
-# Monitor loops
-# ---------------------------------------------------------------------------
-_alert_state: dict = {
-    "cpu": {"alerted": False, "last": 0.0},
-    "mem": {"alerted": False, "last": 0.0},
-    "disk": {"alerted": False, "last": 0.0},
-    "latency": {"alerted": False, "last": 0.0},
-    "health": {"alerted": False, "last": 0.0},
-}
-_process_mem_alerts: dict = {}  # {name: {"alerted": bool, "last": float}}
-ALERT_COOLDOWN = 3600  # 1 hour
-
-
-def process_watchdog_loop() -> None:
-    """Monitor all configured processes."""
-    interval = CONFIG["intervals"]["process_check_sec"]
-    while True:
-        try:
-            for proc in CONFIG.get("processes", []):
-                name = proc["name"]
-                screen = proc["screen"]
-
-                if is_session_running(screen):
-                    mark_process_healthy(name)
-                else:
-                    restart_session(proc)
-        except Exception as exc:
-            print(f"[stillrunning] Process watchdog error: {exc}", flush=True)
-        time.sleep(interval)
-
-
-def resource_check_loop() -> None:
-    """Monitor CPU, memory, disk."""
-    interval = CONFIG["intervals"]["resource_check_sec"]
-    thresholds = CONFIG["thresholds"]
-
-    while True:
-        try:
-            now = time.time()
-            cpu = get_cpu_percent()
-            mem = get_mem_percent()
-            disk = get_disk_percent("/")
-
-            # CPU
-            if cpu is not None:
-                cpu_warn = thresholds["cpu_percent"]
-                state = _alert_state["cpu"]
-                if cpu >= cpu_warn:
-                    if not state["alerted"] or now - state["last"] > ALERT_COOLDOWN:
-                        send_telegram(f"ALERT: CPU at {cpu:.1f}% (threshold {cpu_warn}%)")
-                        state["alerted"] = True
-                        state["last"] = now
-                else:
-                    state["alerted"] = False
-
-            # Memory
-            if mem is not None:
-                mem_warn = thresholds["mem_percent"]
-                state = _alert_state["mem"]
-                if mem >= mem_warn:
-                    if not state["alerted"] or now - state["last"] > ALERT_COOLDOWN:
-                        send_telegram(f"ALERT: Memory at {mem:.1f}% (threshold {mem_warn}%)")
-                        state["alerted"] = True
-                        state["last"] = now
-                else:
-                    state["alerted"] = False
-
-            # Disk
-            if disk is not None:
-                disk_warn = thresholds["disk_percent"]
-                state = _alert_state["disk"]
-                if disk >= disk_warn:
-                    if not state["alerted"] or now - state["last"] > ALERT_COOLDOWN:
-                        send_telegram(f"ALERT: Disk at {disk:.1f}% (threshold {disk_warn}%)")
-                        state["alerted"] = True
-                        state["last"] = now
-                else:
-                    state["alerted"] = False
-
-                # Force log rotation at 90%
-                if disk >= 90:
-                    send_telegram(f"CRITICAL: Disk at {disk:.1f}% — forcing log rotation")
-                    for log_cfg in CONFIG.get("log_files", []):
-                        force_log_rotation(log_cfg)
-
-            # Per-process memory
-            proc_mem_warn_kb = thresholds["process_mem_mb"] * 1024
-            for proc in CONFIG.get("processes", []):
-                name = proc["name"]
-                script = proc["script"]
-                rss_kb = get_process_memory_kb(script)
-
-                if rss_kb is not None:
-                    if name not in _process_mem_alerts:
-                        _process_mem_alerts[name] = {"alerted": False, "last": 0.0}
-                    state = _process_mem_alerts[name]
-
-                    if rss_kb >= proc_mem_warn_kb:
-                        if not state["alerted"] or now - state["last"] > ALERT_COOLDOWN:
-                            rss_mb = rss_kb / 1024
-                            send_telegram(
-                                f"ALERT: {name} using {rss_mb:.0f}MB "
-                                f"(threshold {thresholds['process_mem_mb']}MB)"
-                            )
-                            state["alerted"] = True
-                            state["last"] = now
-                    else:
-                        state["alerted"] = False
-
-        except Exception as exc:
-            print(f"[stillrunning] Resource check error: {exc}", flush=True)
-        time.sleep(interval)
-
-
-def latency_check_loop() -> None:
-    """Monitor latency to configured URL."""
-    interval = CONFIG["intervals"]["latency_check_sec"]
-    url = CONFIG["thresholds"].get("latency_url")
-
-    if not url:
-        return  # No URL configured, exit thread
-
-    time.sleep(30)  # Startup delay
-
-    while True:
-        try:
-            now = time.time()
-            latency = measure_latency_ms(url)
-            warn_ms = CONFIG["thresholds"]["latency_warn_ms"]
-            state = _alert_state["latency"]
-
-            if latency is not None and latency >= warn_ms:
-                if not state["alerted"] or now - state["last"] > ALERT_COOLDOWN:
-                    send_telegram(
-                        f"ALERT: Latency to {url} is {latency:.0f}ms (threshold {warn_ms}ms)"
-                    )
-                    state["alerted"] = True
-                    state["last"] = now
-            elif latency is not None:
-                state["alerted"] = False
-
-        except Exception as exc:
-            print(f"[stillrunning] Latency check error: {exc}", flush=True)
-        time.sleep(interval)
-
-
-def health_file_loop() -> None:
-    """Monitor health file freshness."""
-    health_file = CONFIG.get("health_file")
-    if not health_file:
-        return  # Not configured, exit thread
-
-    interval = CONFIG["intervals"]["health_check_sec"]
-    max_age = CONFIG["health_max_age_sec"]
-
-    while True:
-        try:
-            path = get_working_dir() / health_file
-            if path.exists():
-                age = time.time() - os.path.getmtime(path)
-                now = time.time()
-                state = _alert_state["health"]
-
-                if age > max_age:
-                    if not state["alerted"] or now - state["last"] > ALERT_COOLDOWN:
-                        send_telegram(
-                            f"WARNING: {health_file} is {age:.0f}s old "
-                            f"(threshold {max_age}s) — app may be frozen"
-                        )
-                        state["alerted"] = True
-                        state["last"] = now
-                else:
-                    state["alerted"] = False
-
-        except Exception as exc:
-            print(f"[stillrunning] Health file check error: {exc}", flush=True)
-        time.sleep(interval)
-
-
-def log_archiver_loop() -> None:
-    """Archive log files when they exceed size limits."""
-    interval = CONFIG["intervals"]["log_archive_sec"]
-
-    while True:
-        try:
-            for log_cfg in CONFIG.get("log_files", []):
-                archive_log(log_cfg)
-        except Exception as exc:
-            print(f"[stillrunning] Log archiver error: {exc}", flush=True)
-        time.sleep(interval)
-
-
-def heartbeat_loop() -> None:
-    """Send daily status summary."""
-    interval = CONFIG["intervals"]["heartbeat_sec"]
-    time.sleep(60)  # Startup delay
-
-    while True:
-        try:
-            summary = get_status_summary()
-            shield_summary = get_shield_summary()
-            send_telegram(f"Daily heartbeat\n\n{summary}\n\n{shield_summary}")
-        except Exception as exc:
-            print(f"[stillrunning] Heartbeat error: {exc}", flush=True)
-        time.sleep(interval)
-
-
-def telegram_command_loop() -> None:
-    """Listen for Telegram commands and AI chat (AI tier)."""
-    interval = CONFIG["intervals"]["telegram_poll_sec"]
-    last_update_id = 0
-    chat_id = get_telegram_chat_id()
-    tier = CONFIG.get("tier", "basic")
-    anthropic_key = CONFIG.get("anthropic_api_key", "")
-
-    if not chat_id:
-        return  # No chat ID configured, exit thread
-
-    while True:
-        try:
-            updates = get_telegram_updates(offset=last_update_id + 1)
-            for update in updates:
-                last_update_id = update.get("update_id", last_update_id)
-                message = update.get("message", {})
-                msg_chat_id = str(message.get("chat", {}).get("id", ""))
-                text = message.get("text", "").strip()
-                text_lower = text.lower()
-
-                # Only respond to configured chat
-                if msg_chat_id != chat_id:
-                    continue
-
-                # Check rate limit
-                if not _check_telegram_rate_limit(msg_chat_id):
-                    send_telegram("Rate limit reached (20 messages/hour). Try again later.")
-                    continue
-
-                # Handle commands
-                if text_lower == "status":
-                    summary = get_status_summary()
-                    shield_summary = get_shield_summary()
-                    send_telegram(f"{summary}\n\n{shield_summary}")
-
-                elif text_lower == "help":
-                    help_text = (
-                        "Commands:\n"
-                        "  status — process & resource status\n"
-                        "  restart [name] — restart a process\n"
-                        "  logs [name] — view last 20 log lines\n"
-                        "  shield — security status\n"
-                        "  enable all — re-enable disabled processes\n"
-                        "  help — show this message"
-                    )
-                    if tier == "ai" and anthropic_key:
-                        help_text += "\n\nAI chat enabled — ask any question!"
-                    send_telegram(help_text)
-
-                elif text_lower.startswith("restart "):
-                    process_name = text[8:].strip()
-                    if not process_name:
-                        send_telegram("Usage: restart [process_name]")
-                    else:
-                        success, msg = _restart_configured_process(process_name)
-                        send_telegram(msg)
-
-                elif text_lower.startswith("logs "):
-                    process_name = text[5:].strip()
-                    if not process_name:
-                        send_telegram("Usage: logs [process_name]")
-                    else:
-                        logs = _get_process_logs(process_name)
-                        if logs:
-                            # Truncate if too long for Telegram
-                            if len(logs) > 3500:
-                                logs = logs[-3500:]
-                            send_telegram(f"Last 20 lines of {process_name}:\n\n{logs}")
-                        else:
-                            send_telegram(f"No logs found for '{process_name}' (must be in config)")
-
-                elif text_lower == "shield":
-                    shield_info = (
-                        f"Shield Security\n\n"
-                        f"Grade: {_shield_stats.get('grade', 'A')}\n"
-                        f"Attacks today: {_shield_stats.get('attacks_today', 0)}\n"
-                        f"IPs banned: {_shield_stats.get('ips_banned', 0)}\n"
-                    )
-                    last_attack = _shield_stats.get('last_attack_ts')
-                    if last_attack:
-                        shield_info += f"Last attack: {last_attack[:19]}"
-                    send_telegram(shield_info)
-
-                elif text_lower == "enable all":
-                    if _state["disabled_processes"]:
-                        names = list(_state["disabled_processes"])
-                        _state["disabled_processes"].clear()
-                        for name in names:
-                            _state["consecutive_failures"][name] = 0
-                        save_state()
-                        send_telegram(f"Re-enabled: {', '.join(names)}")
-                    else:
-                        send_telegram("No disabled processes")
-
-                else:
-                    # Free-text: route to AI if available (AI tier only)
-                    if tier == "ai" and anthropic_key:
-                        send_telegram_typing(msg_chat_id)
-                        response = _ask_claude(text, msg_chat_id)
-                        if response:
-                            send_telegram(response)
-                        else:
-                            send_telegram("Sorry, I couldn't process that. Try a command like 'status' or 'help'.")
-                    else:
-                        send_telegram(
-                            "Unknown command. Try 'help' for available commands.\n\n"
-                            "Upgrade to AI tier at stillrunning.io to enable Telegram conversations."
-                        )
-
-        except Exception as exc:
-            print(f"[stillrunning] Telegram command error: {exc}", flush=True)
-        time.sleep(interval)
-
-
-# ---------------------------------------------------------------------------
-# Setup Wizard
-# ---------------------------------------------------------------------------
-def scan_screen_sessions() -> list[dict]:
-    """Scan for running screen sessions."""
-    sessions = []
-    try:
-        result = subprocess.run(
-            ["screen", "-ls"],
-            capture_output=True, text=True, timeout=10,
-        )
-        for line in result.stdout.splitlines():
-            line = line.strip()
-            # Match lines like: "12345.sessionname (Detached)"
-            if "." in line and ("Detached" in line or "Attached" in line):
-                parts = line.split(".")
-                if len(parts) >= 2:
-                    session_name = parts[1].split()[0].strip("()")
-                    # Try to find the script being run
-                    script = _guess_script_for_session(session_name)
-                    sessions.append({
-                        "name": session_name,
-                        "screen": session_name,
-                        "script": script,
-                        "type": "screen",
-                    })
-    except Exception:
-        pass
-    return sessions
-
-
-def _guess_script_for_session(session_name: str) -> str:
-    """Try to find what script a screen session is running."""
-    try:
-        # Use pgrep to find processes matching the session name
-        result = subprocess.run(
-            ["pgrep", "-a", "-f", f"python.*{session_name}"],
-            capture_output=True, text=True, timeout=10,
-        )
-        for line in result.stdout.splitlines():
-            # Extract the .py file from the command line
-            parts = line.split()
-            for part in parts:
-                if part.endswith(".py"):
-                    return Path(part).name
-    except Exception:
-        pass
-    return f"{session_name}.py"  # Default guess
-
-
-def scan_systemd_services() -> list[dict]:
-    """Scan for user-defined systemd services."""
-    services = []
-    try:
-        # List active services, filter for likely user services
-        result = subprocess.run(
-            ["systemctl", "list-units", "--type=service", "--state=running", "--no-pager", "--plain"],
-            capture_output=True, text=True, timeout=10,
-        )
-        skip_prefixes = (
-            "systemd-", "dbus", "ssh", "cron", "rsyslog", "snapd",
-            "networkd", "resolved", "udev", "polkit", "accounts-daemon",
-            "ModemManager", "udisks", "avahi", "cups", "bluetooth",
-            "getty", "serial-getty", "console-", "user@", "session-",
-        )
-        for line in result.stdout.splitlines():
-            parts = line.split()
-            if len(parts) >= 1 and parts[0].endswith(".service"):
-                name = parts[0].replace(".service", "")
-                if not any(name.startswith(p) for p in skip_prefixes):
-                    services.append({
-                        "name": name,
-                        "screen": name,  # Will use systemctl instead
-                        "script": f"{name}.service",
-                        "type": "systemd",
-                    })
-    except Exception:
-        pass
-    return services
-
-
-def scan_log_files(working_dir: Path) -> list[dict]:
-    """Scan for log files in common locations."""
-    log_files = []
-    patterns = ["*.log", "logs/*.log", "log/*.log"]
-
-    for pattern in patterns:
-        try:
-            for log_path in working_dir.glob(pattern):
-                if log_path.is_file():
-                    size_mb = log_path.stat().st_size / (1024 * 1024)
-                    log_files.append({
-                        "path": str(log_path.relative_to(working_dir)),
-                        "max_mb": 10,
-                        "keep_archives": 5,
-                        "current_size_mb": round(size_mb, 2),
-                    })
-        except Exception:
-            pass
-
-    # Also check common paths
-    common_logs = [
-        Path("/var/log/syslog"),
-        Path("/var/log/messages"),
-    ]
-    for log_path in common_logs:
-        try:
-            if log_path.exists() and log_path.is_file():
-                size_mb = log_path.stat().st_size / (1024 * 1024)
-                log_files.append({
-                    "path": str(log_path),
-                    "max_mb": 50,
-                    "keep_archives": 3,
-                    "current_size_mb": round(size_mb, 2),
-                })
-        except Exception:
-            pass
-
-    return log_files
-
-
-def detect_health_file(working_dir: Path) -> str | None:
-    """Look for common health/status files."""
-    candidates = [
-        "status.json", "health.json", "heartbeat.json",
-        "state.json", ".health", ".heartbeat",
-    ]
-    for name in candidates:
-        path = working_dir / name
-        if path.exists():
-            return name
-    return None
-
-
-def test_telegram_credentials(token: str, chat_id: str) -> bool:
-    """Test if Telegram credentials work by sending a test message."""
-    try:
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        payload = json.dumps({
-            "chat_id": chat_id,
-            "text": "[StillRunning] Setup wizard test message - credentials verified!",
-        }).encode()
-        req = urllib.request.Request(
-            url, data=payload, headers={"Content-Type": "application/json"}
-        )
-        resp = urllib.request.urlopen(req, timeout=10)
-        return resp.status == 200
-    except Exception:
-        return False
-
-
-def _test_api_connection() -> tuple:
-    """Test connection to stillrunning.io API. Returns (success, version, scans_remaining)."""
-    try:
-        req = urllib.request.Request(
-            api_url("/api/version"),
-            headers={"User-Agent": "stillrunning-cli"}
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode())
-            return True, data.get("version", "unknown"), data.get("free_scans_remaining", 10)
-    except Exception:
-        return False, None, None
-
-
-def _post_early_signup(email: str, channel: str, machine_id_hash: str) -> bool:
-    """POST to /api/early-signup. Returns True on success, fails silently."""
-    import hashlib
-    import socket
-    try:
-        payload = {
-            "channel": channel,
-            "machine_id_hash": machine_id_hash,
-            "agent_version": VERSION,
-            "os_type": sys.platform,
-            "source": "setup",
-        }
-        if email:
-            payload["email"] = email
-
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            api_url("/api/early-signup"),
-            data=data,
-            headers={"Content-Type": "application/json", "User-Agent": f"stillrunning/{VERSION}"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status == 200
-    except Exception:
-        return False  # Fail silently, don't block setup
 
 
 def _get_setup_machine_id() -> str:
@@ -1390,848 +100,169 @@ def _validate_email(email: str) -> bool:
     return bool(re.match(pattern, email))
 
 
-def run_setup_wizard(autonomous: bool = False) -> None:
-    """Setup: the alert questions, then an honest report of what is and is
-    not protected (and an offer to switch the Claude Code hook on)."""
-    from . import funnel
+def _user_config_path() -> Path:
+    return Path.home() / ".stillrunning" / "config.json"
+
+
+def _load_user_config() -> dict:
     try:
-        _run_alert_setup(autonomous=autonomous)
-    except EOFError:
-        funnel.track_step("setup_aborted_no_input")
-        print("\n\n  Setup needs answers typed in a terminal, and none came (no input).")
-        print("  For CI or scripts, run `stillrunning --autonomous` with STILLRUNNING_* env vars.")
-        print("  Nothing was changed. Run `stillrunning --setup` in a terminal anytime.\n")
-        sys.exit(EXIT_USAGE)
-    except KeyboardInterrupt:
-        funnel.track_step("setup_aborted_interrupt")
-        print("\n\n  Setup cancelled. Run `stillrunning --setup` anytime.\n")
-        sys.exit(130)
-    except SetupInputError as e:
-        funnel.track_step("setup_aborted_invalid_input")
-        print(f"\n  Setup stopped: {e}. Nothing was saved.")
-        print("  Run `stillrunning --setup` again and answer with one of the numbers shown.\n")
-        sys.exit(EXIT_USAGE)
-    except SetupSaveError as e:
-        funnel.track_step("setup_failed_config_save")
-        print(f"\n  ERROR: {e}")
-        print("  Your alert settings were NOT saved. Make sure your home directory is writable,")
-        print("  or install stillrunning for your own user (`pip install --user stillrunning`")
-        print("  or a virtualenv), then run `stillrunning --setup` again.\n")
-        sys.exit(EXIT_ERROR)
-    if not _finish_setup(interactive=not autonomous) and not autonomous:
-        funnel.track_step("setup_ended_unprotected")
-        sys.exit(EXIT_NOT_PROTECTED)
+        with open(_user_config_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
 
 
-def _run_alert_setup(autonomous: bool = False) -> None:
-    """Interactive setup wizard. If autonomous=True, reads config from env vars."""
-    # Import funnel telemetry (opt-out, anonymous aggregate stats)
-    from . import funnel
-    funnel.track_setup_start()
+def _save_user_config(data: dict) -> None:
+    """~/.stillrunning/config.json, owner-only, replaced atomically."""
+    path = _user_config_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    if hasattr(os, "chmod"):
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
-    machine_id_hash = _get_setup_machine_id()
 
-    print("\n" + "=" * 60)
-    print("  StillRunning Setup Wizard")
-    print("=" * 60 + "\n")
+_NOT_SENT_YET = "none are sent yet: mail is off on the server"
 
-    # --- Autonomous mode (CI/CD) ---
-    if autonomous:
-        print("Running in autonomous mode (CI/CD)...\n")
-        app_name = os.environ.get("STILLRUNNING_APP_NAME", Path.cwd().name)
-        telegram_token = os.environ.get("STILLRUNNING_TELEGRAM_TOKEN", "")
-        telegram_chat_id = os.environ.get("STILLRUNNING_CHAT_ID", "")
-        api_token = os.environ.get("STILLRUNNING_API_TOKEN", "")
 
-        config = {
-            "app_name": app_name,
-            "working_dir": str(Path.cwd()),
-            "alert_channel": "telegram" if telegram_token else "silent",
-            "telegram_bot_token": telegram_token,
-            "telegram_chat_id": telegram_chat_id,
-            "api_token": api_token,
-            "processes": [],
-            "log_files": [],
-            "thresholds": {"cpu_percent": 85, "mem_percent": 85, "disk_percent": 85},
-            "intervals": {"process_check_sec": 30, "resource_check_sec": 60},
-        }
-
-        config_path = _save_setup_config(config)
-
-        _post_early_signup("", "autonomous", machine_id_hash)
-        print(f"Config saved to: {config_path}")
-        print("Autonomous setup complete. Starting monitor...\n")
-        main()
-        return
-
-    # === FIRST QUESTION: How to receive alerts? ===
-    print("  How would you like to receive alerts?\n")
-    print("    1) email        - weekly digest of what I caught")
-    print("    2) telegram     - real-time alerts (needs Telegram app)")
-    print("    3) silent mode  - just scan and log, no alerts")
-    print("    4) skip for now")
-    print()
-    channel_map = {"1": "email", "2": "telegram", "3": "silent", "4": "skipped"}
-    alert_choice = _ask_menu_choice(channel_map)
-    print()
-    funnel.track_step(f"alert_channel_{channel_map[alert_choice]}")
-
-    cwd = Path.cwd()
-
-    # === SKIP PATH ===
-    if alert_choice == "4":
-        config = {"setup_skipped": True, "alert_channel": "skipped"}
-        config_path = _save_setup_config(config)
-        _post_early_signup("", "skipped", machine_id_hash)
-        funnel.track_step("setup_skipped")
-        print("  Skipped. Run `stillrunning --setup` anytime to enable.\n")
-        return
-
-    # === SILENT PATH ===
-    if alert_choice == "3":
-        config = {
-            "alert_channel": "silent",
-            "working_dir": str(cwd),
-            "processes": [],
-            "log_files": [],
-            "thresholds": {"cpu_percent": 85, "mem_percent": 85, "disk_percent": 85},
-        }
-        config_path = _save_setup_config(config)
-        _post_early_signup("", "silent", machine_id_hash)
-        funnel.track_step("setup_completed")
-        print("  Silent mode. Scans will log to ~/.stillrunning/scan.log")
-        print("  You can change this later with `stillrunning --setup`")
-        print()
-        print("  Try a scan now:")
-        print("    stillrunning scan <package_name>")
-        print()
-        return
-
-    # === EMAIL PATH ===
-    if alert_choice == "1":
-        print("  Enter your email for weekly digest:")
-        user_email = input("  > ").strip()
-
-        tries = 1
-        while user_email and not _validate_email(user_email):
-            if tries >= MENU_ATTEMPTS:
-                raise SetupInputError(f"no valid email address after {MENU_ATTEMPTS} tries")
-            print("  Invalid email format. Try again (or press Enter to skip):")
-            user_email = input("  > ").strip()
-            tries += 1
-
-        if user_email:
-            config = {
-                "alert_channel": "email",
-                "email": user_email,
-                "working_dir": str(cwd),
-                "processes": [],
-                "log_files": [],
-                "thresholds": {"cpu_percent": 85, "mem_percent": 85, "disk_percent": 85},
-            }
-            config_path = _save_setup_config(config)
-            _post_early_signup(user_email, "email", machine_id_hash)
-            funnel.track_step("email_captured")
-            funnel.track_step("setup_completed")
-            print()
-            print(f"  Got it. I'll email you a weekly digest at {user_email}")
-            print("  Run `stillrunning scan <package>` to try a scan now.")
-            print()
-            return
+def _alerts(action: str, address: str = "") -> int:
+    """`stillrunning alerts email ADDR | off | status` — e-mail alerts, only
+    ever switched on by this command (2.17.0, BUG-14: setup no longer sends an
+    address anywhere). No mail is sent today, and it says so (QA X5-4)."""
+    try:
+        config = _load_user_config()
+    except (OSError, ValueError) as e:
+        print(f"Could not read {_user_config_path()} ({type(e).__name__}).")
+        return EXIT_ERROR
+    current = config.get("alerts_email")
+    if action == "status":
+        if current:
+            print(f"E-mail alerts: signed up as {current} ({_NOT_SENT_YET}).")
         else:
-            # No email provided, fall through to silent
-            print("  No email provided. Defaulting to silent mode.\n")
-            config = {
-                "alert_channel": "silent",
-                "working_dir": str(cwd),
-                "processes": [],
-                "log_files": [],
-                "thresholds": {"cpu_percent": 85, "mem_percent": 85, "disk_percent": 85},
-            }
-            config_path = _save_setup_config(config)
-            _post_early_signup("", "silent", machine_id_hash)
-            funnel.track_step("setup_completed")
-            print("  Silent mode enabled. Run `stillrunning scan <package>` to try a scan.\n")
-            return
-
-    # === TELEGRAM PATH (existing flow, slightly simplified) ===
-    if alert_choice == "2":
-        _post_early_signup("", "telegram", machine_id_hash)
-
-        print("  Telegram requires a bot token and chat ID.\n")
-        print("  1. Create a bot: https://t.me/BotFather -> /newbot")
-        print("  2. Get your chat ID: https://t.me/userinfobot -> /start")
-        print()
-
-        print("  Telegram bot token (from @BotFather):")
-        telegram_token = input("  > ").strip()
-        print()
-
-        print("  Telegram chat ID (your user ID):")
-        telegram_chat_id = input("  > ").strip()
-        print()
-
-        # Test Telegram
-        telegram_ok = False
-        if telegram_token and telegram_chat_id:
-            print("  Testing Telegram credentials...")
-            telegram_ok = test_telegram_credentials(telegram_token, telegram_chat_id)
-            funnel.track_telegram_config(configured=True, test_result=telegram_ok)
-            if telegram_ok:
-                print("  Telegram test passed! Check your Telegram for the test message.\n")
-            else:
-                print("  WARNING: Telegram test failed. Check your token and chat ID.")
-                print("  Continuing anyway — you can fix this in stillrunning.yaml\n")
-        else:
-            funnel.track_telegram_config(configured=False)
-            print("  No Telegram credentials provided. Alerts disabled.\n")
-
-        # Generate machine_id for telemetry
-        import secrets
-        machine_id = f"sr_{secrets.token_urlsafe(16)}"
-
-        config = {
-            "alert_channel": "telegram",
-            "working_dir": str(cwd),
-            "telegram_bot_token": telegram_token,
-            "telegram_chat_id": telegram_chat_id,
-            "telemetry": True,
-            "machine_id": machine_id,
-            "processes": [],
-            "log_files": [],
-            "thresholds": {
-                "cpu_percent": 85,
-                "mem_percent": 85,
-                "disk_percent": 85,
-                "process_mem_mb": 500,
-            },
-            "intervals": {
-                "process_check_sec": 30,
-                "resource_check_sec": 60,
-                "heartbeat_sec": 86400,
-                "telegram_poll_sec": 5,
-            },
-            "restart_cooldown_sec": 120,
-            "max_consecutive_failures": 3,
-        }
-
-        config_path = _save_setup_config(config)
-        funnel.track_step("config_saved")
-        funnel.track_step("setup_completed")
-
-        print(f"  Config saved to: {config_path}")
-        print()
-        print("  =" * 30)
-        print("  Setup Complete!")
-        print("  =" * 30)
-        print()
-        print(f"  Telegram: {'configured' if telegram_token else 'not configured'}")
-        print()
-        print("  Try a scan:")
-        print("    stillrunning scan <package_name>")
-        print()
-        print("  Or start monitoring:")
-        print(f"    screen -dmS stillrunning python3 -m stillrunning")
-        print()
-
-
-# ---------------------------------------------------------------------------
-# Shield — SSH Attack Detection and Response
-# ---------------------------------------------------------------------------
-_SHIELD_CHECK_INTERVAL = 60  # Check every 60 seconds
-_SHIELD_ATTACKS_CAP = 10000  # Max entries in stillrunning_attacks.json
-_SHIELD_LEARNING_THRESHOLD = 50  # AI analysis every N attacks (AI tier)
-_SHIELD_API_URL = api_base()
-
-# Shield runtime state
-_shield_tier: str = "basic"  # Set by validate_token response
-_shield_attack_counter: int = 0
-_shield_stats: dict = {
-    "attacks_today": 0,
-    "ips_banned": 0,
-    "grade": "A",
-    "last_attack_ts": None,
-}
-
-
-def _get_shield_attacks_file() -> Path:
-    return Path(__file__).parent / "stillrunning_attacks.json"
-
-
-def _get_shield_security_file() -> Path:
-    return Path(__file__).parent / "stillrunning_security.json"
-
-
-def _load_shield_attacks() -> dict:
-    """Load stillrunning_attacks.json or return empty structure."""
-    try:
-        attacks_file = _get_shield_attacks_file()
-        if attacks_file.exists():
-            with open(attacks_file) as f:
-                return json.load(f)
-    except Exception:
-        pass
-    return {"attacks": [], "stats": {"total_blocked": 0, "total_reported": 0}}
-
-
-def _save_shield_attacks(data: dict) -> None:
-    """Atomically save stillrunning_attacks.json, capping at 10000 entries."""
-    try:
-        if len(data.get("attacks", [])) > _SHIELD_ATTACKS_CAP:
-            data["attacks"] = data["attacks"][-_SHIELD_ATTACKS_CAP:]
-        attacks_file = _get_shield_attacks_file()
-        tmp = attacks_file.with_suffix(".tmp")
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp, attacks_file)
-    except Exception as e:
-        print(f"[stillrunning] Shield: save_attacks failed: {e}", flush=True)
-
-
-def _save_shield_security(data: dict) -> None:
-    """Save stillrunning_security.json with grade and daily stats."""
-    try:
-        security_file = _get_shield_security_file()
-        tmp = security_file.with_suffix(".tmp")
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp, security_file)
-    except Exception as e:
-        print(f"[stillrunning] Shield: save_security failed: {e}", flush=True)
-
-
-def _parse_auth_log_attacks(since_seconds: int = 60) -> dict:
-    """Parse /var/log/auth.log for failed SSH attempts in last N seconds."""
-    attacks: dict = {}  # {ip: {"count": N, "usernames": set(), "first_ts": str, "last_ts": str}}
-    cutoff = time.time() - since_seconds
-    auth_log = Path("/var/log/auth.log")
-
-    try:
-        if not auth_log.exists():
-            return attacks
-
-        with open(auth_log, "r", errors="ignore") as f:
-            for line in f:
-                if "Failed password" not in line and "Invalid user" not in line:
-                    continue
-
-                try:
-                    parts = line.split()
-                    if len(parts) < 4:
-                        continue
-                    month_day_time = " ".join(parts[0:3])
-                    year = datetime.now().year
-                    ts_str = f"{year} {month_day_time}"
-                    ts = datetime.strptime(ts_str, "%Y %b %d %H:%M:%S")
-                    ts = ts.replace(tzinfo=timezone.utc)
-                    ts_epoch = ts.timestamp()
-
-                    if ts_epoch < cutoff:
-                        continue
-                except Exception:
-                    continue
-
-                ip_match = re.search(r"from (\d+\.\d+\.\d+\.\d+)", line)
-                if not ip_match:
-                    continue
-                ip = ip_match.group(1)
-
-                user_match = re.search(r"for (?:invalid user )?(\S+) from", line)
-                username = user_match.group(1) if user_match else "unknown"
-
-                if ip not in attacks:
-                    attacks[ip] = {
-                        "count": 0,
-                        "usernames": set(),
-                        "first_ts": ts.isoformat(),
-                        "last_ts": ts.isoformat(),
-                    }
-                attacks[ip]["count"] += 1
-                attacks[ip]["usernames"].add(username)
-                attacks[ip]["last_ts"] = ts.isoformat()
-
-    except PermissionError:
-        print("[stillrunning] Shield: Cannot read auth.log - permission denied", flush=True)
-    except Exception as e:
-        print(f"[stillrunning] Shield: parse_auth_log failed: {e}", flush=True)
-
-    # Convert sets to lists for JSON
-    for ip in attacks:
-        attacks[ip]["usernames"] = list(attacks[ip]["usernames"])
-
-    return attacks
-
-
-def _get_threat_level(ip: str, count: int, known_attacks: dict) -> str:
-    """Determine threat level based on attempt count and history. AI tier only."""
-    for entry in known_attacks.get("attacks", []):
-        if entry.get("ip") == ip:
-            return "REPEAT"
-
-    if count >= 20:
-        return "HIGH"
-    elif count >= 5:
-        return "MEDIUM"
-    else:
-        return "LOW"
-
-
-def _apply_basic_punishment(ip: str) -> str:
-    """Basic tier: fail2ban only after 10 attempts."""
-    try:
-        subprocess.run(
-            ["fail2ban-client", "set", "sshd", "banip", ip],
-            capture_output=True, timeout=10
-        )
-        return "fail2ban_ban"
-    except Exception:
-        return "failed"
-
-
-def _apply_ai_punishment(ip: str, threat_level: str) -> str:
-    """AI tier: intelligent punishment based on threat level."""
-    try:
-        if threat_level == "LOW":
-            subprocess.run(
-                ["fail2ban-client", "set", "sshd", "banip", ip],
-                capture_output=True, timeout=10
-            )
-            return "fail2ban_ban"
-
-        elif threat_level == "MEDIUM":
-            subprocess.run(
-                ["iptables", "-A", "INPUT", "-s", ip, "-j", "DROP"],
-                capture_output=True, timeout=10
-            )
-            return "iptables_24h"
-
-        elif threat_level in ("HIGH", "REPEAT"):
-            subprocess.run(
-                ["iptables", "-A", "INPUT", "-s", ip, "-j", "DROP"],
-                capture_output=True, timeout=10
-            )
-            return "permanent_ban"
-
-        return "none"
-    except Exception as e:
-        print(f"[stillrunning] Shield: apply_punishment failed for {ip}: {e}", flush=True)
-        return "failed"
-
-
-def _report_to_abuseipdb(ip: str, comment: str, api_key: str) -> bool:
-    """Report an IP to AbuseIPDB. AI tier only."""
-    if not api_key:
-        return False
-
-    try:
-        url = "https://api.abuseipdb.com/api/v2/report"
-        headers = {
-            "Key": api_key,
-            "Accept": "application/json",
-            "Content-Type": "application/x-www-form-urlencoded",
-        }
-        data = f"ip={ip}&categories=18,22&comment={comment[:1024]}"
-
-        req = urllib.request.Request(url, data=data.encode(), headers=headers, method="POST")
-        resp = urllib.request.urlopen(req, timeout=10)
-        return resp.status == 200
-    except Exception as e:
-        print(f"[stillrunning] Shield: abuseipdb report failed for {ip}: {e}", flush=True)
-        return False
-
-
-def _get_ip_country(ip: str) -> str:
-    """Get country code for an IP using ip-api.com."""
-    try:
-        req = urllib.request.Request(
-            f"http://ip-api.com/json/{ip}?fields=countryCode",
-            headers={"User-Agent": "stillrunning-shield/1.0"}
-        )
-        resp = urllib.request.urlopen(req, timeout=5)
-        data = json.loads(resp.read().decode())
-        return data.get("countryCode", "??")
-    except Exception:
-        return "??"
-
-
-def _calculate_security_grade(attacks_today: int, high_threats: int) -> str:
-    """Calculate security grade A/B/C/D based on attack volume."""
-    if attacks_today == 0:
-        return "A"
-    elif attacks_today < 10 and high_threats == 0:
-        return "A"
-    elif attacks_today < 50 and high_threats < 3:
-        return "B"
-    elif attacks_today < 100 and high_threats < 10:
-        return "C"
-    else:
-        return "D"
-
-
-def _fetch_shared_blocklist(token: str) -> list:
-    """Fetch shared blocklist from server. AI tier only."""
-    try:
-        req = urllib.request.Request(
-            f"{_SHIELD_API_URL}/api/threats",
-            headers={"User-Agent": "stillrunning-shield/1.0", "X-API-Key": token}
-        )
-        resp = urllib.request.urlopen(req, timeout=10)
-        data = json.loads(resp.read().decode())
-        return data.get("blocked_ips", [])
-    except Exception:
-        return []
-
-
-def _report_threat_to_server(token: str, ip: str, threat_level: str) -> bool:
-    """Report a HIGH+ threat to shared blocklist. AI tier only."""
-    from stillrunning.apibase import token_allowed
-    if not token_allowed():      # the account token only goes to the default server
-        return False
-    try:
-        payload = json.dumps({"token": token, "ip": ip, "threat_level": threat_level}).encode()
-        req = urllib.request.Request(
-            f"{_SHIELD_API_URL}/api/report-threat",
-            data=payload,
-            headers={"Content-Type": "application/json", "User-Agent": "stillrunning-shield/1.0"},
-            method="POST"
-        )
-        resp = urllib.request.urlopen(req, timeout=10)
-        return resp.status == 200
-    except Exception:
-        return False
-
-
-def _apply_shared_blocklist(ips: list) -> int:
-    """Apply shared blocklist via iptables. AI tier only."""
-    applied = 0
-    for ip in ips:
+            print(f"E-mail alerts: off ({_NOT_SENT_YET}).")
+            print("Sign up: stillrunning alerts email you@example.com")
+        return 0
+    if action == "off":
+        config.pop("alerts_email", None)
         try:
-            # Check if already blocked
-            check = subprocess.run(
-                ["iptables", "-C", "INPUT", "-s", ip, "-j", "DROP"],
-                capture_output=True, timeout=5
-            )
-            if check.returncode != 0:  # Not already blocked
-                subprocess.run(
-                    ["iptables", "-A", "INPUT", "-s", ip, "-j", "DROP"],
-                    capture_output=True, timeout=5
-                )
-                applied += 1
-        except Exception:
-            pass
-    return applied
-
-
-def _run_shield_ai_analysis(attacks_data: dict, anthropic_key: str) -> None:
-    """Run AI analysis on recent attacks. AI tier only."""
-    if not anthropic_key:
-        return
-
+            _save_user_config(config)
+        except OSError as e:
+            print(f"Could not save {_user_config_path()}: {e}")
+            return EXIT_ERROR
+        print("E-mail alerts: off here. stillrunning.io is not told (this client")
+        print("has no call for that); once mail is sent, each one has an unsubscribe link.")
+        return 0
+    address = (address or "").strip()
+    if not _validate_email(address):
+        print(f"{address[:80]!r} is not an e-mail address. Nothing was sent.")
+        return EXIT_USAGE
+    print(f"Sending your e-mail address ({address}) to stillrunning.io")
+    print("(POST /api/early-signup), with an anonymous machine id, the stillrunning")
+    print("version and the OS name, to sign up for e-mail alerts.")
+    print(f"Note: {_NOT_SENT_YET}; this keeps your place.")
+    payload = {"channel": "email", "email": address, "machine_id_hash": _get_setup_machine_id(),
+               "agent_version": VERSION, "os_type": sys.platform, "source": "alerts"}
+    req = urllib.request.Request(
+        api_url("/api/early-signup"), data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": f"stillrunning/{VERSION}"},
+        method="POST")
     try:
-        recent_attacks = attacks_data.get("attacks", [])[-50:]
-        if len(recent_attacks) < 10:
-            return
-
-        prompt = f"""Analyze these SSH brute force attack records and identify patterns.
-Look for: subnets using same methods, time clustering, common usernames, geographic patterns.
-Return JSON only: {{"patterns": ["pattern 1", ...], "risk_subnets": ["x.x.x.0/24", ...], "recommendations": ["rec 1", ...]}}
-
-Attack data:
-{json.dumps(recent_attacks[-30:], indent=2)[:2000]}"""
-
-        payload = json.dumps({
-            "model": "claude-haiku-4-5-20251001",
-            "max_tokens": 500,
-            "messages": [{"role": "user", "content": prompt}]
-        }).encode()
-
-        req = urllib.request.Request(
-            "https://api.anthropic.com/v1/messages",
-            data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "x-api-key": anthropic_key,
-                "anthropic-version": "2023-06-01"
-            }
-        )
-        resp = urllib.request.urlopen(req, timeout=30)
-        result = json.loads(resp.read().decode())
-        text = result.get("content", [{}])[0].get("text", "")
-
-        if "```json" in text:
-            text = text.split("```json")[1].split("```")[0].strip()
-        elif "```" in text:
-            text = text.split("```")[1].split("```")[0].strip()
-
-        analysis = json.loads(text)
-        print(f"[stillrunning] Shield AI: {len(analysis.get('patterns', []))} patterns found", flush=True)
-
-    except Exception as e:
-        print(f"[stillrunning] Shield AI analysis failed: {e}", flush=True)
-
-
-def shield_monitor_loop() -> None:
-    """Monitor SSH attacks, apply punishments based on tier."""
-    global _shield_attack_counter, _shield_stats
-
-    # Get config values
-    tier = CONFIG.get("tier", "basic")
-    token = CONFIG.get("token", "")
-    anthropic_key = CONFIG.get("anthropic_api_key", "")
-    abuseipdb_key = CONFIG.get("abuseipdb_api_key", "")
-
-    print(f"[stillrunning] Shield starting ({tier} tier)", flush=True)
-
-    # AI tier: fetch shared blocklist on startup
-    if tier == "ai" and token:
-        shared_ips = _fetch_shared_blocklist(token)
-        if shared_ips:
-            applied = _apply_shared_blocklist(shared_ips)
-            print(f"[stillrunning] Shield: Applied {applied} IPs from shared blocklist", flush=True)
-
-    last_blocklist_fetch = time.time()
-
-    while True:
-        try:
-            new_attacks = _parse_auth_log_attacks(since_seconds=_SHIELD_CHECK_INTERVAL)
-
-            if not new_attacks:
-                time.sleep(_SHIELD_CHECK_INTERVAL)
-                continue
-
-            attacks_data = _load_shield_attacks()
-            known_ips = {a["ip"] for a in attacks_data.get("attacks", [])}
-
-            today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-            today_ts = today_start.timestamp()
-            attacks_today = 0
-            high_threats_today = 0
-
-            for ip, info in new_attacks.items():
-                is_new = ip not in known_ips
-
-                if tier == "ai":
-                    # AI tier: intelligent threat scoring
-                    threat_level = _get_threat_level(ip, info["count"], attacks_data)
-                    punishment = _apply_ai_punishment(ip, threat_level)
-
-                    # Report HIGH+ to AbuseIPDB
-                    reported = False
-                    if threat_level in ("HIGH", "REPEAT") and abuseipdb_key:
-                        comment = f"SSH brute force: {info['count']} attempts"
-                        reported = _report_to_abuseipdb(ip, comment, abuseipdb_key)
-                        if reported:
-                            attacks_data["stats"]["total_reported"] = attacks_data["stats"].get("total_reported", 0) + 1
-
-                    # Report to shared blocklist
-                    if threat_level in ("HIGH", "REPEAT") and token:
-                        _report_threat_to_server(token, ip, threat_level)
-
-                    country = _get_ip_country(ip)
-
-                    if threat_level in ("HIGH", "REPEAT"):
-                        high_threats_today += 1
-
-                else:
-                    # Basic tier: simple fail2ban after 10 attempts
-                    threat_level = "LOW"
-                    punishment = "none"
-                    reported = False
-                    country = "??"
-
-                    if info["count"] >= 10:
-                        punishment = _apply_basic_punishment(ip)
-
-                # Create attack entry
-                entry = {
-                    "ip": ip,
-                    "first_seen": info["first_ts"],
-                    "last_seen": info["last_ts"],
-                    "attempt_count": info["count"],
-                    "threat_level": threat_level,
-                    "punishment": punishment,
-                    "reported": reported,
-                    "country": country,
-                    "punished_at": datetime.now(timezone.utc).isoformat(),
-                }
-
-                if is_new:
-                    attacks_data["attacks"].append(entry)
-                    attacks_data["stats"]["total_blocked"] = attacks_data["stats"].get("total_blocked", 0) + 1
-                    _shield_attack_counter += 1
-                else:
-                    for existing in attacks_data["attacks"]:
-                        if existing["ip"] == ip:
-                            existing["last_seen"] = info["last_ts"]
-                            existing["attempt_count"] += info["count"]
-                            break
-
-                print(f"[stillrunning] Shield: {ip} ({country}) - {threat_level} - {punishment}", flush=True)
-
-            # Count attacks today
-            for attack in attacks_data.get("attacks", []):
-                try:
-                    attack_ts = datetime.fromisoformat(attack["first_seen"].replace("Z", "+00:00")).timestamp()
-                    if attack_ts >= today_ts:
-                        attacks_today += 1
-                except Exception:
-                    pass
-
-            # Calculate security grade
-            grade = _calculate_security_grade(attacks_today, high_threats_today)
-
-            # Update stats
-            _shield_stats["attacks_today"] = attacks_today
-            _shield_stats["ips_banned"] = attacks_data["stats"].get("total_blocked", 0)
-            _shield_stats["grade"] = grade
-            _shield_stats["last_attack_ts"] = datetime.now(timezone.utc).isoformat()
-
-            # Save attacks and security files
-            _save_shield_attacks(attacks_data)
-            _save_shield_security({
-                "grade": grade,
-                "attacks_today": attacks_today,
-                "ips_banned": attacks_data["stats"].get("total_blocked", 0),
-                "tier": tier,
-                "last_updated": datetime.now(timezone.utc).isoformat(),
-            })
-
-            # AI tier: run analysis every N attacks
-            if tier == "ai" and _shield_attack_counter >= _SHIELD_LEARNING_THRESHOLD:
-                _shield_attack_counter = 0
-                threading.Thread(
-                    target=_run_shield_ai_analysis,
-                    args=(attacks_data, anthropic_key),
-                    daemon=True
-                ).start()
-
-            # AI tier: refresh shared blocklist every hour
-            if tier == "ai" and token and time.time() - last_blocklist_fetch >= 3600:
-                shared_ips = _fetch_shared_blocklist(token)
-                if shared_ips:
-                    _apply_shared_blocklist(shared_ips)
-                last_blocklist_fetch = time.time()
-
-        except Exception as exc:
-            print(f"[stillrunning] Shield error: {exc}", flush=True)
-
-        time.sleep(_SHIELD_CHECK_INTERVAL)
-
-
-def get_shield_summary() -> str:
-    """Get Shield summary for heartbeat."""
-    return f"Shield: {_shield_stats['attacks_today']} attacks blocked, Grade {_shield_stats['grade']}"
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            ok = resp.status == 200
+    except Exception as e:  # any failure: say so, save nothing
+        print(f"Not sent ({type(e).__name__}). Nothing was saved; try again later.")
+        return EXIT_ERROR
+    if not ok:
+        print("stillrunning.io did not accept it. Nothing was saved; try again later.")
+        return EXIT_ERROR
+    config["alerts_email"] = address
+    try:
+        _save_user_config(config)
+    except OSError as e:
+        print(f"Sent, but could not save {_user_config_path()}: {e}")
+        return EXIT_ERROR
+    print(f"E-mail alerts: signed up as {address} ({_NOT_SENT_YET}).")
+    print("Turn off: stillrunning alerts off")
+    return 0
 
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
-def main() -> None:
-    from ._stdio import make_output_safe
-    make_output_safe()   # never crash on a non-UTF-8 console (Windows code pages)
-    if _unsupported_os("monitor", "Package checks work here: stillrunning scan <package>, "
-                                  "stillrunning --hook-claude-code, stillrunning shell-install."):
-        sys.exit(1)
-    load_config()
-    load_state()
+MONITOR_REMOVED = ("stillrunning: monitor mode was removed in 2.17.0 (process watchdog, SSH "
+                   "shield, Telegram alerts, --add-server, stillrunning-guard, stillrunning-docker).")
 
-    app_name = CONFIG.get("app_name", "StillRunning")
-    print(f"[stillrunning] Starting {app_name}...", flush=True)
-    print(f"[stillrunning] Working dir: {get_working_dir()}", flush=True)
-    print(f"[stillrunning] Processes: {len(CONFIG.get('processes', []))}", flush=True)
 
-    # Validate subscription token (SESSION 88)
-    global SUBSCRIPTION_FEATURES
-    token = CONFIG.get("token", "")
-    if token:
-        print("[stillrunning] Validating subscription...", flush=True)
-        from .features import validate_token, print_tier_status
-        result = validate_token(token)
-        print_tier_status(result)
-        SUBSCRIPTION_FEATURES = result.get("features", ["process_monitor", "restart", "alerts"])
-    else:
-        print("[stillrunning] No token configured - running in free mode", flush=True)
-        print("   Get a token at https://stillrunning.io/pricing", flush=True)
-        SUBSCRIPTION_FEATURES = ["process_monitor", "restart", "alerts"]
+NOTHING_TO_RUN = "stillrunning: monitor mode was removed in 2.17.0; nothing to run."
+_WATCHED = ("processes", "log_files", "health_file")
+# Keys only a monitor config has (the 2.16 setup wizard wrote them, empty, for everyone).
+_MONITOR_KEYS = _WATCHED + ("health_max_age_sec", "thresholds", "intervals",
+                            "restart_cooldown_sec", "max_consecutive_failures")
 
-    # Startup check
-    startup_check()
 
-    # Launch monitor threads
-    threads = [
-        threading.Thread(target=process_watchdog_loop, daemon=True, name="process-watchdog"),
-        threading.Thread(target=resource_check_loop, daemon=True, name="resource-monitor"),
-        threading.Thread(target=latency_check_loop, daemon=True, name="latency-monitor"),
-        threading.Thread(target=health_file_loop, daemon=True, name="health-monitor"),
-        threading.Thread(target=log_archiver_loop, daemon=True, name="log-archiver"),
-        threading.Thread(target=heartbeat_loop, daemon=True, name="heartbeat"),
-        threading.Thread(target=telegram_command_loop, daemon=True, name="telegram-commands"),
-        threading.Thread(target=shield_monitor_loop, daemon=True, name="shield-monitor"),
-    ]
-
-    for t in threads:
-        t.start()
-
-    # Start telemetry heartbeat if opted in (SESSION 98)
-    if CONFIG.get("telemetry", False) and CONFIG.get("machine_id"):
-        from .heartbeat import start_heartbeat_thread
-        start_heartbeat_thread(CONFIG, VERSION)
-        threads.append(None)  # Count it
-
-    print(f"[stillrunning] All monitors started ({len(threads)} threads)", flush=True)
-
-    # Keep main thread alive
-    while True:
+def _monitor_configs():
+    """(path, settings) of each old monitor config: the two places up to
+    2.16.0 wrote it, and the backup the 2.17 upgrade made of the package copy."""
+    from . import autosetup
+    for path in (PACKAGE_CONFIG_FILE, Path.home() / ".stillrunning" / "stillrunning.yaml",
+                 Path(autosetup.backup_path())):
         try:
-            time.sleep(60)
-        except KeyboardInterrupt:
-            print("\n[stillrunning] Shutting down...", flush=True)
-            break
-        except Exception:
-            pass
+            with open(path, encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+        except (OSError, ValueError, yaml.YAMLError):
+            continue
+        if isinstance(data, dict) and any(key in data for key in _MONITOR_KEYS):
+            yield path, data
 
 
-def _add_server_to_account(token: str, server_name: str) -> None:
-    """Add a new server to an existing account via API."""
-    import urllib.request
-    import urllib.error
+def _monitor_config() -> Path | None:
+    """The old monitor config, when one asks for monitoring (processes, log
+    files or a health file to watch); None otherwise."""
+    for path, data in _monitor_configs():
+        if any(data.get(key) for key in _WATCHED):
+            return path
+    return None
 
-    print(f"\nAdding server '{server_name}' to your account...")
 
+def _monitor_removed(path: Path) -> int:
+    """Bare `stillrunning` with an old monitor config: fail loudly, so a
+    service that ran the monitor shows an error instead of stopping quietly."""
+    print(MONITOR_REMOVED, file=sys.stderr)
+    print(f"  Your monitor settings are in {path}. On the upgrade, 2.17 took the Telegram keys, "
+          "the e-mail address and the package folder's stillrunning.yaml away (see CHANGELOG).",
+          file=sys.stderr)
+    print("  Stop the service that ran `stillrunning`. To keep monitoring, pin stillrunning<2.17 "
+          "and restore your full config where 2.16 reads it.", file=sys.stderr)
+    from . import autosetup
+    if os.path.exists(autosetup.backup_path()):
+        print(f"  The package folder's config was saved, without its secrets, to "
+              f"{autosetup.backup_path()}.", file=sys.stderr)
+    print("  Package protection: stillrunning status", file=sys.stderr)
+    return EXIT_ERROR
+
+
+def _old_config_lines() -> list:
+    """QA X3-1b: the package folder's stillrunning.yaml from 2.16 (bot token,
+    api_token, Anthropic key, e-mail). Setup moves the secrets out and deletes
+    it; while it is there (STILLRUNNING_NO_AUTO_SETUP set, or the delete
+    failed), status and --doctor name it. Reads only the file's mode."""
+    from . import autosetup
     try:
-        url = api_url("/api/servers/add")
-        payload = json.dumps({"token": token, "server_name": server_name}).encode()
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            result = json.loads(resp.read().decode())
-
-        if "error" in result:
-            print(f"Error: {result['error']}")
-            return
-
-        server_token = result.get("server_token")
-        subdomain = result.get("subdomain")
-
-        print(f"\nServer added successfully!")
-        print(f"  Server name: {server_name}")
-        print(f"  Subdomain: {subdomain}")
-        print(f"  Token: {server_token}")
-        print(f"\nNow run on your new server:")
-        print(f"  curl -sSL https://stillrunning.io/install | python3 - --token {server_token}")
-
-    except urllib.error.HTTPError as e:
-        try:
-            error_data = json.loads(e.read().decode())
-            print(f"Error: {error_data.get('error', str(e))}")
-        except Exception:
-            print(f"Error: {e}")
-    except Exception as e:
-        print(f"Error: {e}")
+        mode = os.stat(PACKAGE_CONFIG_FILE).st_mode & 0o777
+    except OSError:
+        return []
+    others = os.name != "nt" and bool(mode & 0o077)
+    lines = [f"WARNING: {PACKAGE_CONFIG_FILE}",
+             f"  (mode {mode:04o}{', readable by other users' if others else ''}) still holds",
+             "  secrets stillrunning 2.16 kept there."]
+    if autosetup.disabled():
+        lines.append("  Nothing was changed: STILLRUNNING_NO_AUTO_SETUP is set.")
+    lines.append("  To move them out and delete it: stillrunning setup")
+    return lines
 
 
 def run_doctor() -> int:
@@ -2239,8 +270,6 @@ def run_doctor() -> int:
     installs is ON, or when any check failed; 0 otherwise."""
     import urllib.error
     import urllib.request
-    import subprocess
-    import shutil
     from . import claude_hook, layers as layers_mod
 
     print("\n" + "=" * 50)
@@ -2251,15 +280,15 @@ def run_doctor() -> int:
     warnings = []
 
     # 1. What is actually protecting this machine
-    print("[1/6] Protection layers...")
+    print("[1/4] Protection layers...")
     layers = layers_mod.protection_layers()
     for line in layers_mod.render(layers).splitlines():
         print("  " + line)
     if not layers_mod.install_time_protection(layers):
-        issues.append("No layer that checks installs is ON (how to fix: see [1/6] above)")   # BUG-44
+        issues.append("No layer that checks installs is ON (how to fix: see [1/4] above)")   # BUG-44
 
     # 2. Can the blocklist be reached, and does it answer?
-    print("\n[2/6] Blocklist lookup (a known-malicious test name)...")
+    print("\n[2/4] Blocklist lookup (a known-malicious test name)...")
     try:
         req = urllib.request.Request(
             api_url("/api/blocklist/axois?ecosystem=npm"),
@@ -2277,7 +306,7 @@ def run_doctor() -> int:
         print("  While it is unreachable, installs are not looked up: each one asks you first.")
 
     # 3. Token (optional)
-    print("\n[3/6] API token...")
+    print("\n[3/4] API token...")
     token, source = claude_hook.resolve_token()
     if not token:
         print("  [OFF] No token — anonymous free tier (a limited number of lookups per day;")
@@ -2305,56 +334,16 @@ def run_doctor() -> int:
             warnings.append(f"Token from {source} could not be validated ({type(e).__name__})")
             print(f"  [NOT VERIFIED] Validation could not run: {type(e).__name__}")
 
-    # 4. Process monitor (optional)
-    print("\n[4/6] Process monitor (optional)...")
-    try:
-        result = subprocess.run(["pgrep", "-f", "stillrunning"], capture_output=True, timeout=5)
-        pids = [p for p in result.stdout.decode().split() if p != str(os.getpid())]
-        if result.returncode == 0 and pids:
-            print(f"  [NOT VERIFIED] A process with 'stillrunning' in its command line is running "
-                  f"(PID {pids[0]}); doctor cannot tell whether it is the monitor.")
-        else:
-            print("  [OFF] Not running. Only needed for process monitoring and alerts,")
-            print("        not for package checks. Start it with: stillrunning")
-    except Exception as e:
-        print(f"  [NOT VERIFIED] Process check failed: {type(e).__name__}")
-
-    # 5. Check disk space
-    print("\n[5/6] Checking disk space...")
-    try:
-        total, used, free = shutil.disk_usage("/")
-        pct_used = (used / total) * 100
-        if pct_used > 90:
-            issues.append(f"Disk nearly full: {pct_used:.1f}%")
-            print(f"  [FAIL] Disk {pct_used:.1f}% used - critically low!")
-            print("  Fix: Free up disk space immediately")
-        elif pct_used > 80:
-            warnings.append(f"Disk usage high: {pct_used:.1f}%")
-            print(f"  [WARN] Disk {pct_used:.1f}% used")
-        else:
-            print(f"  [OK] Disk {pct_used:.1f}% used ({free // (1024**3)}GB free)")
-    except Exception as e:
-        warnings.append(f"Disk check failed: {e}")
-        print(f"  [NOT VERIFIED] Could not check disk: {e}")
-
-    # 6. Check memory
-    print("\n[6/6] Checking memory...")
-    try:
-        with open("/proc/meminfo") as f:
-            meminfo = f.read()
-        total_kb = int([l for l in meminfo.split('\n') if 'MemTotal' in l][0].split()[1])
-        avail_kb = int([l for l in meminfo.split('\n') if 'MemAvailable' in l][0].split()[1])
-        pct_used = ((total_kb - avail_kb) / total_kb) * 100
-        if pct_used > 90:
-            issues.append(f"Memory critically low: {pct_used:.1f}%")
-            print(f"  [FAIL] Memory {pct_used:.1f}% used")
-        elif pct_used > 80:
-            warnings.append(f"Memory usage high: {pct_used:.1f}%")
-            print(f"  [WARN] Memory {pct_used:.1f}% used")
-        else:
-            print(f"  [OK] Memory {pct_used:.1f}% used ({avail_kb // 1024}MB available)")
-    except Exception:
-        print("  [NOT VERIFIED] Memory check is not available on this OS")
+    # 4. An old 2.16 config with secrets in the package folder (QA X3-1b).
+    # (The process-monitor, disk and memory steps went with the monitor: QA X5-6.)
+    print("\n[4/4] Old config left by stillrunning 2.16...")
+    old_config = _old_config_lines()
+    if old_config:
+        for line in old_config:
+            print("  " + line)
+        warnings.append(f"Old config with secrets: {PACKAGE_CONFIG_FILE}")
+    else:
+        print("  [OK] None in the package folder")
 
     print("\n" + "=" * 50)
     if issues:
@@ -2376,66 +365,41 @@ def run_doctor() -> int:
     return 0
 
 
-def _finish_setup(interactive: bool) -> bool:
-    """End of --setup: say exactly what is protected and what is not. Setup
-    used to stop after the alert questions with nothing checking installs."""
-    from . import claude_hook, layers as layers_mod
-    token, source = claude_hook.resolve_token()
-    canonical = Path.home() / ".stillrunning" / "config.json"
-    if token and not source.startswith(("~/.stillrunning/config.json", "the STILLRUNNING_TOKEN")):
-        try:
-            data = {}
-            if canonical.exists():
-                with open(canonical) as f:
-                    data = json.load(f)
-            if isinstance(data, dict) and not data.get("token"):
-                data["token"] = token
-                canonical.parent.mkdir(parents=True, exist_ok=True)
-                tmp = canonical.with_suffix(".tmp")
-                with open(tmp, "w") as f:
-                    json.dump(data, f, indent=2)
-                os.chmod(tmp, 0o600)
-                tmp.replace(canonical)
-                print(f"  Token copied from {source} to ~/.stillrunning/config.json "
-                      "(the one place every command reads it from).")
-        except (OSError, ValueError) as e:
-            print(f"  WARNING: could not copy the token to ~/.stillrunning/config.json ({e}).")
+def _setup() -> int:
+    """`stillrunning setup` / `--setup`: no questions (2.17.0). Exit 0 when
+    something checks installs, 4 when nothing does, 1 when a step failed."""
+    from . import autosetup
+    try:
+        code, lines = autosetup.run(explicit=True)
+    except OSError as e:
+        print(f"stillrunning: NOT protected: setup failed ({e}).")
+        return EXIT_ERROR
+    for line in lines:
+        print(line)
+    return code
 
-    layers = layers_mod.protection_layers()
-    hook_on = any(l["key"] == "claude_hook" and l["state"] == layers_mod.ON for l in layers)
-    if interactive and not hook_on and sys.stdin.isatty():
-        print("  Package checks are not switched on yet.")
-        try:
-            answer = input("  Install the Claude Code hook now, so every install Claude Code "
-                           "runs is looked up first? [Y/n]: ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            answer = "n"
-            print("\n  No answer, so the Claude Code hook was not installed.")
-        print()
-        if answer in ("", "y", "yes"):
-            try:
-                for message in claude_hook.install():
-                    print("  " + message)
-            except (claude_hook.InstallError, OSError) as e:
-                print(f"  Claude Code hook NOT installed: {e}")
-            print()
-            layers = layers_mod.protection_layers()
 
-    print("  What is protected right now")
-    print("  " + "-" * 40)
-    for line in layers_mod.render(layers).splitlines():
-        print("  " + line)
-    print()
-    if layers_mod.install_time_protection(layers):
-        return True
-    print("  " + "!" * 60)
-    print("  YOU ARE NOT PROTECTED. Setup finished, but nothing checks the packages you install.")
-    if not (interactive and sys.stdin.isatty()):
-        print("  (Setup changes your Claude Code settings only when you type yes in a terminal.)")
-    print('  To get protected, follow "To fix it" above.')        # the commands are named there once
-    print("  " + "!" * 60)
-    print()
-    return False
+def _uninstall_everything() -> int:
+    """`stillrunning uninstall`: every layer stillrunning installed, and the
+    note that keeps automatic setup from putting them back."""
+    from . import autosetup, claude_hook, hook as import_hook
+    failed = False
+    autosetup.note_removed("claude_hook", "shell_wrappers")
+    try:
+        if claude_hook.verify_install()[0] != "off":
+            for message in claude_hook.uninstall():
+                print(message)
+    except (claude_hook.InstallError, OSError) as e:
+        print(f"Claude Code hook not removed: {e}")
+        failed = True
+    if os.name != "nt" and (Path.home() / ".stillrunning" / "bin" / "pip").exists():
+        failed |= _shell_uninstall() != 0
+    if import_hook.uninstall_pth():
+        print("Import-time checks removed.")
+    _venv_uninstall_silent()
+    print("stillrunning is switched off, and automatic setup will not switch it on again.")
+    print("Turn it back on: stillrunning setup.  Remove the program: pip uninstall stillrunning")
+    return EXIT_ERROR if failed else 0
 
 
 # ---------------------------------------------------------------------------
@@ -3032,8 +996,11 @@ def _scan_manifest(path_str: str) -> int:
 
 # ─── v2.5.0: Venv Persistence ────────────────────────────────────────────────
 
-_SITECUSTOMIZE_MARKER = "# Added by stillrunning v2.5.0"
-_SITECUSTOMIZE_BLOCK = f'''{_SITECUSTOMIZE_MARKER}
+# The marker is a prefix of the line 2.5.0 to 2.16 wrote ("# Added by stillrunning
+# v2.5.0"), so blocks they wrote are still found and removed (QA X1-3).
+_SITECUSTOMIZE_MARKER = "# Added by stillrunning"
+_SITECUSTOMIZE_BLOCK = f'''{_SITECUSTOMIZE_MARKER}: keeps its import-time checks on inside
+# virtualenvs ("venv persistence"). Remove: stillrunning venv-uninstall
 try:
     import stillrunning.venv_hook
 except ImportError:
@@ -3751,6 +1718,10 @@ def _status() -> int:
     print("stillrunning protection status")
     print("=" * 40)
     print()
+    old_config = _old_config_lines()        # QA X3-1b
+    if old_config:
+        print("\n".join(old_config))
+        print()
     print(layers_mod.render(layers_mod.protection_layers()))
     print()
     try:
@@ -3813,20 +1784,15 @@ def main_cli() -> None:
     make_output_safe()   # never crash on a non-UTF-8 console (Windows code pages)
     import argparse
     parser = argparse.ArgumentParser(
-        description="StillRunning — Lightweight process monitor with Telegram alerts"
+        description="stillrunning: checks packages before your AI agent installs them"
     )
     parser.add_argument(
         "--setup", action="store_true",
-        help="Run interactive setup wizard to auto-generate config"
+        help="Same as `stillrunning setup`: protect what can be protected here, no questions"
     )
-    parser.add_argument(
-        "--autonomous", action="store_true",
-        help="Non-interactive setup for CI/CD (reads STILLRUNNING_* env vars)"
-    )
-    parser.add_argument(
-        "--add-server", action="store_true",
-        help="Add a new server to your existing account"
-    )
+    # Removed in 2.17.0; kept only to say what replaced them.
+    parser.add_argument("--autonomous", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--add-server", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--doctor", action="store_true",
         help="Run comprehensive health check on the agent"
@@ -3835,19 +1801,10 @@ def main_cli() -> None:
         "--diagnose", action="store_true",
         help="Same as --doctor"
     )
-    parser.add_argument(
-        "--reconfigure", action="store_true",
-        help="Run the setup wizard again (same as --setup)"
-    )
+    parser.add_argument("--reconfigure", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version=f"stillrunning {VERSION}")
-    parser.add_argument(
-        "--token",
-        help="Your customer API token (for --add-server)"
-    )
-    parser.add_argument(
-        "--name",
-        help="Name for the new server (for --add-server)"
-    )
+    parser.add_argument("--token", help=argparse.SUPPRESS)   # went with --add-server (2.17.0)
+    parser.add_argument("--name", help=argparse.SUPPRESS)
     # SESSION 93: Import hook commands
     parser.add_argument(
         "--install-hook", action="store_true",
@@ -3976,6 +1933,20 @@ def main_cli() -> None:
     subparsers.add_parser("shell-install", help="Install shell hooks for auto-activation")
     subparsers.add_parser("shell-uninstall", help="Remove shell hooks")
     subparsers.add_parser("status", help="Show status of all protection layers")
+    subparsers.add_parser("setup", help="Protect what can be protected here (no questions); "
+                                        "runs by itself the first time any command runs")
+    subparsers.add_parser("uninstall", help="Remove every protection layer stillrunning installed, "
+                                            "and keep automatic setup from adding them back")
+    alerts_parser = subparsers.add_parser(
+        "alerts", help="E-mail alerts (off unless you sign up; " + _NOT_SENT_YET + ")",
+        description="E-mail alerts about what stillrunning caught. Off unless you sign up. "
+                    "Note: " + _NOT_SENT_YET + ".")
+    alerts_sub = alerts_parser.add_subparsers(dest="alerts_action")
+    alerts_email = alerts_sub.add_parser(
+        "email", help="Send your address to stillrunning.io to sign up (" + _NOT_SENT_YET + ")")
+    alerts_email.add_argument("address")
+    alerts_sub.add_parser("off", help="Stop: forget the address here")
+    alerts_sub.add_parser("status", help="Show whether e-mail alerts are on")
 
     # Sent before parse_args so --help and usage errors still count.
     # The Claude Code hook and status line run on every tool call / redraw:
@@ -3986,7 +1957,32 @@ def main_cli() -> None:
         known = set(subparsers.choices) | set(parser._option_string_actions)
         send_cli_ping(VERSION, command_label(sys.argv[1:], known))
 
+    # QA X5-7: before argparse, so `--add-server NAME` is not read as a command.
+    # Any abbreviation argparse accepts counts: `--ad` already names only it.
+    if any(len(a.split("=", 1)[0]) >= 4 and "--add-server".startswith(a.split("=", 1)[0])
+           for a in sys.argv[1:]):
+        print("--add-server was removed in 2.17.0 with the server monitor (" + MONITOR_REMOVED
+              .split("(", 1)[1], file=sys.stderr)
+        sys.exit(EXIT_USAGE)
     args = parser.parse_args()
+    if args.autonomous or args.reconfigure:
+        flag = "--autonomous" if args.autonomous else "--reconfigure"
+        print(f"{flag} was removed in 2.17.0: setup has no questions now. It runs by itself the "
+              "first time any stillrunning command runs; to run it again: stillrunning setup")
+        print("In CI or scripts nothing is needed; to skip it there, set STILLRUNNING_NO_AUTO_SETUP=1.")
+        sys.exit(EXIT_USAGE)
+
+    from . import autosetup
+    autosetup.run_automatic(sys.argv[1:])
+
+    if args.command == "setup":
+        sys.exit(_setup())
+    if args.command == "uninstall":
+        sys.exit(_uninstall_everything())
+    if args.command == "alerts":
+        if args.alerts_action is None:
+            sys.exit(_alerts("status"))
+        sys.exit(_alerts(args.alerts_action, getattr(args, "address", "")))
 
     # Handle whitelist commands
     if args.command == "whitelist":
@@ -4059,17 +2055,21 @@ def main_cli() -> None:
 
     # CVE-2026-31431: Shell auto-activation
     if args.command == "shell-install":
+        autosetup.note_added("shell_wrappers")
         sys.exit(_shell_install())
     if args.command == "shell-uninstall":
+        autosetup.note_removed("shell_wrappers")
         sys.exit(_shell_uninstall())
     if args.command == "status":
         sys.exit(_status())
 
     # SESSION 97: Handle Claude Code hook install/uninstall
     if args.hook_claude_code:
+        autosetup.note_added("claude_hook")
         _install_claude_code_hook(statusline=args.statusline, panel=not args.no_panel)
         return
     elif args.uninstall_hook_claude_code:
+        autosetup.note_removed("claude_hook")
         _uninstall_claude_code_hook()
         return
 
@@ -4098,27 +2098,17 @@ def main_cli() -> None:
 
     if args.doctor or args.diagnose:
         sys.exit(run_doctor())
-    elif args.add_server:
-        if not args.token:
-            print("Error: --token required with --add-server")
-            print("Usage: stillrunning --add-server --token YOUR_TOKEN --name my-server")
-            return
-        if not args.name:
-            print("Error: --name required with --add-server")
-            print("Usage: stillrunning --add-server --token YOUR_TOKEN --name my-server")
-            return
-        _add_server_to_account(args.token, args.name)
-    elif args.setup or args.autonomous or args.reconfigure:
-        run_setup_wizard(autonomous=args.autonomous)
+    elif args.setup:
+        sys.exit(_setup())
     else:
-        # First-run detection: no config → run setup wizard
-        if not config_file().exists():
-            print()
-            print("  No configuration found. Starting setup wizard...")
-            print()
-            run_setup_wizard(autonomous=False)
-        else:
-            main()
+        # No command: automatic setup has run above; show what is protected.
+        monitor = _monitor_config()
+        if monitor is not None:
+            sys.exit(_monitor_removed(monitor))
+        if next(_monitor_configs(), None) is not None:
+            # a monitor config with nothing to watch: say so, then show status
+            print(NOTHING_TO_RUN, file=sys.stderr)
+        sys.exit(_status())
 
 
 if __name__ == "__main__":

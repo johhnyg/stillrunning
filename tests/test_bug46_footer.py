@@ -57,8 +57,3 @@ def test_footer_names_only_the_command_no_layer_shows():
     _assert_once_each(text)
 
 
-def test_setup_ending_unprotected_names_each_command_once(home, capsys):
-    assert cli._finish_setup(interactive=False) is False
-    out = capsys.readouterr().out
-    assert "YOU ARE NOT PROTECTED" in out
-    _assert_once_each(out)

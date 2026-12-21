@@ -69,8 +69,6 @@ def track_step(step: str, extra: dict = None) -> bool:
         logs_scanned
         app_name_entered
         email_entered / email_skipped
-        telegram_configured / telegram_skipped
-        telegram_test_success / telegram_test_failed
         telemetry_opted_in / telemetry_opted_out
         config_saved
         setup_completed
@@ -145,18 +143,6 @@ def track_api_test(success: bool):
     """Track API connection test result."""
     step = "api_connection_success" if success else "api_connection_failed"
     return track_step(step)
-
-
-def track_telegram_config(configured: bool, test_result: bool = None):
-    """Track Telegram configuration."""
-    if not configured:
-        return track_step("telegram_skipped")
-
-    track_step("telegram_configured")
-    if test_result is not None:
-        step = "telegram_test_success" if test_result else "telegram_test_failed"
-        return track_step(step)
-    return True
 
 
 def track_telemetry_choice(opted_in: bool):

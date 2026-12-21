@@ -1576,9 +1576,10 @@ EXPLANATIONS = {
         "`{lookalike}`. This is probably a typo. If you meant `{lookalike}`, install that "
         "instead."),
     "lookalike": (
-        "`{name}` is one letter off the popular `{lookalike}`. Attackers publish look-alikes "
-        "hoping someone mistypes (typosquatting). If you meant `{lookalike}`, use that. Approve "
-        "only if you meant this one; `stillrunning allow {name}` stops this question for good."),
+        "Did you mean `{lookalike}`? `{name}` is one letter off the popular `{lookalike}`. "
+        "Attackers publish look-alikes hoping someone mistypes (typosquatting). If you meant "
+        "`{lookalike}`, install that instead. Approve only if you are sure `{name}` is the "
+        "project you want."),
     "check_failed": (
         "Could not look up `{name}`: {why}. That means it was NOT checked — not that it passed. "
         "Approve only if you already know and trust this package; otherwise try again in a "
@@ -5241,6 +5242,18 @@ def _label(pkg):
     return f"{pkg['name']}{version} ({pkg['eco']})"
 
 
+def _held_line(lines, ok_at, ok_ms, ok_detail, subject, detail, color):
+    """QA X2-4: one verdict per package. A package whose blocklist check
+    passed (its ✓ line at lines[ok_at], saying ok_detail) and whose
+    vulnerability check then needs a person gets ONE ⚠ line, with all the
+    ✓ line said as a detail."""
+    if ok_at is None:
+        lines.append(status_line("unverified", subject, detail, None, color))
+    else:
+        lines[ok_at] = status_line("unverified", subject,
+                                   f"{detail} · blocklist: {ok_detail}", ok_ms, color)
+
+
 def status_line(kind, subject, detail, ms=None, color=False):
     """The compact one-liner. kind: ok | unverified | blocked | note."""
     mark, paint = {"ok": ("✓", "green"), "unverified": ("⚠", "yellow"),
@@ -5693,6 +5706,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                 stats[key] = outcome[key]
         first_record = len(records)
         unverified_before = stats["unverified"]
+        ok_at = ok_ms = ok_detail = None   # this package's ✓ line, if it gets one (QA X2-4)
         if held_twin and (index in served or status == "ok"):
             lines.append(status_line("unverified", _label(pkg),
                                      f"one letter off the popular `{held_twin}` — approval needed",
@@ -5704,7 +5718,8 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
             # the live check could not complete; this exact release passed both
             # checks here before (local verdict cache) — counted as no known threat
             stats["ok"] += 1
-            lines.append(status_line("ok", _label(pkg), _cache_line(served[index], now), ms, color))
+            ok_at, ok_ms, ok_detail = len(lines), ms, _cache_line(served[index], now)
+            lines.append(status_line("ok", _label(pkg), ok_detail, ms, color))
             record("no_known_threat", _label(pkg),
                    evidence + [_cache_evidence(served[index], now)], None, pkg, ms)
         elif status == "ok":
@@ -5712,6 +5727,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
             detail = "no known threat"
             if outcome.get("registry") is None:
                 detail += f" · existence on {REGISTRY_NAME[eco]} NOT verified"
+            ok_at, ok_ms, ok_detail = len(lines), ms, detail
             lines.append(status_line("ok", _label(pkg), detail, ms, color))
             record("no_known_threat", _label(pkg), evidence, None, pkg, ms)
         elif status == "override":
@@ -5820,9 +5836,8 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                                 advisory=top["id"], fixed=top["fixed"]) if top.get("fixed") else
                         explain("cve_critical_nofix", name=name, version=vuln_pkg["version"],
                                 advisory=top["id"]))
-                lines.append(status_line("unverified", label, "critical known vulnerability · "
-                                         + _safe_adv(top["id"]) + " — approval needed",
-                                         None, color))
+                _held_line(lines, ok_at, ok_ms, ok_detail, label, "critical known vulnerability · "
+                           + _safe_adv(top["id"]) + " — approval needed", color)
                 record("needs_approval", label, [cve_ev], text, vuln_pkg)
                 cve_texts.append(text)
                 hold = True         # checked and found: the unverified opt-out does not apply
@@ -5833,9 +5848,8 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                                 advisory=top["id"], fixed=top["fixed"]) if top.get("fixed") else
                         explain("cve_unknown_nofix", name=name, version=vuln_pkg["version"],
                                 advisory=top["id"]))
-                lines.append(status_line("unverified", label, "known vulnerability of unknown "
-                                         "severity · " + _safe_adv(top["id"]) +
-                                         " — approval needed", None, color))
+                _held_line(lines, ok_at, ok_ms, ok_detail, label, "known vulnerability of unknown "
+                           "severity · " + _safe_adv(top["id"]) + " — approval needed", color)
                 record("needs_approval", label, [cve_ev], text, vuln_pkg)
                 cve_texts.append(text)
                 hold = True         # checked and found: the unverified opt-out does not apply
@@ -5845,20 +5859,19 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                 text = explain("cve_some_critical" if some.get("severity") == "CRITICAL"
                                else "cve_some_unknown", name=name, cve_why=cve.get("why"),
                                advisory=some["id"])
-                lines.append(status_line("unverified", label, (
+                _held_line(lines, ok_at, ok_ms, ok_detail, label, (
                     "critical known vulnerability in versions it could install"
                     if some.get("severity") == "CRITICAL" else
                     "known vulnerability in versions it could install") + " · "
-                    + _safe_adv(some["id"]) + " — approval needed", None, color))
+                    + _safe_adv(some["id"]) + " — approval needed", color)
                 record("needs_approval", label, [cve_ev], text, vuln_pkg)
                 cve_texts.append(text)
                 hold = True         # a known vulnerability is in reach: no opt-out
                 escalate("ask")
             elif kind == "failed" and index not in served:
                 text = explain("cve_unchecked", name=name, cve_why=cve.get("why"))
-                lines.append(status_line("unverified", label,
-                                         "vulnerability check could not run — approval needed",
-                                         None, color))
+                _held_line(lines, ok_at, ok_ms, ok_detail, label,
+                           "vulnerability check could not run — approval needed", color)
                 record("needs_approval", label, [cve_ev], text, vuln_pkg)
                 if stats["unverified"] == unverified_before:
                     stats["unverified"] += 1    # one package counts once, whichever checks failed
@@ -6152,6 +6165,57 @@ def _old_registration_notice_due():
                            f"stillrunning --hook-claude-code (Shown once a day.)")
     except Exception:  # lint: allowed-silent(notice only; the check goes on)
         del _NOTICE[:]
+
+
+_OLD_CONFIG_STAMP = "old_config_notice"
+
+
+def _old_config_notice_due():
+    """QA X3-1a/b: 2.16 could keep a stillrunning.yaml with secrets (bot token,
+    api_token, Anthropic key, e-mail) in the package folder, readable by every
+    user. A person who only uses Claude Code after the upgrade never runs the
+    command that migrates it, so the hook makes it private (0600) and says so
+    once. With STILLRUNNING_NO_AUTO_SETUP set nothing on disk changes: the
+    hook names the file, once a day. Never raises; one stat when there is no file."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stillrunning.yaml")
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:
+            return
+        no_auto = os.environ.get("STILLRUNNING_NO_AUTO_SETUP", "").strip().lower() in (
+            "1", "true", "yes")
+        open_to_others = os.name != "nt" and bool(mode & 0o077)
+        why = ""
+        if open_to_others and not no_auto:
+            try:
+                os.chmod(path, 0o600)
+                _NOTICE.append(
+                    f"{SHIELD} stillrunning: made {path} private (it was {mode:04o}): it holds "
+                    "secrets stillrunning 2.16 kept there. Run any stillrunning command to move "
+                    "them out and delete it.")
+                return
+            except OSError as exc:
+                why = f" It could not be made private ({exc.strerror or exc})."
+        elif not no_auto:
+            return              # already private: `stillrunning status` names it
+        stamp = os.path.join(_state_dir(), _OLD_CONFIG_STAMP)
+        try:
+            if time.time() - os.stat(stamp).st_mtime < 24 * 3600:
+                return
+        except OSError:  # lint: allowed-silent(no stamp yet: due)
+            pass
+        changed = " Nothing was changed: STILLRUNNING_NO_AUTO_SETUP is set." if no_auto else ""
+        _NOTICE.append(
+            f"{SHIELD} stillrunning: {path} (mode {mode:04o}) still holds secrets stillrunning "
+            f"2.16 kept there.{why}{changed} Run `stillrunning setup` to move them out and "
+            "delete it. (Shown once a day.)")
+        try:
+            _atomic_write(stamp, time.strftime("%Y-%m-%dT%H:%M:%S") + "\n")
+        except Exception:  # lint: allowed-silent(shown again on the next call)
+            pass
+    except Exception:  # lint: allowed-silent(notice only; the check goes on)
+        pass
 
 
 def _old_registration_notice_shown():
@@ -6919,6 +6983,7 @@ def _guarded_run():
     try:
         if "--via-launcher" not in sys.argv[1:]:
             _old_registration_notice_due()
+        _old_config_notice_due()
         code = run_hook(sys.stdin.read())
         if code == 0 and _NOTICE and not _ANSWERED:     # allowed with nothing said yet
             code = _emit({"action": "allow", "lines": [], "reason": ""})

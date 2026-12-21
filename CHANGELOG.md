@@ -9,6 +9,88 @@
 
 ## Unreleased (not published)
 
+### The server monitor and Telegram are gone (2.17.0, BREAKING, D1/D2)
+
+- **BREAKING: monitor mode was removed.** Bare `stillrunning` no longer starts the process
+  watchdog, the resource/latency/health-file/log loops, the SSH shield (fail2ban, iptables,
+  AbuseIPDB) or the Telegram command bot. It now sets up and shows `status`. With an old
+  monitor config (processes, log files or a health file) it says "monitor mode was removed
+  in 2.17.0" and **exits 1**, so a service that ran it fails visibly instead of quietly.
+  A monitor config with nothing to watch (what the 2.16 wizard wrote: `processes: []`)
+  prints one line, "monitor mode was removed in 2.17.0; nothing to run", then the status,
+  and exits 0. To keep the monitor, pin `stillrunning<2.17` and restore your full config (the upgrade
+  below has already taken keys out of it).
+- **BREAKING: `stillrunning-guard` and `stillrunning-docker` are no longer installed**, and
+  `--add-server` exits 2 and says it was removed. `stillrunning.load_config`,
+  `guard_main` and `docker_main` left the package's exports.
+- **Nothing sends to Telegram any more.** The alerts from the import hook,
+  `stillrunning-scan` and `stillrunning-intercept` are gone, and nothing reads
+  `TELEGRAM_*` from `.env` files. `stillrunning-intercept` itself stays (it is an install
+  check, not a monitor) and now reads the token the same way every command does.
+- **Upgrade, once, on the first 2.17 run** (skipped with `STILLRUNNING_NO_AUTO_SETUP=1`):
+  `telegram_bot_token`, `telegram_chat_id` and `email` are taken out of
+  `~/.stillrunning/stillrunning.yaml`. A token in the package folder's `stillrunning.yaml`
+  is copied to `~/.stillrunning/config.json` (0600) and read back, the file is copied to
+  `~/.stillrunning/backup/stillrunning-2.16.yaml` (0600, without `telegram_*`, `email` and
+  any secret at any depth, by name or by value: see the QA round below; the
+  notice names the file and lists the keys left out, never their values, with "rotate
+  these if you no longer use them"), and only then is that file deleted (BUG-34: secrets
+  in site-packages). If the backup cannot be written, the file is not deleted. Monitor settings from it, without
+  secrets, are kept in `~/.stillrunning/stillrunning.yaml`. If it cannot be deleted
+  (root-owned), that is said and the command carries on. A one-time notice says to revoke
+  the bot with @BotFather. `.env` files are never changed.
+- `stillrunning cve` (`--refresh`, `--schedule`, `--cwd`, `--json`) is unchanged.
+
+### Setup with no questions; e-mail alerts only when asked for (2.17.0, BREAKING, BUG-14)
+
+- **BREAKING: the setup wizard is gone.** The first run of any `stillrunning` command, or
+  `stillrunning setup` (`--setup` still works), installs the Claude Code hook when Claude
+  Code is on this machine and, in a terminal or with `stillrunning setup`, the pip/npm
+  wrappers for bash and zsh. No questions, no network. One line says what is protected and
+  how to undo it; coding agents it found but does not cover (Cursor, Codex, Windsurf, Gemini
+  CLI, Aider, VS Code agents) are named as NOT covered. Of 34 wizard runs, 28 ended with no
+  input and 8 finished unprotected.
+- **It never ends "installed but unprotected" silently:** `stillrunning setup` exits 4 and
+  says why when nothing checks installs, 1 when a step failed. The automatic run writes to
+  stderr only and never changes a command's own output or exit code (`cve --json`, `scan`).
+- **What you remove stays removed.** `stillrunning uninstall` (new) removes every layer, and
+  it and `--uninstall-hook-claude-code` / `shell-uninstall` are remembered in
+  `~/.stillrunning/setup.json`. `STILLRUNNING_NO_AUTO_SETUP=1` skips the automatic run.
+- **BREAKING: `--autonomous` and `--reconfigure` were removed.** They exit 2 and say what
+  replaced them. `--autonomous` used to start the server monitor and never return (BUG-5).
+- **E-mail alerts are opt-in (BUG-14).** Setup no longer sends anything to
+  `/api/early-signup`, so no address leaves the machine unless you run
+  `stillrunning alerts email ADDRESS`, which says what it sends first and stores the address
+  in `~/.stillrunning/config.json` (0600). `alerts off` and `alerts status` too. None are
+  sent yet (mail is off on the server), and every `alerts` command says so.
+
+### QA round on the 2.17.0 changes (BUG-14, 2026-12-21)
+
+- **An old 2.16 config with secrets is made private at once.** The Claude Code hook runs
+  before any `stillrunning` command does, so it now sets the package folder's
+  `stillrunning.yaml` to 0600 and says so once. With `STILLRUNNING_NO_AUTO_SETUP=1` nothing
+  is changed: the hook (once a day), `status` and `--doctor` name the file and say to run
+  `stillrunning setup`.
+- **Secrets are recognised by name word and by value.** `api` on its own no longer counts
+  (`api_url` is kept); `token`, `key`, `secret`, `password`, `auth…`, `dsn`, `cookie` and
+  names ending in them do, and so do values with a password in a URL, a Telegram bot URL,
+  a bearer token or a token in a query string. A token moved to `config.json` is not listed
+  under "rotate"; a different token already there is said. `anthropic_api_key` and
+  `abuseipdb_api_key` are taken out of `~/.stillrunning/stillrunning.yaml` too, and listed.
+- **A failed Claude Code hook install is retried.** With a broken `settings.json`, setup
+  ends "partly protected … NOT protected: Claude Code (…)", `setup` exits 1, and the next
+  command tries again.
+- **The first screen does not contradict itself.** New wrappers say "new bash/zsh
+  terminals (open one, or run: source ~/.stillrunning/activate.sh)", and `status` says
+  the same instead of "run shell-install".
+- `--doctor` drops the process-monitor, disk and memory checks (4 steps now).
+  `--add-server` in any form exits 2 with "removed in 2.17.0".
+- `sitecustomize.py`: the block's header no longer says v2.5.0 and names
+  `stillrunning venv-uninstall`; older blocks are still removed. The README explains it.
+- **The hook gives one verdict per package** (a ⚠ line with "blocklist: no known threat"
+  as a detail, not ✓ and then ⚠), and a look-alike asks "Did you mean `requests`?"
+  instead of offering `stillrunning allow` for the typo.
+
 ### Look-alikes and names the registry does not have need a person (BUG-51, BUG-3, BREAKING, 2026-12-13)
 
 - **BREAKING: `scan` exits 14, not 3, for a name that is not on the registry.** "Not on

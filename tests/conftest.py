@@ -11,6 +11,9 @@ import urllib.request
 import pytest
 
 os.environ["STILLRUNNING_DISABLE"] = "1"
+# 2.17.0: the first run of any command sets up protection in $HOME. Only
+# tests/test_auto_setup.py lets it run (in a temporary HOME).
+os.environ["STILLRUNNING_NO_AUTO_SETUP"] = "1"
 
 
 def pytest_configure(config):
@@ -161,6 +164,9 @@ def _isolated(monkeypatch, tmp_path, request):
     monkeypatch.delenv("STILLRUNNING_TOKEN", raising=False)
     if "stillrunning.hook" in sys.modules:
         monkeypatch.setattr(sys.modules["stillrunning.hook"], "SEEN_PATH", tmp_path / "import_checks.json")
+    # The 2.17 upgrade deletes the package folder's stillrunning.yaml: never the real one.
+    from stillrunning import cli
+    monkeypatch.setattr(cli, "PACKAGE_CONFIG_FILE", tmp_path / "_package" / "stillrunning.yaml")
     yield
     # never leave a stillrunning finder installed between tests
     sys.meta_path[:] = [f for f in sys.meta_path if "stillrunning" not in type(f).__module__]
