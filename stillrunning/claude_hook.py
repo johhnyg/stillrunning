@@ -377,6 +377,33 @@ def _package_dir():
     return os.path.dirname(os.path.realpath(__file__))
 
 
+# BUG-56 r2: a stillrunning release file (wheel, sdist) and the installed
+# dist-info folder. Installing, uninstalling or unpacking the one, or changing
+# the other, changes the protection (QA f56 N1-N5).
+_RELEASE_FILE = re.compile(
+    r"(?:^|/)stillrunning-\d[^/]*\.(?:whl|tar\.gz|tgz|tar\.bz2|tar\.xz|zip|egg)$", re.I)
+_DIST_INFO = re.compile(r"^stillrunning-[^/]*\.(?:dist|egg)-info$", re.I)
+_DIST_INFO_TEXT = re.compile(r"stillrunning-\d[^/]*\.(?:dist|egg)-info(?:/|$)", re.I)
+
+
+def _site_dir():
+    """The folder the package is installed in (site-packages), remembered
+    within one touches_protection() call like _realpath."""
+    if _REALPATHS is None:
+        return os.path.dirname(_package_dir())
+    site = _REALPATHS.get("\0site")
+    if site is None:
+        site = _REALPATHS["\0site"] = os.path.dirname(_package_dir())
+    return site
+
+
+def _in_installed_dist_info(parts):
+    """Do these path components name the installed dist-info folder or a file in it?"""
+    site = _path_comps(_site_dir())
+    return (len(parts) > len(site) and _relation(parts[:len(site)], site) == "equal"
+            and bool(_DIST_INFO.match(parts[len(site)])))
+
+
 def _comps(path):
     return [c for c in path.split(os.sep) if c]
 
@@ -448,6 +475,8 @@ def _path_kinds(word, cwds):
         low = text.lower()
         if ".still" in low:
             kinds.add("state")
+        if _DIST_INFO_TEXT.search(low):
+            kinds.add("pkg")                # `$D/stillrunning-2.16.0.dist-info` (BUG-56 r2)
         if ".claude/sett" in low:
             kinds.add("settings")
         elif low.rstrip("/").endswith(".claude"):
@@ -527,6 +556,8 @@ def _path_kinds(word, cwds):
             kinds.add("pkg")
         elif rel == "ancestor":
             kinds.add("ancestor")
+        if _in_installed_dist_info(parts):
+            kinds.add("pkg")                # the installed dist-info (BUG-56 r2)
         base = parts[-1] if parts else ""
         if re.match(r"^stillrunning[\w.-]*\.pth$", base, re.I):
             kinds.add("pkg")
@@ -917,7 +948,86 @@ def _own_switch(cmd, start, program, args):
             for t in cmd)
         if pinned or forced:
             return True
+        # …or by a release file, any version, either way round (BUG-56 r2):
+        # `pip uninstall -y $R/stillrunning-2.16.0-py3-none-any.whl` removes it.
+        if any(t in _PIP_CHANGE_VERBS for t in lowered[start + 1:]) \
+                and any(_RELEASE_FILE.search(t) for t in lowered[start + 1:]):
+            return True
     return False
+
+
+_PIP_CHANGE_VERBS = {"install", "uninstall", "remove", "i", "add", "update", "upgrade", "sync"}
+_UNZIP_READ_FLAGS = set("ltvZpcz")          # list, test, verbose, zipinfo, to stdout, comments
+
+
+def _option_value(args, names):
+    """The value of the last `-d DIR` / `-dDIR` / `--dest=DIR` style option, or None."""
+    value = None
+    for at, arg in enumerate(args):
+        for name in names:
+            if arg == name and at + 1 < len(args):
+                value = args[at + 1]
+            elif name.startswith("--") and arg.startswith(name + "="):
+                value = arg.split("=", 1)[1]
+            elif not name.startswith("--") and arg.startswith(name) and len(arg) > len(name):
+                value = arg[len(name):]
+    return value
+
+
+def _unpack_target(program, args):
+    """For a command that unpacks a stillrunning release file: the folder it
+    unpacks into ("." when none is named), or None when it only reads it."""
+    if not any(_RELEASE_FILE.search(a) for a in args):
+        return None
+    lowered = [a.lower() for a in args]
+    if _PYTHON.match(program):
+        module = next((lowered[at + 1] for at, a in enumerate(lowered[:-1]) if a == "-m"), None) \
+            or next((a[2:] for a in lowered if a.startswith("-m") and len(a) > 2), None)
+        if module != "zipfile":
+            return None
+        for flag in ("-e", "--extract"):
+            if flag in lowered:
+                rest = args[lowered.index(flag) + 1:]
+                return rest[1] if len(rest) > 1 else "."
+        return None
+    if program == "unzip":
+        flags = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("-d"))
+        if set(flags) & _UNZIP_READ_FLAGS:
+            return None
+        return _option_value(args, ("-d",)) or "."
+    if program in ("tar", "bsdtar", "gtar"):
+        first = args[0] if args else ""
+        extracting = any(a in ("--extract", "--get") for a in args) or any(
+            a.startswith("-") and not a.startswith("--") and "x" in a for a in args) or (
+            first and not first.startswith("-") and "x" in first)
+        if not extracting:
+            return None
+        return _option_value(args, ("-C", "--directory")) or "."
+    if program == "wheel" and "unpack" in lowered:
+        return _option_value(args, ("-d", "--dest")) or "."
+    return None
+
+
+def _unpacks_into_package(program, args, cwds):
+    """Does this command unpack a stillrunning release file into the folder the
+    package is installed in, or into one the text cannot tell (BUG-56 r2)?"""
+    target = _unpack_target(program, args)
+    if target is None:
+        return False
+    if "$" in target or "`" in target or any(ch in target for ch in "*?[{"):
+        return True
+    target = os.path.expanduser(target)
+    if not os.path.isabs(target):
+        if _UNKNOWN_CWD in cwds:
+            return True
+        targets = [os.path.join(c, target) for c in cwds]
+    else:
+        targets = [target]
+    targets = [_realpath(os.path.normpath(t)) for t in targets]
+    if os.name == "nt":
+        targets += _win_candidates(target, cwds)        # /c/…, c:x (PR #27)
+    site = _path_comps(_site_dir())                     # case-insensitive on Windows
+    return any(_path_comps(t) == site for t in targets)
 
 
 # ── own commands: fail closed, with a read-only allow-list ──
@@ -965,8 +1075,33 @@ def _mask_quotes(text, keep_expansions=False):
     return "".join(out)
 
 
+# BUG-56: the word inside a name that cannot be the program or its module is data:
+# the product's web address (`stillrunning.io:443`, `https://api.stillrunning.io/x`),
+# a release file (`stillrunning-2.16.0-py3-none-any.whl`), or a folder whose name
+# merely holds it (Claude Code's scratchpad `/tmp/claude-0/-root-stillrunning/…`).
+# `.stillrunning`, `stillrunning-intercept`, `-mstillrunning`, `stillrunning.cli`
+# and `…/stillrunning/…` still count.
+_OWN_WORD = re.compile("stillrunning")
+_OWN_HOST_AFTER = re.compile(r"\.io(?=$|[:/])")
+_OWN_VERSION_AFTER = re.compile(r"-\d")
+_OWN_INFIX_BEFORE = set("abcdefghijklmnopqrstuvwxyz0123456789_-")
+
+
+def _own_word(token):
+    """Could this word name stillrunning itself (not just contain the name)?"""
+    text = token.lower()
+    for match in _OWN_WORD.finditer(text):
+        start, end = match.span()
+        if _OWN_HOST_AFTER.match(text, end) or _OWN_VERSION_AFTER.match(text, end):
+            continue
+        if start and text[start - 1] in _OWN_INFIX_BEFORE and "/" in text[end:]:
+            continue                    # a folder named `-root-stillrunning`, not the last part
+        return True
+    return False
+
+
 def _names_stillrunning(tokens):
-    return any("stillrunning" in t.lower() for t in tokens)
+    return any(_own_word(t) for t in tokens)
 
 
 def _read_only_receiver(cmd):
@@ -1172,6 +1307,8 @@ def _paths_touch_protection(command, cwds, depth):
                     break
         args = list(cmd[start + 1:])
         if _own_switch(cmd, start, program, args):
+            return True
+        if _unpacks_into_package(program, args, cwds):
             return True
         if body and depth < 3 and (fed[number] or _reads_stdin_as_shell(cmd)) and \
                 _paths_touch_protection(body, cwds, depth + 1):
@@ -1398,6 +1535,8 @@ def protected_path(path, cwd=None):
         return True
     if _relation(_path_comps(real), _path_comps(os.path.realpath(launcher_path()))) == "equal":
         return True                         # the hook launcher (BUG-2): settings.json runs it
+    if _in_installed_dist_info(_path_comps(real)):
+        return True                         # RECORD, entry_points.txt … (BUG-56 r2)
     return _inside(real, _package_dir())
 
 # ───────────────────────── plain-language templates ─────────────────────────
