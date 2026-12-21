@@ -76,6 +76,20 @@ def _marker_path():
     return os.path.join(claude_hook._state_dir(), MARKER)
 
 
+def _make_folder(folder):
+    """Create ~/.stillrunning (0700) but never a missing home folder (BUG-45)."""
+    if os.path.isdir(folder):
+        return
+    parent = os.path.dirname(os.path.abspath(folder))
+    if not os.path.isdir(parent):
+        raise FileNotFoundError(2, "the home folder does not exist", parent)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+
+
+def _home_exists():
+    return os.path.isdir(claude_hook._home())
+
+
 def load_marker():
     try:
         with open(_marker_path(), encoding="utf-8") as handle:
@@ -86,8 +100,7 @@ def load_marker():
 
 
 def _save_marker(data):
-    folder = claude_hook._state_dir()
-    os.makedirs(folder, mode=0o700, exist_ok=True)
+    _make_folder(claude_hook._state_dir())
     path = _marker_path()
     tmp = "%s.%d.tmp" % (path, os.getpid())
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -126,7 +139,7 @@ def _locked():
     handle = None
     try:
         folder = claude_hook._state_dir()
-        os.makedirs(folder, mode=0o700, exist_ok=True)
+        _make_folder(folder)
         handle = open(os.path.join(folder, LOCK), "a+b")
         if os.name == "nt":
             import msvcrt
@@ -153,17 +166,19 @@ def _locked():
 
 # ── when the automatic run happens ──
 
-def wanted(argv):
-    """Should this command line run the automatic setup first?"""
+def _skipped(argv):
     if disabled():
-        return False
+        return True
     args = list(argv)
     if any(a in _SKIP_FLAGS for a in args):
-        return False
+        return True
     command = next((a for a in args if not a.startswith("-")), None)
-    if command in _SKIP_COMMANDS:
-        return False
-    return load_marker().get("outcome") != PROTECTED
+    return command in _SKIP_COMMANDS
+
+
+def wanted(argv):
+    """Should this command line run the automatic setup first?"""
+    return not _skipped(argv) and load_marker().get("outcome") != PROTECTED
 
 
 def _has_terminal():
@@ -212,7 +227,7 @@ def _copy_legacy_token(notes):
                 data = json.load(handle)
         if isinstance(data, dict) and not data.get("token"):
             data["token"] = token
-            os.makedirs(os.path.dirname(canonical), mode=0o700, exist_ok=True)
+            _make_folder(os.path.dirname(canonical))
             tmp = "%s.%d.tmp" % (canonical, os.getpid())
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -224,15 +239,150 @@ def _copy_legacy_token(notes):
         notes.append(f"  Could not copy the token to ~/.stillrunning/config.json ({exc}).")
 
 
+# ── the 2.17.0 upgrade: Telegram and the monitor are gone (D2) ──
+
+MIGRATION = "2.17.0"
+_BOT_KEYS = ("telegram_bot_token", "telegram_chat_id")
+# Keys only the removed monitor used that hold secrets or an address.
+_DROPPED_KEYS = _BOT_KEYS + ("email",)
+_SECRET_KEYS = _DROPPED_KEYS + ("token", "api_token", "anthropic_api_key", "abuseipdb_api_key")
+
+
+def _read_yaml(path):
+    import yaml
+    with open(path, encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_private(path, text):
+    _make_folder(os.path.dirname(path))
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
+
+
+def _keep_token(token, source, notes):
+    """Put the token in ~/.stillrunning/config.json (0600) and read it back.
+    → True when config.json holds a token afterwards (this one, or its own)."""
+    canonical = os.path.join(claude_hook._state_dir(), "config.json")
+    try:
+        data = {}
+        if os.path.exists(canonical):
+            with open(canonical, encoding="utf-8") as handle:
+                data = json.load(handle)
+        if not isinstance(data, dict):
+            raise ValueError("config.json is not a JSON object")
+        if not data.get("token"):
+            data["token"] = token
+            _write_private(canonical, json.dumps(data, indent=2))
+            notes.append(f"  Token moved from {source} to ~/.stillrunning/config.json.")
+        with open(canonical, encoding="utf-8") as handle:
+            return bool(json.load(handle).get("token"))
+    except (OSError, ValueError) as exc:
+        notes.append(f"  Could not copy the token from {source} to ~/.stillrunning/config.json "
+                     f"({exc}); {source} was left as it is.")
+        return False
+
+
+def _migrate():
+    """Once, on the first 2.17 run: take the Telegram keys and the e-mail
+    address out of stillrunning's own config files, move a token out of the
+    package folder (BUG-34) and delete the package folder's copy. `.env` files
+    are never opened for writing. Call with the lock held. → lines to show."""
+    import yaml
+    from . import cli
+    marker = load_marker()
+    if marker.get("migrated") == MIGRATION:
+        return []
+    notes, bot_gone, bot_left = [], [], []      # files the bot token left / is still in
+    home_yaml = os.path.join(claude_hook._state_dir(), "stillrunning.yaml")
+
+    # ~/.stillrunning/stillrunning.yaml: drop the keys, keep the rest.
+    has_bot = False
+    try:
+        data = _read_yaml(home_yaml) if os.path.exists(home_yaml) else {}
+        has_bot = any(data.get(k) for k in _BOT_KEYS)
+        if any(k in data for k in _DROPPED_KEYS) or data.get("alert_channel") == "telegram":
+            if data.get("token"):
+                _keep_token(str(data["token"]).strip(), home_yaml, notes)
+            for key in _DROPPED_KEYS:
+                data.pop(key, None)
+            if data.get("alert_channel") == "telegram":
+                data.pop("alert_channel")
+            _write_private(home_yaml, yaml.safe_dump(data, sort_keys=False))
+            if has_bot:
+                bot_gone.append(home_yaml)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        notes.append(f"  Could not clean {home_yaml} ({type(exc).__name__}: {exc}).")
+        if has_bot:
+            bot_left.append(home_yaml)
+
+    # stillrunning.yaml in the package folder: token out, then the file goes.
+    package_yaml = str(cli.PACKAGE_CONFIG_FILE)
+    if os.path.exists(package_yaml):
+        has_bot = False
+        try:
+            data = _read_yaml(package_yaml)
+            has_bot = any(data.get(k) for k in _BOT_KEYS)
+            token = str(data.get("api_token") or data.get("token") or "").strip()
+            safe = _keep_token(token, package_yaml, notes) if token else True
+            monitor = {k: v for k, v in data.items() if k not in _SECRET_KEYS}
+            if safe and any(monitor.get(k) for k in ("processes", "log_files", "health_file")) \
+                    and not os.path.exists(home_yaml):
+                # keep the monitor settings (no secrets) where `stillrunning` still finds them
+                _write_private(home_yaml, yaml.safe_dump(monitor, sort_keys=False))
+                notes.append(f"  Your monitor settings (no secrets) were kept in {home_yaml}.")
+            if not safe:
+                raise OSError("its token could not be kept elsewhere first")
+            os.remove(package_yaml)
+            notes.append(f"  Deleted {package_yaml} (it kept secrets in the package folder).")
+            if has_bot:
+                bot_gone.append(package_yaml)
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            why = getattr(exc, "strerror", None) or str(exc)
+            notes.append(f"  Could not delete {package_yaml} ({why}). It is still there and may "
+                         "hold secrets: delete it yourself.")
+            if has_bot:
+                bot_left.append(package_yaml)
+
+    if bot_gone or bot_left:
+        said = ["stillrunning: Telegram alerts were removed in 2.17.0."]
+        if bot_gone:
+            said.append("The bot token and chat id were deleted from " + " and ".join(bot_gone) + ".")
+        if bot_left:
+            said.append("They are still in " + " and ".join(bot_left) + ".")
+        said.append("If you no longer use that bot, revoke its token with @BotFather (/revoke). "
+                    ".env files were not touched.")
+        notes.insert(0, " ".join(said))
+    elif notes:
+        notes.insert(0, "stillrunning: 2.17.0 tidied its config files:")
+    marker = load_marker()
+    marker["migrated"] = MIGRATION
+    marker.setdefault("version", 1)
+    try:
+        _save_marker(marker)
+    except OSError as exc:
+        notes.append(f"  (could not save {_marker_path()}: {exc}; this runs again next time)")
+    return notes
+
+
 def run(explicit=False):
     """Set up what can be set up. → (exit code, lines to show).
     exit code: 0 protected, 4 not protected, 1 something failed."""
     from . import layers as layers_mod
     from .cli import EXIT_ERROR, EXIT_NOT_PROTECTED, _shell_install
+    if not _home_exists():
+        return EXIT_ERROR, [f"stillrunning: NOT protected: the home folder {claude_hook._home()} "
+                            "does not exist. Set HOME to a writable folder and run "
+                            "`stillrunning setup` again."]
     with _locked():
+        upgrade = _migrate()
         marker = load_marker()
         if not explicit and marker.get("outcome") == PROTECTED:
-            return 0, []                    # another run finished first
+            return 0, upgrade               # another run finished first
         removed = set() if explicit else {k for k in marker.get("removed", []) if isinstance(k, str)}
         agents = detect_agents()
         keys = {key for key, _ in agents}
@@ -304,7 +454,8 @@ def run(explicit=False):
         changed = claude_new or wrappers_new or marker.get("outcome") != outcome
         try:
             _save_marker({"version": 1, "outcome": outcome, "at": int(time.time()),
-                          "agents": sorted(keys), "removed": sorted(removed)})
+                          "agents": sorted(keys), "removed": sorted(removed),
+                          "migrated": load_marker().get("migrated")})
         except OSError as exc:
             if outcome == PROTECTED:
                 notes.append(f"  (could not save {_marker_path()}: {exc}; this check runs again next time)")
@@ -312,16 +463,22 @@ def run(explicit=False):
             from . import funnel
             funnel.track_step("auto_setup_" + outcome)
         lines = [head] + notes if (explicit or changed) else []
-        return code, lines
+        return code, upgrade + lines
 
 
 def run_automatic(argv):
     """Before a command: set up once, quietly, on stderr. Never changes the
     command's own output or exit code."""
-    if not wanted(argv):
+    if _skipped(argv) or not _home_exists():      # no home folder: nothing to set up (BUG-45)
         return
     try:
-        _code, lines = run(explicit=False)
+        if wanted(argv):
+            _code, lines = run(explicit=False)          # migrates first
+        elif load_marker().get("migrated") != MIGRATION:
+            with _locked():
+                lines = _migrate()
+        else:
+            return
     except Exception as exc:  # setup must never stop the command the user ran
         lines = [f"stillrunning: automatic setup failed ({type(exc).__name__}: {exc}); "
                  "run `stillrunning setup` to see why"]

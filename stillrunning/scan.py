@@ -280,73 +280,7 @@ def calculate_threat_score(analysis: dict, is_pickle: bool = False) -> tuple[int
     return score, reasons
 
 
-# ─── Telegram Alert ──────────────────────────────────────────────────────────
-
-def send_telegram_alert(filepath: str, score: int, reasons: list):
-    """Send Telegram alert if score >= 20."""
-    # Load credentials from .env - try server path first, fall back to customer install
-    env_paths = [
-        os.path.expanduser("~/my-app/.env"),
-        os.path.expanduser("~/.stillrunning/.env"),
-    ]
-    bot_token = None
-    chat_id = None
-
-    for env_path in env_paths:
-        if not os.path.exists(env_path):
-            continue
-        with open(env_path, 'r') as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("TELEGRAM_BOT_TOKEN="):
-                    bot_token = line.split("=", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("TELEGRAM_CHAT_ID="):
-                    chat_id = line.split("=", 1)[1].strip().strip('"').strip("'")
-        if bot_token and chat_id:
-            break
-
-    if not bot_token or not chat_id:
-        print(f"{YELLOW}[WARN]{RESET} Telegram credentials not found - skipping alert")
-        return
-
-    # Build message
-    verdict = "DANGEROUS" if score >= 60 else "REVIEW"
-    emoji = "\U0001F6A8" if score >= 60 else "\U000026A0"
-
-    message = f"""{emoji} *StillRunning Scan Alert*
-
-*File:* `{os.path.basename(filepath)}`
-*Score:* {score} ({verdict})
-
-*Findings:*
-"""
-    for r in reasons[:5]:  # Limit to 5 reasons
-        message += f"- {r}\n"
-
-    if len(reasons) > 5:
-        message += f"_...and {len(reasons) - 5} more_\n"
-
-    # Send via urllib (no external deps)
-    import urllib.request
-    import urllib.parse
-
-    try:
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        data = urllib.parse.urlencode({
-            "chat_id": chat_id,
-            "text": message,
-            "parse_mode": "Markdown"
-        }).encode()
-
-        req = urllib.request.Request(url, data=data)
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            if resp.status == 200:
-                print(f"{GREEN}[OK]{RESET} Telegram alert sent")
-            else:
-                print(f"{YELLOW}[WARN]{RESET} Telegram returned status {resp.status}")
-    except Exception as e:
-        print(f"{YELLOW}[WARN]{RESET} Telegram alert failed: {e}")
-
+# alert icons, unused since the chat alert went (2.17.0):"\U0001F6A8" if score >= 60 else "\U000026A0"
 
 # ─── Report Generation ───────────────────────────────────────────────────────
 
@@ -433,10 +367,6 @@ def main():
 
     # Print report
     print_report(filepath, score, reasons, analysis)
-
-    # Send alert if score >= 20
-    if score >= 20:
-        send_telegram_alert(filepath, score, reasons)
 
     # Exit code based on verdict
     if score >= 60:

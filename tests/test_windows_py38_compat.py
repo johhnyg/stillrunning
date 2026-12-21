@@ -100,9 +100,8 @@ def test_cp1252_stream_is_switched_to_the_ascii_fallback(monkeypatch):
     assert buf.buffer.getvalue() == b"X BLOCKED\n"
 
 
-ENTRY_POINTS = {"cli.py": {"main", "main_cli"}, "scan.py": {"main"}, "intercept.py": {"main"},
-                "guard.py": {"main_loop"}, "pkl_inspector.py": {"main"},
-                "docker_agent.py": {"main"}, "claude_hook.py": {"main"}}
+ENTRY_POINTS = {"cli.py": {"main_cli"}, "scan.py": {"main"}, "intercept.py": {"main"},
+                "pkl_inspector.py": {"main"}, "claude_hook.py": {"main"}}
 
 
 def test_every_entry_point_makes_output_safe_first():

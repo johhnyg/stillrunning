@@ -232,48 +232,16 @@ def get_known_bad_npm() -> dict:
     return merged
 
 
-def send_telegram_alert(package: str, reason: str):
-    bot_token = None
-    chat_id = None
-
-    if ENV_FILE.exists():
-        with open(ENV_FILE) as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("TELEGRAM_BOT_TOKEN="):
-                    bot_token = line.split("=", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("TELEGRAM_CHAT_ID="):
-                    chat_id = line.split("=", 1)[1].strip().strip('"').strip("'")
-
-    if not bot_token or not chat_id:
-        return
-
-    try:
-        import urllib.parse
-        msg = f"\U0001F6A8 [intercept] BLOCKED — {package}\nReason: {reason}"
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg}).encode()
-        req = urllib.request.Request(url, data=data)
-        urllib.request.urlopen(req, timeout=10)
-    except Exception:
-        pass
-
-
 def _get_token() -> str:
     from stillrunning.apibase import token_allowed
     if not token_allowed():      # the account token only goes to the default server
         return ""
-    config_file = Path(__file__).parent / "stillrunning.yaml"
-    if config_file.exists():
-        try:
-            import yaml
-            with open(config_file) as f:
-                config = yaml.safe_load(f) or {}
-            token = config.get("token", "")
-            if token:
-                return token
-        except Exception:
-            pass
+    # The one token precedence (2.17.0): the package folder's copy moves to
+    # ~/.stillrunning/config.json on the first 2.17 run and is then deleted.
+    from stillrunning.claude_hook import resolve_token
+    token = resolve_token()[0]
+    if token:
+        return token
 
     env_file = Path.home() / "stillrunning.yaml"
     if env_file.exists():
@@ -489,7 +457,6 @@ def _check_packages(packages: list, ecosystem: str) -> tuple[list, list]:
             blocked.append((pkg, reason))
             print(f"{RED}{BOLD}\U0001F6A8 BLOCKED{RESET} — {pkg}")
             print(f"   {reason}")
-            send_telegram_alert(pkg, reason)
         elif status in ("WARN", "UNVERIFIED"):
             warnings.append((pkg, reason, status))
             print(f"{YELLOW}⚠ {'NOT CHECKED' if status == 'UNVERIFIED' else 'WARNING'}{RESET} — {pkg}")

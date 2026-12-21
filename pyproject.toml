@@ -45,10 +45,8 @@ Documentation = "https://stillrunning.io/docs"
 [project.scripts]
 stillrunning = "stillrunning.cli:main_cli"
 stillrunning-scan = "stillrunning.scan:main"
-stillrunning-guard = "stillrunning.guard:main_loop"
 stillrunning-intercept = "stillrunning.intercept:main"
 pkl-inspector = "stillrunning.pkl_inspector:main"
-stillrunning-docker = "stillrunning.docker_agent:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

@@ -784,7 +784,10 @@ Token, in the order every command reads it: `STILLRUNNING_TOKEN`, then
 | `scan`, `scan-manifest`, `status`, `shield` | yes | expected to work, not yet tested | expected to work, not yet tested |
 | Claude Code hook | yes | expected to work, not yet tested | not yet tested |
 | Terminal wrappers (`shell-install`) | bash, zsh | bash, zsh (not yet tested) | not supported yet |
-| Process monitor, `stillrunning-guard` | yes | not supported yet | not supported yet |
+
+The server monitor (process watchdog, SSH shield, Telegram alerts, `--add-server`,
+`stillrunning-guard`, `stillrunning-docker`) was removed in 2.17.0. With an old monitor
+config, bare `stillrunning` says so and exits 1.
 
 Unsupported combinations say so and exit instead of failing part-way.
 

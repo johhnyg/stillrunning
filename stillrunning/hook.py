@@ -8,7 +8,6 @@ DESIGN (SESSION 93):
 - Unknown packages: allow import, scan in BACKGROUND thread
 - Flag on NEXT import if background scan found issues
 - DANGEROUS packages: hard block (ImportError), no override
-- SUSPICIOUS/UNKNOWN: Telegram prompt with 60s auto-deny (install-time only)
 
 Usage:
     import stillrunning.hook  # Activates hook for this session
@@ -48,7 +47,6 @@ FALLBACK_DB_PATH = DB_PATH  # Same location now
 # Config file for token
 CONFIG_PATH = _STILLRUNNING_DIR / "stillrunning.yaml"
 PTH_NAME = "stillrunning-hook.pth"   # same constant as layers.PTH_NAME (status looks for this)
-ENV_PATH = _STILLRUNNING_DIR / ".env"
 
 # Cache for instant lookups (populated from SQLite)
 _import_cache: dict = {}  # {package_name: {"status": "CLEAN/DANGEROUS/SUSPICIOUS", "score": int, "reason": str}}
@@ -346,7 +344,6 @@ def _background_scan(package_name: str):
             # If suspicious or dangerous, flag for next import
             if status in ("DANGEROUS", "SUSPICIOUS"):
                 _save_flagged(name_lower, status, reason)
-                _send_alert(package_name, status, score, reason)
 
         except Exception as e:
             # Scan failed — don't block, just log
@@ -455,42 +452,6 @@ def _remember_checked(dist: str, status: str) -> None:
             os.replace(tmp, SEEN_PATH)
     except Exception as exc:
         _warn_once("seen_write", f"import-check cache not writable ({exc})")
-
-
-def _send_alert(package: str, status: str, score: int, reason: str):
-    """Send Telegram alert for flagged package."""
-    try:
-        # Read telegram config from .env
-        bot_token = None
-        chat_id = None
-
-        if ENV_PATH.exists():
-            with open(ENV_PATH) as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith("TELEGRAM_BOT_TOKEN="):
-                        bot_token = line.split("=", 1)[1].strip().strip('"').strip("'")
-                    elif line.startswith("TELEGRAM_CHAT_ID="):
-                        chat_id = line.split("=", 1)[1].strip().strip('"').strip("'")
-
-        if not bot_token or not chat_id:
-            return
-
-        emoji = "\U0001F6A8" if status == "DANGEROUS" else "\U0001F7E1"
-        msg = (
-            f"{emoji} [import hook] {status} package detected\n\n"
-            f"Package: {package}\n"
-            f"Score: {score}/100\n"
-            f"Reason: {reason}\n\n"
-            f"This package will be blocked on next import."
-        )
-
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg}).encode()
-        req = urllib.request.Request(url, data=data)
-        urllib.request.urlopen(req, timeout=10)
-    except Exception:
-        pass
 
 
 # ─── Import Hook ─────────────────────────────────────────────────────────────

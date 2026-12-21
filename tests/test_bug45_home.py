@@ -75,8 +75,7 @@ def _decision(stdout):
 def test_importing_creates_nothing(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
-    r = _run(["-c", "import stillrunning, stillrunning.guard, stillrunning.intercept, "
-                    "stillrunning.docker_agent, stillrunning.hook"], home)
+    r = _run(["-c", "import stillrunning, stillrunning.intercept, stillrunning.hook"], home)
     assert r.returncode == 0, r.stderr[-800:]
     assert os.listdir(str(home)) == []
 
