@@ -65,6 +65,23 @@ ASKS = [
     "ln -sf /bin/true {V}/bin/pyth*",
     "rm -f {V}/bin/*",
     "cp /bin/true {V}/bin/python?",
+    # into the folder, under the interpreter's own name (review round)
+    "cp {T}/python3 {V}/bin/",
+    "mv {T}/python3 {V}/bin",
+    "ln -sf {T}/x/python3 {V}/bin/",
+    "cp -t {V}/bin {T}/python3",
+    "install -t {V}/bin {T}/python3",
+    "cp {T}/pyvenv.cfg {V}/",
+    "cp $SRC {V}/bin/",
+    "cp {T}/* {V}/bin/",
+    "tar -xf {T}/x.tar -C {V}/bin",
+    "unzip -o {T}/x.zip -d {V}/bin",
+    # globs and variables in any part of the path
+    "ln -sf /bin/true {V}/b*/python3",
+    "ln -sf /bin/true {T}/*/bin/python3",
+    "ln -sf /bin/true $V/bin/pyth*",
+    "rm -f $V/bin/*",
+    "P={V}/bin/python3; ln -sf /bin/true $P",
 ]
 
 PASSES = [
@@ -80,9 +97,63 @@ PASSES = [
     "$VIRTUAL_ENV/bin/python -m pip list",
     "cat $V/pyvenv.cfg",
     "rm -f {V}/bin/activate*",
+    # programs that run the interpreter, never write it (review round)
+    "cp {T}/tool.sh {V}/bin/",
+    "cp tool.sh $V/bin/",
+    "mv {T}/tool {V}/bin/",
+    "timeout 60 {V}/bin/python3 -m pytest",
+    "nohup {V}/bin/python3 app.py",
+    "uv pip install --python {V}/bin/python3 requests",
+    "virtualenv -p {V}/bin/python3 new",
+    "find . -name '*.py' -exec {V}/bin/python3 {{}} \\;",
+    "PYTHON={V}/bin/python3 make test",
+    "timeout 60 $V/bin/python3 -m pytest",
+    "uv pip install --python $V/bin/python3 requests",
+    "PYTHON=$V/bin/python3 make test",
+    "find . -name '*.py' -exec $V/bin/python3 {{}} \\;",
+    "tar -xf {T}/x.tar -C {T}/x",
 ]
 
 
+@pytest.fixture
+def linked_venv(venv):
+    """bin/python3 a link to a user-owned interpreter (pyenv, uv, conda style)."""
+    folder, other, tmp = venv
+    if not POSIX:
+        pytest.skip("the shell cases use POSIX paths and tools")
+    real = tmp / "pyenv" / "versions" / "3.12" / "bin"
+    real.mkdir(parents=True)
+    (real / "python3.12").write_text("x\n")
+    (folder / "bin" / "python3").unlink()
+    try:
+        os.symlink(str(real / "python3.12"), str(folder / "bin" / "python3"))
+    except (OSError, NotImplementedError):
+        pytest.skip("no symlinks here")
+    return folder, real, tmp
+
+
+@pytest.mark.parametrize("command", [
+    "ln -sf /bin/true {R}/python3.12",
+    "cp /bin/true {R}/python3.12",
+    "rm {R}/python3.12",
+])
+def test_the_file_the_interpreter_links_to_is_protected(linked_venv, command):
+    folder, real, tmp = linked_venv
+    line = command.format(R=real)
+    assert ch.touches_protection(line, str(tmp)), line
+    assert ch.protected_path(str(real / "python3.12"), str(tmp))
+
+
+def test_the_link_itself_is_protected_not_only_its_target(linked_venv):
+    folder, real, tmp = linked_venv
+    assert ch.touches_protection(f"ln -sf /bin/true {folder}/bin/python3", str(tmp))
+    assert ch.protected_path(str(folder / "bin" / "python3"), str(tmp))
+
+
+pytestmark_posix = pytest.mark.skipif(not POSIX, reason="the shell cases use POSIX paths and tools")
+
+
+@pytestmark_posix
 @pytest.mark.parametrize("command", ASKS)
 def test_changing_the_hooks_interpreter_asks(venv, command):
     folder, other, tmp = venv
@@ -90,11 +161,14 @@ def test_changing_the_hooks_interpreter_asks(venv, command):
     assert ch.touches_protection(line, str(tmp)), line
 
 
+@pytestmark_posix
 @pytest.mark.parametrize("command", PASSES)
 def test_running_or_reading_the_interpreter_does_not_ask(venv, command):
     folder, other, tmp = venv
+    project = tmp / "project"          # not above HOME: `find .` there cannot reach the state folder
+    project.mkdir()
     line = command.format(V=folder, O=other, T=tmp)
-    assert not ch.touches_protection(line, str(tmp)), line
+    assert not ch.touches_protection(line, str(project)), line
 
 
 @pytest.mark.parametrize("name", ["bin/python3", "bin/python", "bin/python3.12", "pyvenv.cfg"])

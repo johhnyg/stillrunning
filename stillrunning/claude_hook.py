@@ -478,8 +478,8 @@ def _path_kinds(word, cwds):
             kinds.add("state")
         if _DIST_INFO_TEXT.search(low):
             kinds.add("pkg")                # `$D/stillrunning-2.16.0.dist-info` (BUG-56 r2)
-        if _INTERPRETER_TEXT.search(text):
-            kinds.add("pkg")                # `$V/bin/python3`: may be the hook's interpreter (BUG-58)
+        if _interpreter_text(text):
+            kinds.add("interp")             # `$V/bin/python3`: may be the hook's interpreter (BUG-58)
         if ".claude/sett" in low:
             kinds.add("settings")
         elif low.rstrip("/").endswith(".claude"):
@@ -570,34 +570,134 @@ def _path_kinds(word, cwds):
     return kinds
 
 
+# ── BUG-58: the interpreter the hook command runs ──
+# The hook command is `sys.executable -I -S <launcher> …`. Replacing that
+# program (or a link on the way to it), another python* beside it, or the
+# pyvenv.cfg Python reads turns every answer into "allow". Writes to them ask
+# (kind "interp"); running or reading them does not.
 _INTERPRETER_NAME = re.compile(r"^python[\w.-]*$", re.I)
-_INTERPRETER_TEXT = re.compile(r"[/\\](?:bin|Scripts)[/\\]python[\w.-]*$|(?:^|[/\\])pyvenv\.cfg$", re.I)
+_INTERPRETER_NAMES = ("python", "python3", "python3.12", "python.exe", "pythonw.exe", "pyvenv.cfg")
+_INTO_WRITERS = {"cp", "mv", "ln", "install", "rsync", "scp"}
+_INTERPRETER_CACHE = None      # (the _REALPATHS of this call, sys.executable, spots)
+
+
+def _could_be_interpreter_name(name):
+    """A python* or pyvenv.cfg file name, or a glob or variable that can be one."""
+    if "$" in name or "`" in name:
+        return True
+    if _INTERPRETER_NAME.match(name) or name.lower() == "pyvenv.cfg":
+        return True
+    return any(ch in name for ch in "*?[") and any(
+        fnmatch.fnmatch(own, name) for own in _INTERPRETER_NAMES)
+
+
+def _entry(path):
+    """The path with its folder resolved but not its last part: a link is
+    itself the thing a write replaces."""
+    return os.path.join(_realpath(os.path.dirname(path)), os.path.basename(path))
+
+
+def _interpreter_spots():
+    """→ (files, folders) as path components. Files: each link from
+    sys.executable to the real program and the program itself, every python*
+    beside sys.executable, and the pyvenv.cfg beside it or one folder up.
+    Folders: the ones holding them, and the venv folder."""
+    global _INTERPRETER_CACHE
+    exe = sys.executable
+    if not exe:
+        return [], []
+    cache = _INTERPRETER_CACHE
+    if cache and _REALPATHS is not None and cache[0] is _REALPATHS and cache[1] == exe:
+        return cache[2]
+    files, folders = [], []
+    path = os.path.abspath(exe)
+    first = _entry(path)
+    for _hop in range(10):
+        here = _entry(path)
+        files.append(here)
+        folders.append(os.path.dirname(here))
+        try:
+            target = os.readlink(here)
+        except (OSError, ValueError, NotImplementedError, AttributeError):
+            break               # not a link (or none can be read): the real program
+        path = target if os.path.isabs(target) else os.path.join(os.path.dirname(here), target)
+    folder = os.path.dirname(first)
+    try:
+        files += [os.path.join(folder, n) for n in os.listdir(folder) if _INTERPRETER_NAME.match(n)]
+    except OSError:  # lint: allowed-silent(the folder cannot be listed: the named entries above still count)
+        pass
+    venv = os.path.dirname(folder)
+    files += [os.path.join(folder, "pyvenv.cfg"), os.path.join(venv, "pyvenv.cfg")]
+    folders.append(venv)
+    spots = ([_path_comps(f) for f in dict.fromkeys(files)],
+             [_path_comps(d) for d in dict.fromkeys(folders)])
+    if _REALPATHS is not None:
+        _INTERPRETER_CACHE = (_REALPATHS, exe, spots)
+    return spots
 
 
 def _interpreter_kinds(path):
-    """BUG-58: the hook command runs `sys.executable`. Replacing it, another
-    python* beside it, or the pyvenv.cfg Python reads (beside it or one folder
-    up) turns every answer into "allow". The entry itself counts, not where a
-    link points: → {"pkg"} for those, {"ancestor"} for their folder and above."""
-    exe = sys.executable
-    if not exe or not path:
+    """{"interp"} for the interpreter's files (globs too), {"ancestor"} for a
+    folder above one of them, else nothing."""
+    if not path:
         return set()
-    folder = _realpath(os.path.dirname(os.path.abspath(exe)))
-    here = os.path.join(_realpath(os.path.dirname(path)), os.path.basename(path))
-    parts, bin_parts = _path_comps(here), _path_comps(folder)
-    if parts and parts[:-1] == bin_parts:
-        name = parts[-1]
-        if _INTERPRETER_NAME.match(name) or (any(ch in name for ch in "*?[") and any(
-                fnmatch.fnmatchcase(own, name) for own in (
-                    os.path.basename(exe), "python", "python3", "python.exe"))):
-            return {"pkg"}                  # also a glob that matches it: pyth*, *
-    for cfg in (os.path.join(folder, "pyvenv.cfg"),
-                os.path.join(os.path.dirname(folder), "pyvenv.cfg")):
-        if _relation(parts, _path_comps(cfg)) == "equal":
-            return {"pkg"}
-    if _relation(parts, bin_parts) in ("equal", "ancestor"):
-        return {"ancestor"}
-    return set()
+    files, _ = _interpreter_spots()
+    kinds = set()
+    for spelled in (path, _entry(path)):
+        parts = _path_comps(spelled)
+        for target in files:
+            rel = _relation(parts, target)
+            if rel == "equal":
+                return {"interp"}
+            if rel == "ancestor":
+                kinds.add("ancestor")
+    return kinds
+
+
+def _interpreter_text(text):
+    """A word with a variable in it: `$V/bin/python3`, `$V/bin/pyth*`, `$V/pyvenv.cfg`."""
+    found = re.search(r"[/\\](?:bin|Scripts)[/\\]([^/\\]+)$", text, re.I)
+    if found and _could_be_interpreter_name(found.group(1)) and found.group(1)[:1] != "$":
+        return True
+    return bool(re.search(r"(?:^|[/\\])pyvenv\.cfg$", text, re.I))
+
+
+def _is_interpreter_folder(dest, cwds):
+    """Is `dest` a folder holding the interpreter (or its venv folder)?"""
+    if "$" in dest or "`" in dest:
+        return bool(re.search(r"[/\\](?:bin|Scripts)[/\\]?$", dest, re.I))
+    dest = os.path.expanduser(dest)
+    spots = [dest] if os.path.isabs(dest) else [
+        os.path.join(c, dest) for c in cwds if c != _UNKNOWN_CWD]
+    _, folders = _interpreter_spots()
+    return any(_relation(_path_comps(_realpath(os.path.normpath(s))), f) == "equal"
+               for s in spots for f in folders)
+
+
+def _writes_into_interpreter_folder(program, args, targets, cwds):
+    """`cp x/python3 <venv>/bin/`, `cp -t <venv>/bin x/python3`, `ln -s x/python3`
+    run in that folder: a source under an interpreter's name (or a name only
+    known at run time) lands beside the interpreter. Other files do not ask."""
+    if program not in _INTO_WRITERS:
+        return False
+    plain = [a for a in args if not a.startswith("-")]
+    if targets:
+        dests, sources = targets, [a for a in plain if a not in targets]
+    elif len(plain) >= 2:
+        dests, sources = [plain[-1]], plain[:-1]
+    elif program == "ln" and len(plain) == 1:
+        dests, sources = ["."], plain
+    else:
+        return False
+    if not any(_is_interpreter_folder(d, cwds) for d in dests):
+        return False
+    return any(_could_be_interpreter_name(os.path.basename(s.rstrip("/\\")) or s) for s in sources)
+
+
+def _unpacks_into_interpreter_folder(program, args, cwds):
+    """`tar -xf x.tar -C <venv>/bin`, `unzip x.zip -d <venv>/bin`: what lands there is unknown."""
+    target = _unpack_target(program, args, any_archive=True)
+    return target is not None and _is_interpreter_folder(target, cwds)
 
 
 def _holds_settings(folder):
@@ -673,7 +773,8 @@ def _code_touches(code, cwds):
     for literal in re.findall(r"""['"]([^'"\n]{1,300})['"]""", code):
         if any(ch.isspace() for ch in literal):
             continue
-        if _path_kinds(literal, list(cwds) + [_UNKNOWN_CWD]) & {"state", "settings", "claude_dir", "pkg"}:
+        if _path_kinds(literal, list(cwds) + [_UNKNOWN_CWD]) & {"state", "settings", "claude_dir", "pkg",
+                                                                "interp"}:
             return True
     return False
 
@@ -1008,10 +1109,11 @@ def _option_value(args, names):
     return value
 
 
-def _unpack_target(program, args):
-    """For a command that unpacks a stillrunning release file: the folder it
-    unpacks into ("." when none is named), or None when it only reads it."""
-    if not any(_RELEASE_FILE.search(a) for a in args):
+def _unpack_target(program, args, any_archive=False):
+    """For a command that unpacks a stillrunning release file (any archive with
+    any_archive, BUG-58): the folder it unpacks into ("." when none is named),
+    or None when it only reads it."""
+    if not any_archive and not any(_RELEASE_FILE.search(a) for a in args):
         return None
     lowered = [a.lower() for a in args]
     if _PYTHON.match(program):
@@ -1344,6 +1446,9 @@ def _paths_touch_protection(command, cwds, depth):
             return True
         if _unpacks_into_package(program, args, cwds):
             return True
+        if _unpacks_into_interpreter_folder(program, args, cwds) or \
+                _writes_into_interpreter_folder(program, args, _target_dirs(program, args), cwds):
+            return True                     # beside the hook's interpreter (BUG-58)
         if body and depth < 3 and (fed[number] or _reads_stdin_as_shell(cmd)) and \
                 _paths_touch_protection(body, cwds, depth + 1):
             return True
@@ -1355,7 +1460,7 @@ def _paths_touch_protection(command, cwds, depth):
                 _code_touches(body, cwds):
             return True         # `python3 - <<EOF` whose code rewrites the protection
         for target in cmd.writes:
-            if _path_kinds(target, cwds) & {"state", "settings", "claude_dir", "pkg"}:
+            if _path_kinds(target, cwds) & {"state", "settings", "claude_dir", "pkg", "interp"}:
                 return True
         if sets_switch:
             # a STILLRUNNING_* switch written into a shell start-up file
@@ -1456,6 +1561,13 @@ def _paths_touch_protection(command, cwds, depth):
                     and not source_only:
                 return True
             if "pkg" in kinds and (writer or forced) and not source_only:
+                return True
+            # the hook's interpreter (BUG-58): only a program that writes files,
+            # or a bare assignment used later; never one that just runs it
+            if "interp" in kinds and not source_only and (
+                    (program in _FILE_WRITERS and (not edits or in_place))
+                    or (os.name == "nt" and program in _WIN_FILE_WRITERS)
+                    or (forced and not program)):
                 return True
             if "project_claude" in kinds and program in _DESTRUCTIVE and not forced \
                     and not source_only:
@@ -1571,7 +1683,7 @@ def protected_path(path, cwd=None):
         return True                         # the hook launcher (BUG-2): settings.json runs it
     if _in_installed_dist_info(_path_comps(real)):
         return True                         # RECORD, entry_points.txt … (BUG-56 r2)
-    if "pkg" in _interpreter_kinds(full):
+    if "interp" in _interpreter_kinds(full):
         return True                         # the hook's interpreter, a link not followed (BUG-58)
     return _inside(real, _package_dir())
 

@@ -95,8 +95,10 @@
 
 - **The hook's interpreter is protected.** Replacing the Python the hook command runs
   (`ln -sf /bin/true <venv>/bin/python3`, `cp`, `mv`, a stub script), another `python*`
-  beside it, or the `pyvenv.cfg` it reads now asks, like a change to the package folder.
-  Running or reading them does not.
+  beside it, the file it links to (pyenv, uv, conda), or the `pyvenv.cfg` it reads now
+  asks, like a change to the package folder. So does copying, moving or unpacking a file
+  under an interpreter's name into its folder. Running or reading them does not, nor does
+  copying other files into the folder.
 - **A hook that gives no answer is blocked.** If `claude_hook.py` was emptied or replaced
   and hands control back without answering, the launcher blocks the call and says how to
   repair it (`pip install --force-reinstall stillrunning`), instead of letting it through.
