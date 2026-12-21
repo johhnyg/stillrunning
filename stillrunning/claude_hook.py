@@ -379,11 +379,12 @@ def _package_dir():
 
 # BUG-56 r2: a stillrunning release file (wheel, sdist) and the installed
 # dist-info folder. Installing, uninstalling or unpacking the one, or changing
-# the other, changes the protection (QA f56 N1-N5).
+# the other, changes the protection (QA f56 N1-N5). `\` separates too: inside
+# quotes bash keeps "C:\dl\stillrunning-….whl" as it is (BUG-61).
 _RELEASE_FILE = re.compile(
-    r"(?:^|/)stillrunning-\d[^/]*\.(?:whl|tar\.gz|tgz|tar\.bz2|tar\.xz|zip|egg)$", re.I)
+    r"(?:^|[\\/])stillrunning-\d[^\\/]*\.(?:whl|tar\.gz|tgz|tar\.bz2|tar\.xz|zip|egg)$", re.I)
 _DIST_INFO = re.compile(r"^stillrunning-[^/]*\.(?:dist|egg)-info$", re.I)
-_DIST_INFO_TEXT = re.compile(r"stillrunning-\d[^/]*\.(?:dist|egg)-info(?:/|$)", re.I)
+_DIST_INFO_TEXT = re.compile(r"stillrunning-\d[^\\/]*\.(?:dist|egg)-info(?:[\\/]|$)", re.I)
 
 
 def _site_dir():
