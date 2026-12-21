@@ -233,8 +233,8 @@ def _monitor_removed(path: Path) -> int:
           "and restore your full config where 2.16 reads it.", file=sys.stderr)
     from . import autosetup
     if os.path.exists(autosetup.backup_path()):
-        print(f"  The package folder's config was saved, without the Telegram keys, e-mail and "
-              f"api_token, to {autosetup.backup_path()}.", file=sys.stderr)
+        print(f"  The package folder's config was saved, without its secrets, to "
+              f"{autosetup.backup_path()}.", file=sys.stderr)
     print("  Package protection: stillrunning status", file=sys.stderr)
     return EXIT_ERROR
 

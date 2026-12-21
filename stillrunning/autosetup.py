@@ -19,6 +19,7 @@ Output of the automatic run goes to stderr only, so a command's own stdout
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -245,9 +246,25 @@ MIGRATION = "2.17.0"
 _BOT_KEYS = ("telegram_bot_token", "telegram_chat_id")
 # Keys only the removed monitor used that hold secrets or an address.
 _DROPPED_KEYS = _BOT_KEYS + ("email",)
-_SECRET_KEYS = _DROPPED_KEYS + ("token", "api_token", "anthropic_api_key", "abuseipdb_api_key")
-# Left out of the backup of the package folder's config.
-_NOT_BACKED_UP = _DROPPED_KEYS + ("api_token",)
+# Left out of the backup of the package folder's config: the dropped keys, and
+# any key, at any depth, whose name looks like it holds a secret.
+_SECRET_NAME = re.compile(r"token|key|secret|password|api", re.I)
+
+
+def _without_secrets(value, where, removed):
+    """A copy of value without secret-looking keys; their paths go in removed."""
+    if isinstance(value, dict):
+        kept = {}
+        for key, item in value.items():
+            path = f"{where}.{key}" if where else str(key)
+            if key in _DROPPED_KEYS or _SECRET_NAME.search(str(key)):
+                removed.append(path)
+            else:
+                kept[key] = _without_secrets(item, path, removed)
+        return kept
+    if isinstance(value, list):
+        return [_without_secrets(item, f"{where}[{i}]", removed) for i, item in enumerate(value)]
+    return value
 
 
 def backup_path():
@@ -260,18 +277,19 @@ class _BackupFailed(Exception):
 
 
 def _back_up(data):
-    """Save a copy of the package folder's config (0600) without the Telegram
-    keys, the e-mail address and api_token, and read it back. → its path."""
+    """Save a copy of the package folder's config (0600) without its secrets
+    and read it back. → (its path, the key paths left out; never values)."""
     import yaml
     path = backup_path()
-    kept = {k: v for k, v in data.items() if k not in _NOT_BACKED_UP}
+    removed = []
+    kept = _without_secrets(data, "", removed)
     try:
         _write_private(path, yaml.safe_dump(kept, sort_keys=False))
         if _read_yaml(path) != kept:
             raise ValueError("the copy reads back different")
     except (OSError, ValueError, yaml.YAMLError) as exc:
         raise _BackupFailed(f"{path}: {getattr(exc, 'strerror', None) or exc}") from exc
-    return path
+    return path, removed
 
 
 def _read_yaml(path):
@@ -355,7 +373,7 @@ def _migrate():
             has_bot = any(data.get(k) for k in _BOT_KEYS)
             token = str(data.get("api_token") or data.get("token") or "").strip()
             safe = _keep_token(token, package_yaml, notes) if token else True
-            monitor = {k: v for k, v in data.items() if k not in _SECRET_KEYS}
+            monitor = _without_secrets(data, "", [])
             if safe and any(monitor.get(k) for k in ("processes", "log_files", "health_file")) \
                     and not os.path.exists(home_yaml):
                 # keep the monitor settings (no secrets) where `stillrunning` still finds them
@@ -363,11 +381,13 @@ def _migrate():
                 notes.append(f"  Your monitor settings (no secrets) were kept in {home_yaml}.")
             if not safe:
                 raise OSError("its token could not be kept elsewhere first")
-            backup = _back_up(data)
+            backup, removed = _back_up(data)
             os.remove(package_yaml)
             notes.append(f"  Deleted {package_yaml} (it kept secrets in the package folder).")
-            notes.append(f"  A copy without the Telegram keys, e-mail and api_token is in {backup} "
-                         "(only you can read it).")
+            notes.append(f"  A copy without its secrets is in {backup} (only you can read it).")
+            if removed:
+                notes.append("  Keys left out of that copy: " + ", ".join(removed)
+                             + "; rotate these if you no longer use them.")
             if has_bot:
                 bot_gone.append(package_yaml)
         except _BackupFailed as exc:

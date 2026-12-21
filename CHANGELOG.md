@@ -32,7 +32,9 @@
   `~/.stillrunning/stillrunning.yaml`. A token in the package folder's `stillrunning.yaml`
   is copied to `~/.stillrunning/config.json` (0600) and read back, the file is copied to
   `~/.stillrunning/backup/stillrunning-2.16.yaml` (0600, without `telegram_*`, `email` and
-  `api_token`; the notice names it), and only then is that file deleted (BUG-34: secrets
+  any key, at any depth, whose name contains token, key, secret, password or api; the
+  notice names the file and lists the keys left out, never their values, with "rotate
+  these if you no longer use them"), and only then is that file deleted (BUG-34: secrets
   in site-packages). If the backup cannot be written, the file is not deleted. Monitor settings from it, without
   secrets, are kept in `~/.stillrunning/stillrunning.yaml`. If it cannot be deleted
   (root-owned), that is said and the command carries on. A one-time notice says to revoke

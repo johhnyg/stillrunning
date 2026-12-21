@@ -237,6 +237,46 @@ def test_the_package_folder_config_is_backed_up_without_its_secrets_first(
     assert str(backup) in err
 
 
+SECRET_NAME = re.compile(r"token|key|secret|password|api", re.I)
+
+
+def _key_names(value):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield str(k)
+            yield from _key_names(v)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _key_names(item)
+
+
+def test_the_backup_holds_no_secret_of_any_kind(home, monkeypatch, capsys):
+    """No key whose name has token, key, secret, password or api in it, at any
+    depth. The notice names them (never their values) and says to rotate them."""
+    cli.PACKAGE_CONFIG_FILE.write_text(
+        "api_token: zzv-apitok\ntoken: zzv-tok\nanthropic_api_key: zzv-anth\n"
+        "abuseipdb_api_key: zzv-abuse\nsmtp_password: zzv-pw\nclient_secret: zzv-sec\n"
+        "telegram_bot_token: zzv-bot\ntelegram_chat_id: '42'\nemail: qa@example.invalid\n"
+        "app_name: bot\nprocesses:\n  - name: bot\n    screen: bot\n    api_key: zzv-nested\n",
+        encoding="utf-8")
+    code, out, err = run(monkeypatch, capsys, "status")
+    backup = home / ".stillrunning" / "backup" / "stillrunning-2.16.yaml"
+    text = backup.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    leaked = [name for name in _key_names(data) if SECRET_NAME.search(name)]
+    assert leaked == []
+    assert "zzv-" not in text and "qa@example.invalid" not in text and "telegram" not in text
+    assert data["app_name"] == "bot" and data["processes"][0]["name"] == "bot"
+    for name in ("token", "anthropic_api_key", "abuseipdb_api_key", "smtp_password",
+                 "client_secret", "api_key"):
+        assert name in err
+    assert "rotate these if you no longer use them" in err
+    assert "zzv-" not in out + err and "qa@example.invalid" not in out + err
+    # the monitor settings kept in the home config are filtered the same way
+    kept = (home / ".stillrunning" / "stillrunning.yaml").read_text(encoding="utf-8")
+    assert "zzv-" not in kept and "processes" in kept
+
+
 def test_no_backup_means_no_delete(home, monkeypatch, capsys):
     """The backup folder cannot be made (a file is in its place): the package
     config stays, and the notice says so."""
