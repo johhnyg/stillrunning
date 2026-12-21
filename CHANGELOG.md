@@ -32,7 +32,7 @@
   `~/.stillrunning/stillrunning.yaml`. A token in the package folder's `stillrunning.yaml`
   is copied to `~/.stillrunning/config.json` (0600) and read back, the file is copied to
   `~/.stillrunning/backup/stillrunning-2.16.yaml` (0600, without `telegram_*`, `email` and
-  any key, at any depth, whose name contains token, key, secret, password or api; the
+  any secret at any depth, by name or by value: see the QA round below; the
   notice names the file and lists the keys left out, never their values, with "rotate
   these if you no longer use them"), and only then is that file deleted (BUG-34: secrets
   in site-packages). If the backup cannot be written, the file is not deleted. Monitor settings from it, without
@@ -61,8 +61,35 @@
 - **E-mail alerts are opt-in (BUG-14).** Setup no longer sends anything to
   `/api/early-signup`, so no address leaves the machine unless you run
   `stillrunning alerts email ADDRESS`, which says what it sends first and stores the address
-  in `~/.stillrunning/config.json` (0600). `alerts off` and `alerts status` too. No digest is
-  sent today (mail is off on the server).
+  in `~/.stillrunning/config.json` (0600). `alerts off` and `alerts status` too. None are
+  sent yet (mail is off on the server), and every `alerts` command says so.
+
+### QA round on the 2.17.0 changes (BUG-14, 2026-12-21)
+
+- **An old 2.16 config with secrets is made private at once.** The Claude Code hook runs
+  before any `stillrunning` command does, so it now sets the package folder's
+  `stillrunning.yaml` to 0600 and says so once. With `STILLRUNNING_NO_AUTO_SETUP=1` nothing
+  is changed: the hook (once a day), `status` and `--doctor` name the file and say to run
+  `stillrunning setup`.
+- **Secrets are recognised by name word and by value.** `api` on its own no longer counts
+  (`api_url` is kept); `token`, `key`, `secret`, `password`, `auth…`, `dsn`, `cookie` and
+  names ending in them do, and so do values with a password in a URL, a Telegram bot URL,
+  a bearer token or a token in a query string. A token moved to `config.json` is not listed
+  under "rotate"; a different token already there is said. `anthropic_api_key` and
+  `abuseipdb_api_key` are taken out of `~/.stillrunning/stillrunning.yaml` too, and listed.
+- **A failed Claude Code hook install is retried.** With a broken `settings.json`, setup
+  ends "partly protected … NOT protected: Claude Code (…)", `setup` exits 1, and the next
+  command tries again.
+- **The first screen does not contradict itself.** New wrappers say "new bash/zsh
+  terminals (open one, or run: source ~/.stillrunning/activate.sh)", and `status` says
+  the same instead of "run shell-install".
+- `--doctor` drops the process-monitor, disk and memory checks (4 steps now).
+  `--add-server` in any form exits 2 with "removed in 2.17.0".
+- `sitecustomize.py`: the block's header no longer says v2.5.0 and names
+  `stillrunning venv-uninstall`; older blocks are still removed. The README explains it.
+- **The hook gives one verdict per package** (a ⚠ line with "blocklist: no known threat"
+  as a detail, not ✓ and then ⚠), and a look-alike asks "Did you mean `requests`?"
+  instead of offering `stillrunning allow` for the typo.
 
 ### Look-alikes and names the registry does not have need a person (BUG-51, BUG-3, BREAKING, 2026-12-13)
 
