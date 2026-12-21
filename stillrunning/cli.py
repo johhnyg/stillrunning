@@ -239,6 +239,26 @@ def _monitor_removed(path: Path) -> int:
     return EXIT_ERROR
 
 
+def _old_config_lines() -> list:
+    """QA X3-1b: the package folder's stillrunning.yaml from 2.16 (bot token,
+    api_token, Anthropic key, e-mail). Setup moves the secrets out and deletes
+    it; while it is there (STILLRUNNING_NO_AUTO_SETUP set, or the delete
+    failed), status and --doctor name it. Reads only the file's mode."""
+    from . import autosetup
+    try:
+        mode = os.stat(PACKAGE_CONFIG_FILE).st_mode & 0o777
+    except OSError:
+        return []
+    others = os.name != "nt" and bool(mode & 0o077)
+    lines = [f"WARNING: {PACKAGE_CONFIG_FILE}",
+             f"  (mode {mode:04o}{', readable by other users' if others else ''}) still holds",
+             "  secrets stillrunning 2.16 kept there."]
+    if autosetup.disabled():
+        lines.append("  Nothing was changed: STILLRUNNING_NO_AUTO_SETUP is set.")
+    lines.append("  To move them out and delete it: stillrunning setup")
+    return lines
+
+
 def run_doctor() -> int:
     """Health check. Returns the exit code: 1 when no layer that checks
     installs is ON, or when any check failed; 0 otherwise."""
@@ -309,6 +329,14 @@ def run_doctor() -> int:
         except Exception as e:
             warnings.append(f"Token from {source} could not be validated ({type(e).__name__})")
             print(f"  [NOT VERIFIED] Validation could not run: {type(e).__name__}")
+
+    # An old 2.16 config with secrets in the package folder (QA X3-1b)
+    old_config = _old_config_lines()
+    if old_config:
+        print("\nOld config left by stillrunning 2.16...")
+        for line in old_config:
+            print("  " + line)
+        warnings.append(f"Old config with secrets: {PACKAGE_CONFIG_FILE}")
 
     # 4. Process monitor (optional)
     print("\n[4/6] Process monitor (optional)...")
@@ -1731,6 +1759,10 @@ def _status() -> int:
     print("stillrunning protection status")
     print("=" * 40)
     print()
+    old_config = _old_config_lines()        # QA X3-1b
+    if old_config:
+        print("\n".join(old_config))
+        print()
     print(layers_mod.render(layers_mod.protection_layers()))
     print()
     try:

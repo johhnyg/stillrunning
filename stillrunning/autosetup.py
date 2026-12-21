@@ -246,25 +246,78 @@ MIGRATION = "2.17.0"
 _BOT_KEYS = ("telegram_bot_token", "telegram_chat_id")
 # Keys only the removed monitor used that hold secrets or an address.
 _DROPPED_KEYS = _BOT_KEYS + ("email",)
-# Left out of the backup of the package folder's config: the dropped keys, and
-# any key, at any depth, whose name looks like it holds a secret.
-_SECRET_NAME = re.compile(r"token|key|secret|password|api", re.I)
+# Left out of the backup of the package folder's config (and of the configs the
+# upgrade keeps): the dropped keys, any key, at any depth, whose name holds a
+# secret word, and any value that carries a secret (QA X3-2). Names are split
+# into words (`_`, `-`, `.`, camelCase), so `monkey` and `capital` stay.
+_SECRET_WORDS = {"token", "key", "keys", "secret", "secrets", "password", "passwords", "passwd",
+                 "pwd", "pass", "passphrase", "credential", "credentials", "private", "dsn",
+                 "cookie", "cookies", "apikey"}
+_SECRET_ENDINGS = ("token", "secret", "password", "passwd", "apikey")
+_SECRET_VALUE = re.compile(
+    r"://[^/\s:@]+:[^/\s@]+@"                       # a URL with user:password@
+    r"|api\.telegram\.org/bot|\bbot\d+:[\w-]{8,}"   # a Telegram bot token
+    r"|\bbearer\s+\S"                               # an Authorization header
+    r"|[?&](?:access_?token|token|key|api_?key|apikey|secret|password|passwd|pwd|auth|sig|signature)=",
+    re.I)
+
+
+def _name_words(name):
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name))
+    return [word for word in re.split(r"[_\-.\s]+", spaced.lower()) if word]
+
+
+def _secret_name(name):
+    """Does this key name say it holds a secret? Whole words only."""
+    return any(word in _SECRET_WORDS or word.endswith(_SECRET_ENDINGS)
+               or (word.startswith("auth") and word not in ("author", "authors"))
+               for word in _name_words(name))
+
+
+def _secret_value(value):
+    return isinstance(value, str) and bool(_SECRET_VALUE.search(value))
 
 
 def _without_secrets(value, where, removed):
-    """A copy of value without secret-looking keys; their paths go in removed."""
+    """A copy of value without the secrets stillrunning recognises; the paths
+    of what was left out (never the values) go in removed."""
     if isinstance(value, dict):
         kept = {}
         for key, item in value.items():
             path = f"{where}.{key}" if where else str(key)
-            if key in _DROPPED_KEYS or _SECRET_NAME.search(str(key)):
+            if key in _DROPPED_KEYS or _secret_name(key) or _secret_value(item):
                 removed.append(path)
             else:
                 kept[key] = _without_secrets(item, path, removed)
         return kept
     if isinstance(value, list):
-        return [_without_secrets(item, f"{where}[{i}]", removed) for i, item in enumerate(value)]
+        kept = []
+        for i, item in enumerate(value):
+            if _secret_value(item):
+                removed.append(f"{where}[{i}]")
+            else:
+                kept.append(_without_secrets(item, f"{where}[{i}]", removed))
+        return kept
     return value
+
+
+_TOKEN_KEYS = ("api_token", "token")
+CANONICAL = "~/.stillrunning/config.json"
+
+
+def _rotate_lines(removed, data, saved, where):
+    """Notice lines for keys left out: a token that now sits in config.json is
+    "moved", never "rotate" (QA X3-3). Names only, never values."""
+    moved = [k for k in _TOKEN_KEYS if k in removed and saved
+             and str(data.get(k) or "").strip() == saved]
+    rest = [k for k in removed if k not in moved]
+    lines = []
+    if moved:
+        lines.append("  " + ", ".join(f"{k} (moved to {CANONICAL})" for k in moved) + ".")
+    if rest:
+        lines.append(f"  Left out of {where}: " + ", ".join(rest)
+                     + "; rotate these if you no longer use them.")
+    return lines
 
 
 def backup_path():
@@ -310,7 +363,8 @@ def _write_private(path, text):
 
 def _keep_token(token, source, notes):
     """Put the token in ~/.stillrunning/config.json (0600) and read it back.
-    → True when config.json holds a token afterwards (this one, or its own)."""
+    → the token config.json holds afterwards (this one, or a different one it
+    already had, which is said: QA X3-3), or None when that failed."""
     canonical = os.path.join(claude_hook._state_dir(), "config.json")
     try:
         data = {}
@@ -322,13 +376,18 @@ def _keep_token(token, source, notes):
         if not data.get("token"):
             data["token"] = token
             _write_private(canonical, json.dumps(data, indent=2))
-            notes.append(f"  Token moved from {source} to ~/.stillrunning/config.json.")
+            notes.append(f"  Token moved from {source}")
+            notes.append(f"  to {CANONICAL}.")
         with open(canonical, encoding="utf-8") as handle:
-            return bool(json.load(handle).get("token"))
+            saved = str(json.load(handle).get("token") or "").strip() or None
+        if saved and saved != token:
+            notes.append(f"  {CANONICAL} already had a different token;")
+            notes.append(f"  the one in {source} was not kept.")
+        return saved
     except (OSError, ValueError) as exc:
-        notes.append(f"  Could not copy the token from {source} to ~/.stillrunning/config.json "
+        notes.append(f"  Could not copy the token from {source} to {CANONICAL} "
                      f"({exc}); {source} was left as it is.")
-        return False
+        return None
 
 
 def _migrate():
@@ -344,19 +403,26 @@ def _migrate():
     notes, bot_gone, bot_left = [], [], []      # files the bot token left / is still in
     home_yaml = os.path.join(claude_hook._state_dir(), "stillrunning.yaml")
 
-    # ~/.stillrunning/stillrunning.yaml: drop the keys, keep the rest.
+    # ~/.stillrunning/stillrunning.yaml: a token goes to config.json, the
+    # secrets 2.17 never reads leave (QA X3-6), the rest stays.
     has_bot = False
     try:
         data = _read_yaml(home_yaml) if os.path.exists(home_yaml) else {}
         has_bot = any(data.get(k) for k in _BOT_KEYS)
-        if any(k in data for k in _DROPPED_KEYS) or data.get("alert_channel") == "telegram":
-            if data.get("token"):
-                _keep_token(str(data["token"]).strip(), home_yaml, notes)
-            for key in _DROPPED_KEYS:
-                data.pop(key, None)
-            if data.get("alert_channel") == "telegram":
-                data.pop("alert_channel")
-            _write_private(home_yaml, yaml.safe_dump(data, sort_keys=False))
+        removed = []
+        kept = _without_secrets(data, "", removed)
+        if removed or data.get("alert_channel") == "telegram":
+            token = str(data.get("api_token") or data.get("token") or "").strip()
+            saved = _keep_token(token, home_yaml, notes) if token else None
+            if token and saved is None:     # the token could not go elsewhere: it stays
+                for key in _TOKEN_KEYS:
+                    if key in data:
+                        kept[key] = data[key]
+                        removed.remove(key)
+            if kept.get("alert_channel") == "telegram":
+                kept.pop("alert_channel")
+            _write_private(home_yaml, yaml.safe_dump(kept, sort_keys=False))
+            notes += _rotate_lines(removed, data, saved, home_yaml)
             if has_bot:
                 bot_gone.append(home_yaml)
     except (OSError, ValueError, yaml.YAMLError) as exc:
@@ -372,7 +438,8 @@ def _migrate():
             data = _read_yaml(package_yaml)
             has_bot = any(data.get(k) for k in _BOT_KEYS)
             token = str(data.get("api_token") or data.get("token") or "").strip()
-            safe = _keep_token(token, package_yaml, notes) if token else True
+            saved = _keep_token(token, package_yaml, notes) if token else None
+            safe = saved is not None or not token
             monitor = _without_secrets(data, "", [])
             if safe and any(monitor.get(k) for k in ("processes", "log_files", "health_file")) \
                     and not os.path.exists(home_yaml):
@@ -384,10 +451,9 @@ def _migrate():
             backup, removed = _back_up(data)
             os.remove(package_yaml)
             notes.append(f"  Deleted {package_yaml} (it kept secrets in the package folder).")
-            notes.append(f"  A copy without its secrets is in {backup} (only you can read it).")
-            if removed:
-                notes.append("  Keys left out of that copy: " + ", ".join(removed)
-                             + "; rotate these if you no longer use them.")
+            notes.append("  A copy without the secrets stillrunning recognises,")
+            notes.append(f"  readable only by you: {backup}")
+            notes += _rotate_lines(removed, data, saved, "that copy")
             if has_bot:
                 bot_gone.append(package_yaml)
         except _BackupFailed as exc:

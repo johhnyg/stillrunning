@@ -6154,6 +6154,57 @@ def _old_registration_notice_due():
         del _NOTICE[:]
 
 
+_OLD_CONFIG_STAMP = "old_config_notice"
+
+
+def _old_config_notice_due():
+    """QA X3-1a/b: 2.16 could keep a stillrunning.yaml with secrets (bot token,
+    api_token, Anthropic key, e-mail) in the package folder, readable by every
+    user. A person who only uses Claude Code after the upgrade never runs the
+    command that migrates it, so the hook makes it private (0600) and says so
+    once. With STILLRUNNING_NO_AUTO_SETUP set nothing on disk changes: the
+    hook names the file, once a day. Never raises; one stat when there is no file."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stillrunning.yaml")
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:
+            return
+        no_auto = os.environ.get("STILLRUNNING_NO_AUTO_SETUP", "").strip().lower() in (
+            "1", "true", "yes")
+        open_to_others = os.name != "nt" and bool(mode & 0o077)
+        why = ""
+        if open_to_others and not no_auto:
+            try:
+                os.chmod(path, 0o600)
+                _NOTICE.append(
+                    f"{SHIELD} stillrunning: made {path} private (it was {mode:04o}): it holds "
+                    "secrets stillrunning 2.16 kept there. Run any stillrunning command to move "
+                    "them out and delete it.")
+                return
+            except OSError as exc:
+                why = f" It could not be made private ({exc.strerror or exc})."
+        elif not no_auto:
+            return              # already private: `stillrunning status` names it
+        stamp = os.path.join(_state_dir(), _OLD_CONFIG_STAMP)
+        try:
+            if time.time() - os.stat(stamp).st_mtime < 24 * 3600:
+                return
+        except OSError:  # lint: allowed-silent(no stamp yet: due)
+            pass
+        changed = " Nothing was changed: STILLRUNNING_NO_AUTO_SETUP is set." if no_auto else ""
+        _NOTICE.append(
+            f"{SHIELD} stillrunning: {path} (mode {mode:04o}) still holds secrets stillrunning "
+            f"2.16 kept there.{why}{changed} Run `stillrunning setup` to move them out and "
+            "delete it. (Shown once a day.)")
+        try:
+            _atomic_write(stamp, time.strftime("%Y-%m-%dT%H:%M:%S") + "\n")
+        except Exception:  # lint: allowed-silent(shown again on the next call)
+            pass
+    except Exception:  # lint: allowed-silent(notice only; the check goes on)
+        pass
+
+
 def _old_registration_notice_shown():
     try:
         _atomic_write(os.path.join(_state_dir(), _NOTICE_STAMP), time.strftime("%Y-%m-%dT%H:%M:%S") + "\n")
@@ -6919,6 +6970,7 @@ def _guarded_run():
     try:
         if "--via-launcher" not in sys.argv[1:]:
             _old_registration_notice_due()
+        _old_config_notice_due()
         code = run_hook(sys.stdin.read())
         if code == 0 and _NOTICE and not _ANSWERED:     # allowed with nothing said yet
             code = _emit({"action": "allow", "lines": [], "reason": ""})
