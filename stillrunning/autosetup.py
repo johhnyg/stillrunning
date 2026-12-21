@@ -493,6 +493,21 @@ def _migrate():
     return notes
 
 
+def _refresh_launcher(explicit=False):
+    """After an upgrade: this version's hook launcher over an older one (BUG-58).
+    Call with the lock held. → lines to show."""
+    try:
+        if claude_hook.refresh_launcher():
+            return ["stillrunning: refreshed the Claude Code hook's launcher",
+                    f"  ({claude_hook.launcher_path()}); settings.json was not changed."]
+    except OSError as exc:
+        if explicit:
+            return [f"stillrunning: could not refresh {claude_hook.launcher_path()}",
+                    f"  ({exc.strerror or exc}); the older one still works."]
+        # Not on every command: the older launcher still works, and `status` names it.
+    return []
+
+
 def run(explicit=False):
     """Set up what can be set up. → (exit code, lines to show).
     exit code: 0 protected, 4 not protected, 1 something failed."""
@@ -503,7 +518,7 @@ def run(explicit=False):
                             "does not exist. Set HOME to a writable folder and run "
                             "`stillrunning setup` again."]
     with _locked():
-        upgrade = _migrate()
+        upgrade = _migrate() + _refresh_launcher(explicit)
         marker = load_marker()
         if not explicit and marker.get("outcome") == PROTECTED:
             return 0, upgrade               # another run finished first
@@ -609,9 +624,9 @@ def run_automatic(argv):
     try:
         if wanted(argv):
             _code, lines = run(explicit=False)          # migrates first
-        elif load_marker().get("migrated") != MIGRATION:
+        elif load_marker().get("migrated") != MIGRATION or claude_hook._launcher_outdated():
             with _locked():
-                lines = _migrate()
+                lines = _migrate() + _refresh_launcher()
         else:
             return
     except Exception as exc:  # setup must never stop the command the user ran

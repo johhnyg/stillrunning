@@ -103,8 +103,12 @@
   and hands control back without answering, the launcher blocks the call and says how to
   repair it (`pip install --force-reinstall stillrunning`), instead of letting it through.
   Every released hook (2.14.1 on) still works under the new launcher. The launcher text
-  changed: one written by 2.15.0 to 2.16.0 keeps working, and `status` suggests
-  `stillrunning --hook-claude-code` to refresh it.
+  changed; one written by 2.15.0 to 2.16.0 keeps working until it is refreshed.
+- **An older launcher is refreshed by itself.** The first stillrunning command after the
+  upgrade replaces it and says so. The refresh writes only that file, not `settings.json`,
+  and only over a launcher stillrunning itself once wrote. With
+  `STILLRUNNING_NO_AUTO_SETUP=1`, or if you only use Claude Code and run no stillrunning
+  command, it stays; run `stillrunning --hook-claude-code` then.
 
 ### Look-alikes and names the registry does not have need a person (BUG-51, BUG-3, BREAKING, 2026-12-13)
 

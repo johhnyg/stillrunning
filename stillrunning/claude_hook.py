@@ -6566,8 +6566,8 @@ block("the hook (" + hook + ") gave no answer; it may have been changed. Repair 
 '''
 
 
-# FROZEN (BUG-41): users keep the launcher an older version wrote until they run
-# --hook-claude-code again, and status checks it by hash. Change LAUNCHER_SOURCE
+# FROZEN (BUG-41): users keep the launcher an older version wrote until they run a
+# stillrunning command (refresh_launcher), and status checks it by hash. Change LAUNCHER_SOURCE
 # only if you must: then add its sha256 here as "current", relabel the old one,
 # and NEVER drop an entry (tests/test_bug2_round3.py pins this).
 KNOWN_LAUNCHERS = {
@@ -6594,6 +6594,17 @@ def _launcher_outdated():
             return _launcher_kind(handle.read()) == "older"
     except (OSError, UnicodeDecodeError):  # lint: allowed-silent(verify_install reports an unreadable launcher)
         return False
+
+
+def refresh_launcher():
+    """Put this version's launcher over one an older version wrote, when the
+    registered hook runs through it (BUG-58, D1a). → True when it was replaced;
+    raises OSError. Never touches settings.json, nor a launcher that was changed."""
+    if not _launcher_outdated() or registered_old_format() or verify_install()[0] != "on":
+        return False
+    _atomic_write(launcher_path(), LAUNCHER_SOURCE)
+    os.chmod(launcher_path(), 0o600)
+    return True
 
 
 def launcher_path():
