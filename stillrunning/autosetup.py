@@ -246,6 +246,32 @@ _BOT_KEYS = ("telegram_bot_token", "telegram_chat_id")
 # Keys only the removed monitor used that hold secrets or an address.
 _DROPPED_KEYS = _BOT_KEYS + ("email",)
 _SECRET_KEYS = _DROPPED_KEYS + ("token", "api_token", "anthropic_api_key", "abuseipdb_api_key")
+# Left out of the backup of the package folder's config.
+_NOT_BACKED_UP = _DROPPED_KEYS + ("api_token",)
+
+
+def backup_path():
+    """Where the package folder's config is copied before it is deleted."""
+    return os.path.join(claude_hook._state_dir(), "backup", "stillrunning-2.16.yaml")
+
+
+class _BackupFailed(Exception):
+    pass
+
+
+def _back_up(data):
+    """Save a copy of the package folder's config (0600) without the Telegram
+    keys, the e-mail address and api_token, and read it back. → its path."""
+    import yaml
+    path = backup_path()
+    kept = {k: v for k, v in data.items() if k not in _NOT_BACKED_UP}
+    try:
+        _write_private(path, yaml.safe_dump(kept, sort_keys=False))
+        if _read_yaml(path) != kept:
+            raise ValueError("the copy reads back different")
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise _BackupFailed(f"{path}: {getattr(exc, 'strerror', None) or exc}") from exc
+    return path
 
 
 def _read_yaml(path):
@@ -337,10 +363,18 @@ def _migrate():
                 notes.append(f"  Your monitor settings (no secrets) were kept in {home_yaml}.")
             if not safe:
                 raise OSError("its token could not be kept elsewhere first")
+            backup = _back_up(data)
             os.remove(package_yaml)
             notes.append(f"  Deleted {package_yaml} (it kept secrets in the package folder).")
+            notes.append(f"  A copy without the Telegram keys, e-mail and api_token is in {backup} "
+                         "(only you can read it).")
             if has_bot:
                 bot_gone.append(package_yaml)
+        except _BackupFailed as exc:
+            notes.append(f"  Could not back up {package_yaml} ({exc}), so it was not deleted. "
+                         "It is still there and may hold secrets.")
+            if has_bot:
+                bot_left.append(package_yaml)
         except (OSError, ValueError, yaml.YAMLError) as exc:
             why = getattr(exc, "strerror", None) or str(exc)
             notes.append(f"  Could not delete {package_yaml} ({why}). It is still there and may "

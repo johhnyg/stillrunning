@@ -128,11 +128,40 @@ def test_bare_command_with_a_monitor_config_says_monitor_mode_was_removed(home, 
 def test_bare_command_without_a_monitor_config_shows_status(home, monkeypatch, capsys):
     (home / ".stillrunning").mkdir()
     (home / ".stillrunning" / "stillrunning.yaml").write_text(
-        "alert_channel: silent\nprocesses: []\n", encoding="utf-8")
+        "alert_channel: silent\ntelemetry: false\n", encoding="utf-8")
     code, out, err = run(monkeypatch, capsys)
     assert code == 0
     assert "protection" in out.lower()
     assert "monitor mode was removed" not in out + err
+
+
+NOTHING_TO_RUN = "monitor mode was removed in 2.17.0; nothing to run"
+
+
+def test_an_empty_monitor_config_says_nothing_to_run_in_one_line(home, monkeypatch, capsys):
+    """What the 2.16 wizard wrote (processes: [], log_files: []) started the
+    monitor with nothing to watch. 2.17 says so in one line, then shows status."""
+    (home / ".stillrunning").mkdir()
+    (home / ".stillrunning" / "stillrunning.yaml").write_text(
+        "alert_channel: silent\nprocesses: []\nlog_files: []\n"
+        "thresholds:\n  cpu_percent: 85\n", encoding="utf-8")
+    code, out, err = run(monkeypatch, capsys)
+    assert code == 0
+    lines = [line for line in (out + err).splitlines() if "monitor mode" in line]
+    assert len(lines) == 1 and NOTHING_TO_RUN in lines[0]
+    assert "protection" in out.lower()
+
+
+def test_an_empty_monitor_config_in_the_package_folder_still_says_nothing_to_run(
+        home, monkeypatch, capsys):
+    """The package copy is deleted on the upgrade; its backup still counts."""
+    cli.PACKAGE_CONFIG_FILE.write_text(
+        "api_token: pkg-tok\nalert_channel: silent\nprocesses: []\nlog_files: []\n",
+        encoding="utf-8")
+    run(monkeypatch, capsys, "status")
+    assert not cli.PACKAGE_CONFIG_FILE.exists()
+    code, out, err = run(monkeypatch, capsys)
+    assert code == 0 and NOTHING_TO_RUN in err
 
 
 def test_add_server_says_it_was_removed(home, monkeypatch, capsys):
@@ -186,6 +215,39 @@ def test_a_monitor_config_in_the_package_folder_still_says_monitor_mode_was_remo
     assert not cli.PACKAGE_CONFIG_FILE.exists()
     kept = (home / ".stillrunning" / "stillrunning.yaml").read_text(encoding="utf-8")
     assert "processes" in kept and "pkg-tok" not in kept and "1:x" not in kept and "sk-x" not in kept
+
+
+def test_the_package_folder_config_is_backed_up_without_its_secrets_first(
+        home, monkeypatch, capsys):
+    """Before the delete: a 0600 copy in ~/.stillrunning/backup/ without the
+    telegram_* keys, e-mail and api_token, and the notice says where it is."""
+    cli.PACKAGE_CONFIG_FILE.write_text(
+        "api_token: pkg-tok\ntelegram_bot_token: '1:x'\ntelegram_chat_id: '42'\n"
+        "email: qa@example.invalid\napp_name: bot\nprocesses:\n  - name: bot\n    screen: bot\n",
+        encoding="utf-8")
+    code, out, err = run(monkeypatch, capsys, "status")
+    assert not cli.PACKAGE_CONFIG_FILE.exists()
+    backup = home / ".stillrunning" / "backup" / "stillrunning-2.16.yaml"
+    assert backup.exists()
+    if POSIX:
+        assert backup.stat().st_mode & 0o777 == 0o600
+    data = yaml.safe_load(backup.read_text(encoding="utf-8"))
+    assert not {"telegram_bot_token", "telegram_chat_id", "email", "api_token"} & set(data)
+    assert data["app_name"] == "bot" and data["processes"][0]["name"] == "bot"
+    assert str(backup) in err
+
+
+def test_no_backup_means_no_delete(home, monkeypatch, capsys):
+    """The backup folder cannot be made (a file is in its place): the package
+    config stays, and the notice says so."""
+    (home / ".stillrunning").mkdir()
+    (home / ".stillrunning" / "backup").write_text("not a folder", encoding="utf-8")
+    cli.PACKAGE_CONFIG_FILE.write_text("api_token: pkg-tok\ntelegram_bot_token: '1:x'\n",
+                                       encoding="utf-8")
+    code, out, err = run(monkeypatch, capsys, "status")
+    assert cli.PACKAGE_CONFIG_FILE.exists()
+    assert "could not" in err.lower() and str(cli.PACKAGE_CONFIG_FILE) in err
+    assert f"Deleted {cli.PACKAGE_CONFIG_FILE}" not in err
 
 
 def test_a_failed_delete_is_never_reported_as_done(home, monkeypatch, capsys):

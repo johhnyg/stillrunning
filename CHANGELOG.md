@@ -16,7 +16,9 @@
   AbuseIPDB) or the Telegram command bot. It now sets up and shows `status`. With an old
   monitor config (processes, log files or a health file) it says "monitor mode was removed
   in 2.17.0" and **exits 1**, so a service that ran it fails visibly instead of quietly.
-  To keep the monitor, pin `stillrunning<2.17` and restore your full config (the upgrade
+  A monitor config with nothing to watch (what the 2.16 wizard wrote: `processes: []`)
+  prints one line, "monitor mode was removed in 2.17.0; nothing to run", then the status,
+  and exits 0. To keep the monitor, pin `stillrunning<2.17` and restore your full config (the upgrade
   below has already taken keys out of it).
 - **BREAKING: `stillrunning-guard` and `stillrunning-docker` are no longer installed**, and
   `--add-server` exits 2 and says it was removed. `stillrunning.load_config`,
@@ -28,8 +30,10 @@
 - **Upgrade, once, on the first 2.17 run** (skipped with `STILLRUNNING_NO_AUTO_SETUP=1`):
   `telegram_bot_token`, `telegram_chat_id` and `email` are taken out of
   `~/.stillrunning/stillrunning.yaml`. A token in the package folder's `stillrunning.yaml`
-  is copied to `~/.stillrunning/config.json` (0600) and read back, and only then is that
-  file deleted (BUG-34: secrets in site-packages). Monitor settings from it, without
+  is copied to `~/.stillrunning/config.json` (0600) and read back, the file is copied to
+  `~/.stillrunning/backup/stillrunning-2.16.yaml` (0600, without `telegram_*`, `email` and
+  `api_token`; the notice names it), and only then is that file deleted (BUG-34: secrets
+  in site-packages). If the backup cannot be written, the file is not deleted. Monitor settings from it, without
   secrets, are kept in `~/.stillrunning/stillrunning.yaml`. If it cannot be deleted
   (root-owned), that is said and the command carries on. A one-time notice says to revoke
   the bot with @BotFather. `.env` files are never changed.

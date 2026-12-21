@@ -191,18 +191,33 @@ MONITOR_REMOVED = ("stillrunning: monitor mode was removed in 2.17.0 (process wa
                    "shield, Telegram alerts, --add-server, stillrunning-guard, stillrunning-docker).")
 
 
-def _monitor_config() -> Path | None:
-    """The old monitor config, when one asks for monitoring (processes, log
-    files or a health file to watch); None otherwise. Both places up to
-    2.16.0 wrote it are looked at."""
-    for path in (PACKAGE_CONFIG_FILE, Path.home() / ".stillrunning" / "stillrunning.yaml"):
+NOTHING_TO_RUN = "stillrunning: monitor mode was removed in 2.17.0; nothing to run."
+_WATCHED = ("processes", "log_files", "health_file")
+# Keys only a monitor config has (the 2.16 setup wizard wrote them, empty, for everyone).
+_MONITOR_KEYS = _WATCHED + ("health_max_age_sec", "thresholds", "intervals",
+                            "restart_cooldown_sec", "max_consecutive_failures")
+
+
+def _monitor_configs():
+    """(path, settings) of each old monitor config: the two places up to
+    2.16.0 wrote it, and the backup the 2.17 upgrade made of the package copy."""
+    from . import autosetup
+    for path in (PACKAGE_CONFIG_FILE, Path.home() / ".stillrunning" / "stillrunning.yaml",
+                 Path(autosetup.backup_path())):
         try:
             with open(path, encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
         except (OSError, ValueError, yaml.YAMLError):
             continue
-        if isinstance(data, dict) and any(data.get(key) for key in ("processes", "log_files",
-                                                                     "health_file")):
+        if isinstance(data, dict) and any(key in data for key in _MONITOR_KEYS):
+            yield path, data
+
+
+def _monitor_config() -> Path | None:
+    """The old monitor config, when one asks for monitoring (processes, log
+    files or a health file to watch); None otherwise."""
+    for path, data in _monitor_configs():
+        if any(data.get(key) for key in _WATCHED):
             return path
     return None
 
@@ -216,6 +231,10 @@ def _monitor_removed(path: Path) -> int:
           file=sys.stderr)
     print("  Stop the service that ran `stillrunning`. To keep monitoring, pin stillrunning<2.17 "
           "and restore your full config where 2.16 reads it.", file=sys.stderr)
+    from . import autosetup
+    if os.path.exists(autosetup.backup_path()):
+        print(f"  The package folder's config was saved, without the Telegram keys, e-mail and "
+              f"api_token, to {autosetup.backup_path()}.", file=sys.stderr)
     print("  Package protection: stillrunning status", file=sys.stderr)
     return EXIT_ERROR
 
@@ -2090,6 +2109,9 @@ def main_cli() -> None:
         monitor = _monitor_config()
         if monitor is not None:
             sys.exit(_monitor_removed(monitor))
+        if next(_monitor_configs(), None) is not None:
+            # a monitor config with nothing to watch: say so, then show status
+            print(NOTHING_TO_RUN, file=sys.stderr)
         sys.exit(_status())
 
 
