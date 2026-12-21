@@ -965,8 +965,33 @@ def _mask_quotes(text, keep_expansions=False):
     return "".join(out)
 
 
+# BUG-56: the word inside a name that cannot be the program or its module is data:
+# the product's web address (`stillrunning.io:443`, `https://api.stillrunning.io/x`),
+# a release file (`stillrunning-2.16.0-py3-none-any.whl`), or a folder whose name
+# merely holds it (Claude Code's scratchpad `/tmp/claude-0/-root-stillrunning/…`).
+# `.stillrunning`, `stillrunning-intercept`, `-mstillrunning`, `stillrunning.cli`
+# and `…/stillrunning/…` still count.
+_OWN_WORD = re.compile("stillrunning")
+_OWN_HOST_AFTER = re.compile(r"\.io(?=$|[:/])")
+_OWN_VERSION_AFTER = re.compile(r"-\d")
+_OWN_INFIX_BEFORE = set("abcdefghijklmnopqrstuvwxyz0123456789_-")
+
+
+def _own_word(token):
+    """Could this word name stillrunning itself (not just contain the name)?"""
+    text = token.lower()
+    for match in _OWN_WORD.finditer(text):
+        start, end = match.span()
+        if _OWN_HOST_AFTER.match(text, end) or _OWN_VERSION_AFTER.match(text, end):
+            continue
+        if start and text[start - 1] in _OWN_INFIX_BEFORE and "/" in text[end:]:
+            continue                    # a folder named `-root-stillrunning`, not the last part
+        return True
+    return False
+
+
 def _names_stillrunning(tokens):
-    return any("stillrunning" in t.lower() for t in tokens)
+    return any(_own_word(t) for t in tokens)
 
 
 def _read_only_receiver(cmd):
