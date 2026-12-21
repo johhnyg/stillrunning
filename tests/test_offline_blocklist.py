@@ -250,10 +250,126 @@ def test_tampered_database_blocks_every_install(built, monkeypatch, tamper):
     assert any("blocklist --refresh" in (r.get("explanation") or "") for r in decision["records"])
 
 
+def _clock(monkeypatch, seconds):
+    """claude_hook's clock moved by `seconds`; the file times stay real."""
+    import types
+    fake = types.ModuleType("time")
+    fake.__dict__.update(time.__dict__)
+    real = time.time_ns
+    fake.time_ns = lambda: real() + int(seconds * 10 ** 9)
+    monkeypatch.setattr(ch, "time", fake)
+
+
+def _same_tick(monkeypatch, manifest):
+    """claude_hook sees the database with the identity it had at its first
+    look: what a same-size write within one timestamp tick leaves behind
+    (observed: 1973 of 2000 immediate rewrites kept inode, size, mtime, ctime)."""
+    import types
+    first = {}
+    real = os.stat
+
+    def stat(path, *args, **kwargs):
+        st = real(path, *args, **kwargs)
+        if os.path.basename(str(path)) == manifest["db"]:
+            return first.setdefault("st", st)
+        return st
+    fake = types.ModuleType("os")
+    fake.__dict__.update(os.__dict__)
+    fake.stat = stat
+    monkeypatch.setattr(ch, "os", fake)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the verified note needs a stable inode and ctime")
+def test_same_tick_change_after_a_check_is_caught(built, monkeypatch):
+    """BUILD-9: a change in the same tick as the file's last write left the
+    remembered identity matching, so the hash was skipped for good."""
+    folder, manifest = built
+    _same_tick(monkeypatch, manifest)
+    assert ch._offline_db()[0] == "ok"
+    _tamper_db(folder, manifest)
+    ch._OFFLINE_STATE.clear()
+    assert ch._offline_db()[0] == "tampered"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the verified note needs a stable inode and ctime")
+def test_just_written_database_is_not_remembered(built):
+    folder = built[0]
+    (folder / "blocklist.verified").unlink(missing_ok=True)
+    assert ch._offline_db()[0] == "ok"
+    assert not (folder / "blocklist.verified").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the verified note needs a stable inode and ctime")
+def test_clock_behind_the_file_only_turns_the_shortcut_off(built, monkeypatch):
+    folder = built[0]
+    (folder / "blocklist.verified").unlink(missing_ok=True)
+    _clock(monkeypatch, -3600)
+    assert ch._offline_db()[0] == "ok"
+    assert not (folder / "blocklist.verified").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the verified note needs a stable inode and ctime")
+def test_settled_database_is_remembered_and_skips_the_hash(built, monkeypatch):
+    import hashlib
+    folder = built[0]
+    _clock(monkeypatch, 3)
+    assert ch._offline_db()[0] == "ok"
+    assert (folder / "blocklist.verified").exists()
+    hashed = []
+    real = hashlib.sha256
+    monkeypatch.setattr(hashlib, "sha256", lambda *a: hashed.append(1) or real(*a))
+    ch._OFFLINE_STATE.clear()
+    assert ch._offline_db()[0] == "ok" and hashed == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the verified note needs a stable inode and ctime")
+def test_change_during_the_hash_is_not_remembered_as_checked(built, monkeypatch):
+    import hashlib
+    folder, manifest = built
+    (folder / "blocklist.verified").unlink(missing_ok=True)
+    _clock(monkeypatch, 3)
+    real, done = hashlib.sha256, []
+
+    class Hash:
+        def __init__(self, *args):
+            self.inner = real(*args)
+
+        def update(self, data):
+            if not done:                    # the chunk is read: now the file changes
+                done.append(1)
+                time.sleep(0.05)
+                _tamper_db(folder, manifest)
+            self.inner.update(data)
+
+        def hexdigest(self):
+            return self.inner.hexdigest()
+    monkeypatch.setattr(hashlib, "sha256", Hash)
+    assert ch._offline_db()[0] == "ok"      # it hashed what it read
+    ch._OFFLINE_STATE.clear()
+    assert ch._offline_db()[0] == "tampered"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the verified note needs a stable inode and ctime")
+def test_change_with_mtime_put_back_is_caught(built, monkeypatch):
+    folder, manifest = built
+    _clock(monkeypatch, 3)
+    assert ch._offline_db()[0] == "ok"
+    assert (folder / "blocklist.verified").exists()
+    path = folder / manifest["db"]
+    before = path.stat()
+    time.sleep(0.05)
+    _tamper_db(folder, manifest)
+    os.utime(str(path), ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    ch._OFFLINE_STATE.clear()
+    assert ch._offline_db()[0] == "tampered"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="the verified note needs a stable inode and ctime")
 def test_verified_note_skips_the_hash_but_not_a_change(built, monkeypatch):
     import hashlib
     folder, manifest = built
+    _clock(monkeypatch, 3)                                   # BUILD-9: only a settled file is remembered
     assert ch._offline_db()[0] == "ok"                       # full check, note written
     assert (folder / "blocklist.verified").exists()
     hashed = []

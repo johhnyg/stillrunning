@@ -4540,6 +4540,12 @@ def _verify_offline_db():
 
 
 _OFFLINE_SEEN = "blocklist.verified"
+# File times move in ticks (about 1 ms here, coarser elsewhere): two writes in
+# one tick leave the same inode, size, mtime and ctime. A file is only
+# remembered once its last change is this much older than the clock, so any
+# later write lands in a newer tick (git's "racily clean" rule). A clock behind
+# the file's times makes the age negative: no mark, the hash runs.
+_OFFLINE_SETTLE_NS = 2 * 10 ** 9
 
 
 def _offline_stat_mark(key, manifest, db_path):
@@ -4553,6 +4559,9 @@ def _offline_stat_mark(key, manifest, db_path):
         return None
     if os.name == "nt" or not st.st_ino:
         return None                     # no stable inode/ctime there: hash every time
+    if time.time_ns() - max(st.st_mtime_ns, st.st_ctime_ns) < _OFFLINE_SETTLE_NS:
+        return None                     # changed just now: a write in the same timestamp tick
+                                        # would keep this identity, so hash every time (BUILD-9)
     ident = "%s:%s:%d:%d:%d:%d" % (manifest.get("mac"), manifest.get("db"), st.st_ino, st.st_size,
                                    st.st_mtime_ns, st.st_ctime_ns)
     return hmac.new(key, ident.encode("utf-8"), "sha256").hexdigest()
