@@ -110,9 +110,19 @@ def render(layers):
         if layer["next"]:
             lines.append(f"      next step: {layer['next']}")
     lines.append("")
+    pending = any(layer["key"] == "shell_wrappers" and layer["state"] == NOT_VERIFIED
+                  and "new terminal" in (layer["next"] or "") for layer in layers)
     if install_time_protection(layers):
         lines.append("Installs are being looked up against the blocklist (a list of packages "
                      "reported as malicious) by the layers marked ON.")
+    elif pending:
+        # QA X1-2: the wrappers were just installed; this shell started before.
+        lines.append("Not protected in THIS terminal yet: the pip/npm wrappers are installed")
+        lines.append("and check installs in new terminals. Open a new terminal, or run:")
+        lines.append("  source ~/.stillrunning/activate.sh")
+        if any(layer["key"] == "claude_hook" and layer["state"] != ON and layer["next"]
+               for layer in layers):
+            lines.append('For Claude Code: run the "next step" shown above for its hook.')
     else:
         lines.append("NOT PROTECTED YET: no layer that checks installs is ON, so nothing is "
                      "looking up the packages you install.")

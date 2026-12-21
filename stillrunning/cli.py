@@ -126,10 +126,13 @@ def _save_user_config(data: dict) -> None:
     os.replace(tmp, path)
 
 
+_NOT_SENT_YET = "none are sent yet: mail is off on the server"
+
+
 def _alerts(action: str, address: str = "") -> int:
-    """`stillrunning alerts email ADDR | off | status` — the weekly e-mail digest,
-    only ever switched on by this command (2.17.0, BUG-14: setup no longer sends
-    an address anywhere)."""
+    """`stillrunning alerts email ADDR | off | status` — e-mail alerts, only
+    ever switched on by this command (2.17.0, BUG-14: setup no longer sends an
+    address anywhere). No mail is sent today, and it says so (QA X5-4)."""
     try:
         config = _load_user_config()
     except (OSError, ValueError) as e:
@@ -138,9 +141,10 @@ def _alerts(action: str, address: str = "") -> int:
     current = config.get("alerts_email")
     if action == "status":
         if current:
-            print(f"E-mail alerts: on, weekly digest to {current} (set with `stillrunning alerts email`).")
+            print(f"E-mail alerts: signed up as {current} ({_NOT_SENT_YET}).")
         else:
-            print("E-mail alerts: off. Nothing is sent. Turn on: stillrunning alerts email you@example.com")
+            print(f"E-mail alerts: off ({_NOT_SENT_YET}).")
+            print("Sign up: stillrunning alerts email you@example.com")
         return 0
     if action == "off":
         config.pop("alerts_email", None)
@@ -149,16 +153,17 @@ def _alerts(action: str, address: str = "") -> int:
         except OSError as e:
             print(f"Could not save {_user_config_path()}: {e}")
             return EXIT_ERROR
-        print("E-mail alerts: off here. stillrunning.io is not told (this client has no call for that):")
-        print("use the unsubscribe link in the digest to stop e-mails already being sent.")
+        print("E-mail alerts: off here. stillrunning.io is not told (this client")
+        print("has no call for that); once mail is sent, each one has an unsubscribe link.")
         return 0
     address = (address or "").strip()
     if not _validate_email(address):
         print(f"{address[:80]!r} is not an e-mail address. Nothing was sent.")
         return EXIT_USAGE
-    print(f"Sending your e-mail address ({address}) to stillrunning.io (POST /api/early-signup),")
-    print("with an anonymous machine id, the stillrunning version and the OS name, to sign up for")
-    print("the weekly digest. Today no digest is sent (mail is off on the server); this keeps your place.")
+    print(f"Sending your e-mail address ({address}) to stillrunning.io")
+    print("(POST /api/early-signup), with an anonymous machine id, the stillrunning")
+    print("version and the OS name, to sign up for e-mail alerts.")
+    print(f"Note: {_NOT_SENT_YET}; this keeps your place.")
     payload = {"channel": "email", "email": address, "machine_id_hash": _get_setup_machine_id(),
                "agent_version": VERSION, "os_type": sys.platform, "source": "alerts"}
     req = urllib.request.Request(
@@ -180,7 +185,8 @@ def _alerts(action: str, address: str = "") -> int:
     except OSError as e:
         print(f"Sent, but could not save {_user_config_path()}: {e}")
         return EXIT_ERROR
-    print(f"E-mail alerts: on, weekly digest to {address}. Turn off: stillrunning alerts off")
+    print(f"E-mail alerts: signed up as {address} ({_NOT_SENT_YET}).")
+    print("Turn off: stillrunning alerts off")
     return 0
 
 
@@ -264,8 +270,6 @@ def run_doctor() -> int:
     installs is ON, or when any check failed; 0 otherwise."""
     import urllib.error
     import urllib.request
-    import subprocess
-    import shutil
     from . import claude_hook, layers as layers_mod
 
     print("\n" + "=" * 50)
@@ -276,15 +280,15 @@ def run_doctor() -> int:
     warnings = []
 
     # 1. What is actually protecting this machine
-    print("[1/6] Protection layers...")
+    print("[1/4] Protection layers...")
     layers = layers_mod.protection_layers()
     for line in layers_mod.render(layers).splitlines():
         print("  " + line)
     if not layers_mod.install_time_protection(layers):
-        issues.append("No layer that checks installs is ON (how to fix: see [1/6] above)")   # BUG-44
+        issues.append("No layer that checks installs is ON (how to fix: see [1/4] above)")   # BUG-44
 
     # 2. Can the blocklist be reached, and does it answer?
-    print("\n[2/6] Blocklist lookup (a known-malicious test name)...")
+    print("\n[2/4] Blocklist lookup (a known-malicious test name)...")
     try:
         req = urllib.request.Request(
             api_url("/api/blocklist/axois?ecosystem=npm"),
@@ -302,7 +306,7 @@ def run_doctor() -> int:
         print("  While it is unreachable, installs are not looked up: each one asks you first.")
 
     # 3. Token (optional)
-    print("\n[3/6] API token...")
+    print("\n[3/4] API token...")
     token, source = claude_hook.resolve_token()
     if not token:
         print("  [OFF] No token — anonymous free tier (a limited number of lookups per day;")
@@ -330,64 +334,16 @@ def run_doctor() -> int:
             warnings.append(f"Token from {source} could not be validated ({type(e).__name__})")
             print(f"  [NOT VERIFIED] Validation could not run: {type(e).__name__}")
 
-    # An old 2.16 config with secrets in the package folder (QA X3-1b)
+    # 4. An old 2.16 config with secrets in the package folder (QA X3-1b).
+    # (The process-monitor, disk and memory steps went with the monitor: QA X5-6.)
+    print("\n[4/4] Old config left by stillrunning 2.16...")
     old_config = _old_config_lines()
     if old_config:
-        print("\nOld config left by stillrunning 2.16...")
         for line in old_config:
             print("  " + line)
         warnings.append(f"Old config with secrets: {PACKAGE_CONFIG_FILE}")
-
-    # 4. Process monitor (optional)
-    print("\n[4/6] Process monitor (optional)...")
-    try:
-        result = subprocess.run(["pgrep", "-f", "stillrunning"], capture_output=True, timeout=5)
-        pids = [p for p in result.stdout.decode().split() if p != str(os.getpid())]
-        if result.returncode == 0 and pids:
-            print(f"  [NOT VERIFIED] A process with 'stillrunning' in its command line is running "
-                  f"(PID {pids[0]}); doctor cannot tell whether it is the monitor.")
-        else:
-            print("  [OFF] Not running. Only needed for process monitoring and alerts,")
-            print("        not for package checks. Start it with: stillrunning")
-    except Exception as e:
-        print(f"  [NOT VERIFIED] Process check failed: {type(e).__name__}")
-
-    # 5. Check disk space
-    print("\n[5/6] Checking disk space...")
-    try:
-        total, used, free = shutil.disk_usage("/")
-        pct_used = (used / total) * 100
-        if pct_used > 90:
-            issues.append(f"Disk nearly full: {pct_used:.1f}%")
-            print(f"  [FAIL] Disk {pct_used:.1f}% used - critically low!")
-            print("  Fix: Free up disk space immediately")
-        elif pct_used > 80:
-            warnings.append(f"Disk usage high: {pct_used:.1f}%")
-            print(f"  [WARN] Disk {pct_used:.1f}% used")
-        else:
-            print(f"  [OK] Disk {pct_used:.1f}% used ({free // (1024**3)}GB free)")
-    except Exception as e:
-        warnings.append(f"Disk check failed: {e}")
-        print(f"  [NOT VERIFIED] Could not check disk: {e}")
-
-    # 6. Check memory
-    print("\n[6/6] Checking memory...")
-    try:
-        with open("/proc/meminfo") as f:
-            meminfo = f.read()
-        total_kb = int([l for l in meminfo.split('\n') if 'MemTotal' in l][0].split()[1])
-        avail_kb = int([l for l in meminfo.split('\n') if 'MemAvailable' in l][0].split()[1])
-        pct_used = ((total_kb - avail_kb) / total_kb) * 100
-        if pct_used > 90:
-            issues.append(f"Memory critically low: {pct_used:.1f}%")
-            print(f"  [FAIL] Memory {pct_used:.1f}% used")
-        elif pct_used > 80:
-            warnings.append(f"Memory usage high: {pct_used:.1f}%")
-            print(f"  [WARN] Memory {pct_used:.1f}% used")
-        else:
-            print(f"  [OK] Memory {pct_used:.1f}% used ({avail_kb // 1024}MB available)")
-    except Exception:
-        print("  [NOT VERIFIED] Memory check is not available on this OS")
+    else:
+        print("  [OK] None in the package folder")
 
     print("\n" + "=" * 50)
     if issues:
@@ -1040,8 +996,11 @@ def _scan_manifest(path_str: str) -> int:
 
 # ─── v2.5.0: Venv Persistence ────────────────────────────────────────────────
 
-_SITECUSTOMIZE_MARKER = "# Added by stillrunning v2.5.0"
-_SITECUSTOMIZE_BLOCK = f'''{_SITECUSTOMIZE_MARKER}
+# The marker is a prefix of the line 2.5.0 to 2.16 wrote ("# Added by stillrunning
+# v2.5.0"), so blocks they wrote are still found and removed (QA X1-3).
+_SITECUSTOMIZE_MARKER = "# Added by stillrunning"
+_SITECUSTOMIZE_BLOCK = f'''{_SITECUSTOMIZE_MARKER}: keeps its import-time checks on inside
+# virtualenvs ("venv persistence"). Remove: stillrunning venv-uninstall
 try:
     import stillrunning.venv_hook
 except ImportError:
@@ -1978,10 +1937,13 @@ def main_cli() -> None:
                                         "runs by itself the first time any command runs")
     subparsers.add_parser("uninstall", help="Remove every protection layer stillrunning installed, "
                                             "and keep automatic setup from adding them back")
-    alerts_parser = subparsers.add_parser("alerts", help="E-mail digest of what stillrunning caught "
-                                                         "(off unless you turn it on)")
+    alerts_parser = subparsers.add_parser(
+        "alerts", help="E-mail alerts (off unless you sign up; " + _NOT_SENT_YET + ")",
+        description="E-mail alerts about what stillrunning caught. Off unless you sign up. "
+                    "Note: " + _NOT_SENT_YET + ".")
     alerts_sub = alerts_parser.add_subparsers(dest="alerts_action")
-    alerts_email = alerts_sub.add_parser("email", help="Send your address to stillrunning.io for a weekly digest")
+    alerts_email = alerts_sub.add_parser(
+        "email", help="Send your address to stillrunning.io to sign up (" + _NOT_SENT_YET + ")")
     alerts_email.add_argument("address")
     alerts_sub.add_parser("off", help="Stop: forget the address here")
     alerts_sub.add_parser("status", help="Show whether e-mail alerts are on")
@@ -1995,12 +1957,12 @@ def main_cli() -> None:
         known = set(subparsers.choices) | set(parser._option_string_actions)
         send_cli_ping(VERSION, command_label(sys.argv[1:], known))
 
-    args = parser.parse_args()
-
-    if args.add_server:
+    # QA X5-7: before argparse, so `--add-server NAME` is not read as a command
+    if any(a == "--add-server" or a.startswith("--add-server=") for a in sys.argv[1:]):
         print("--add-server was removed in 2.17.0 with the server monitor (" + MONITOR_REMOVED
               .split("(", 1)[1], file=sys.stderr)
         sys.exit(EXIT_USAGE)
+    args = parser.parse_args()
     if args.autonomous or args.reconfigure:
         flag = "--autonomous" if args.autonomous else "--reconfigure"
         print(f"{flag} was removed in 2.17.0: setup has no questions now. It runs by itself the "

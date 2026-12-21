@@ -31,6 +31,10 @@ MARKER = "setup.json"
 LOCK = "setup.lock"
 
 PROTECTED, NOT_PROTECTED, FAILED = "protected", "not_protected", "failed"
+# Something is on, but a detected agent's layer failed (QA X1-1): not "protected",
+# so the next command tries again (quietly unless something changes).
+PARTIAL = "partial"
+ACTIVATE = "source ~/.stillrunning/activate.sh"
 
 # Commands Claude Code runs by itself, or that take protection away: never set up.
 _SKIP_COMMANDS = {"hook", "statusline", "shield", "panel", "uninstall", "venv-uninstall",
@@ -541,9 +545,20 @@ def run(explicit=False):
         if hook_on:
             covered.append("Claude Code (hook%s)" % (", from its next session" if claude_new else ""))
         if wrappers:
-            covered.append("pip/npm typed in %sbash/zsh terminals" % ("new " if wrappers_new else ""))
+            # QA X1-2: this terminal is not covered yet; say how to cover it
+            covered.append("pip/npm typed in new bash/zsh terminals (open one, or run: "
+                           + ACTIVATE + ")" if wrappers_new else "pip/npm typed in bash/zsh terminals")
+        hook_failed = "claude_code" in keys and "claude_hook" not in removed and not hook_on
 
-        if covered:
+        if covered and hook_failed:
+            outcome, code = PARTIAL, EXIT_ERROR
+            # still one line: what it did and how to undo it (BUG-14)
+            head = ("stillrunning: partly protected: " + " + ".join(covered) + ". NOT protected: "
+                    "Claude Code (" + "; ".join(problems or ["its hook is off"]) + "). Fix that, "
+                    "then run any stillrunning command (or: stillrunning setup). "
+                    "Undo: stillrunning uninstall")
+            problems = []
+        elif covered:
             outcome, code = PROTECTED, 0
             head = "stillrunning: protected " + " + ".join(covered) + ". Undo: stillrunning uninstall"
         elif problems:
@@ -577,7 +592,7 @@ def run(explicit=False):
                           "agents": sorted(keys), "removed": sorted(removed),
                           "migrated": load_marker().get("migrated")})
         except OSError as exc:
-            if outcome == PROTECTED:
+            if outcome in (PROTECTED, PARTIAL):
                 notes.append(f"  (could not save {_marker_path()}: {exc}; this check runs again next time)")
         if changed:
             from . import funnel

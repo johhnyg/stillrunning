@@ -256,6 +256,18 @@ detail" below.
 | Setup and first-scan pings | `STILLRUNNING_NO_FUNNEL=1` (or `STILLRUNNING_NO_TELEMETRY=1`) |
 | E-mail alerts | `stillrunning alerts off` (they are off unless you turned them on) |
 
+**The file `sitecustomize.py` in your user site-packages.** Setup in a terminal
+(or `stillrunning setup`, or `stillrunning venv-install`) adds a short block to
+`sitecustomize.py` in Python's user site-packages folder (for example
+`~/.local/lib/python3.12/site-packages/sitecustomize.py`; `python3 -m site
+--user-site` prints yours). Python runs that file at every start, and the block
+keeps stillrunning's import-time checks on inside virtualenvs too ("venv
+persistence" in `stillrunning status`). It only imports stillrunning's own
+`venv_hook`, and does nothing if stillrunning is not installed. It starts with
+`# Added by stillrunning` and ends with `# End stillrunning block`; anything else
+in the file is yours and stays. Remove it with `stillrunning venv-uninstall`
+(`stillrunning uninstall` removes it too).
+
 ## Privacy: what leaves your machine
 
 - **Lookups** send the package name, ecosystem and (when given) version to
@@ -275,8 +287,8 @@ detail" below.
   That command sends the address, an anonymous machine id, the version and the
   OS name to stillrunning.io (`/api/early-signup`), says so before sending, and
   stores the address in `~/.stillrunning/config.json` (readable only by you).
-  Today no digest is sent (mail is off on the server). `stillrunning alerts off`
-  forgets it here; stillrunning.io is not told.
+  None are sent yet (mail is off on the server), and the command says so.
+  `stillrunning alerts off` forgets it here; stillrunning.io is not told.
 - Once per machine, the
   first `stillrunning scan` / `scan-manifest` also sends whether that scan ran
   or could not check (its exit code), never the package name; a marker at
@@ -797,7 +809,7 @@ Unsupported combinations say so and exit instead of failing part-way.
 stillrunning setup            # Protect what can be protected here, no questions (also --setup);
                               # runs by itself the first time any command runs
 stillrunning uninstall        # Remove every layer stillrunning installed; setup leaves them off
-stillrunning alerts email <address>   # Opt in to the e-mail digest (alerts off / alerts status)
+stillrunning alerts email <address>   # Sign up for e-mail alerts; none are sent yet (alerts off / status)
 stillrunning --doctor         # Health check (alias: --diagnose); exits 1 when nothing checks installs
 stillrunning --version
 stillrunning status           # Protection layers: ON / OFF / NOT VERIFIED
