@@ -1576,9 +1576,10 @@ EXPLANATIONS = {
         "`{lookalike}`. This is probably a typo. If you meant `{lookalike}`, install that "
         "instead."),
     "lookalike": (
-        "`{name}` is one letter off the popular `{lookalike}`. Attackers publish look-alikes "
-        "hoping someone mistypes (typosquatting). If you meant `{lookalike}`, use that. Approve "
-        "only if you meant this one; `stillrunning allow {name}` stops this question for good."),
+        "Did you mean `{lookalike}`? `{name}` is one letter off the popular `{lookalike}`. "
+        "Attackers publish look-alikes hoping someone mistypes (typosquatting). If you meant "
+        "`{lookalike}`, install that instead. Approve only if you are sure `{name}` is the "
+        "project you want."),
     "check_failed": (
         "Could not look up `{name}`: {why}. That means it was NOT checked — not that it passed. "
         "Approve only if you already know and trust this package; otherwise try again in a "
@@ -5241,6 +5242,17 @@ def _label(pkg):
     return f"{pkg['name']}{version} ({pkg['eco']})"
 
 
+def _held_line(lines, ok_at, ok_ms, subject, detail, color):
+    """QA X2-4: one verdict per package. A package whose blocklist check
+    passed (its ✓ line at lines[ok_at]) and whose vulnerability check then
+    needs a person gets ONE ⚠ line, with the blocklist result as a detail."""
+    if ok_at is None:
+        lines.append(status_line("unverified", subject, detail, None, color))
+    else:
+        lines[ok_at] = status_line("unverified", subject,
+                                   detail + " · blocklist: no known threat", ok_ms, color)
+
+
 def status_line(kind, subject, detail, ms=None, color=False):
     """The compact one-liner. kind: ok | unverified | blocked | note."""
     mark, paint = {"ok": ("✓", "green"), "unverified": ("⚠", "yellow"),
@@ -5693,6 +5705,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                 stats[key] = outcome[key]
         first_record = len(records)
         unverified_before = stats["unverified"]
+        ok_at = ok_ms = None        # this package's ✓ line, if it gets one (QA X2-4)
         if held_twin and (index in served or status == "ok"):
             lines.append(status_line("unverified", _label(pkg),
                                      f"one letter off the popular `{held_twin}` — approval needed",
@@ -5704,6 +5717,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
             # the live check could not complete; this exact release passed both
             # checks here before (local verdict cache) — counted as no known threat
             stats["ok"] += 1
+            ok_at, ok_ms = len(lines), ms
             lines.append(status_line("ok", _label(pkg), _cache_line(served[index], now), ms, color))
             record("no_known_threat", _label(pkg),
                    evidence + [_cache_evidence(served[index], now)], None, pkg, ms)
@@ -5712,6 +5726,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
             detail = "no known threat"
             if outcome.get("registry") is None:
                 detail += f" · existence on {REGISTRY_NAME[eco]} NOT verified"
+            ok_at, ok_ms = len(lines), ms
             lines.append(status_line("ok", _label(pkg), detail, ms, color))
             record("no_known_threat", _label(pkg), evidence, None, pkg, ms)
         elif status == "override":
@@ -5820,9 +5835,8 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                                 advisory=top["id"], fixed=top["fixed"]) if top.get("fixed") else
                         explain("cve_critical_nofix", name=name, version=vuln_pkg["version"],
                                 advisory=top["id"]))
-                lines.append(status_line("unverified", label, "critical known vulnerability · "
-                                         + _safe_adv(top["id"]) + " — approval needed",
-                                         None, color))
+                _held_line(lines, ok_at, ok_ms, label, "critical known vulnerability · "
+                           + _safe_adv(top["id"]) + " — approval needed", color)
                 record("needs_approval", label, [cve_ev], text, vuln_pkg)
                 cve_texts.append(text)
                 hold = True         # checked and found: the unverified opt-out does not apply
@@ -5833,9 +5847,8 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                                 advisory=top["id"], fixed=top["fixed"]) if top.get("fixed") else
                         explain("cve_unknown_nofix", name=name, version=vuln_pkg["version"],
                                 advisory=top["id"]))
-                lines.append(status_line("unverified", label, "known vulnerability of unknown "
-                                         "severity · " + _safe_adv(top["id"]) +
-                                         " — approval needed", None, color))
+                _held_line(lines, ok_at, ok_ms, label, "known vulnerability of unknown "
+                           "severity · " + _safe_adv(top["id"]) + " — approval needed", color)
                 record("needs_approval", label, [cve_ev], text, vuln_pkg)
                 cve_texts.append(text)
                 hold = True         # checked and found: the unverified opt-out does not apply
@@ -5845,20 +5858,19 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                 text = explain("cve_some_critical" if some.get("severity") == "CRITICAL"
                                else "cve_some_unknown", name=name, cve_why=cve.get("why"),
                                advisory=some["id"])
-                lines.append(status_line("unverified", label, (
+                _held_line(lines, ok_at, ok_ms, label, (
                     "critical known vulnerability in versions it could install"
                     if some.get("severity") == "CRITICAL" else
                     "known vulnerability in versions it could install") + " · "
-                    + _safe_adv(some["id"]) + " — approval needed", None, color))
+                    + _safe_adv(some["id"]) + " — approval needed", color)
                 record("needs_approval", label, [cve_ev], text, vuln_pkg)
                 cve_texts.append(text)
                 hold = True         # a known vulnerability is in reach: no opt-out
                 escalate("ask")
             elif kind == "failed" and index not in served:
                 text = explain("cve_unchecked", name=name, cve_why=cve.get("why"))
-                lines.append(status_line("unverified", label,
-                                         "vulnerability check could not run — approval needed",
-                                         None, color))
+                _held_line(lines, ok_at, ok_ms, label,
+                           "vulnerability check could not run — approval needed", color)
                 record("needs_approval", label, [cve_ev], text, vuln_pkg)
                 if stats["unverified"] == unverified_before:
                     stats["unverified"] += 1    # one package counts once, whichever checks failed
