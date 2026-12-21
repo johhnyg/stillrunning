@@ -210,6 +210,23 @@ def test_the_real_hook_still_allows_an_ordinary_call(tmp_path):
     assert "no answer" not in r.stderr
 
 
+@pytest.mark.skipif(not POSIX, reason="the notice is about POSIX file modes")
+@pytest.mark.parametrize("no_auto_setup", [False, True])
+def test_an_allowed_call_with_only_a_notice_is_an_answer(tmp_path, no_auto_setup):
+    """2.17's one-time notice about an old config (BUG-14, QA X3-1) goes out on
+    a call that is otherwise allowed in silence: the launcher must let it pass."""
+    home, copy, entry, _ = _install_from_copy(tmp_path)
+    (copy / "stillrunning.yaml").write_text("api_token: FAKE\n", encoding="utf-8")
+    os.chmod(copy / "stillrunning.yaml", 0o644)
+    command = ("/usr/bin/env STILLRUNNING_NO_AUTO_SETUP=1 " if no_auto_setup else "") + entry["command"]
+    r = _run_registered(command, home, "ls -la")
+    assert r.returncode == 0, (r.returncode, r.stderr[-500:])
+    assert "secrets stillrunning 2.16 kept there" in r.stdout.replace("\\n", " ")
+    assert "no answer" not in r.stderr
+    r = _run_registered(command, home, "ls -la")                # said once, still allowed
+    assert r.returncode == 0 and r.stdout == "", (r.returncode, r.stdout, r.stderr[-500:])
+
+
 OLD_HOOKS = os.path.join(ROOT, "tests", "fixtures", "old_hooks")
 
 
