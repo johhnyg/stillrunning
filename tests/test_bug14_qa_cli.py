@@ -116,7 +116,8 @@ def test_doctor_no_longer_checks_the_removed_monitor(home, monkeypatch, capsys):
 # ── X5-7 ──
 
 @pytest.mark.parametrize("argv", [["--add-server", "x"], ["--add-server=x"], ["--add-server"],
-                                  ["status", "--add-server", "x"]])
+                                  ["status", "--add-server", "x"],
+                                  ["--add-serv"], ["--add-serv", "x"], ["--ad=x"]])
 def test_add_server_in_any_form_says_it_was_removed(home, monkeypatch, capsys, argv):
     monkeypatch.setenv("STILLRUNNING_NO_AUTO_SETUP", "1")
     code, out, err = run(monkeypatch, capsys, *argv)

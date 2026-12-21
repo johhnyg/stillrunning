@@ -33,6 +33,17 @@ def test_one_install_gets_one_verdict(engine, cve):
     assert "approval needed" in lines[0] and "blocklist: no known threat" in lines[0]
 
 
+def test_the_one_line_keeps_what_the_blocklist_line_said(engine):
+    """The ✓ line it replaces can carry more than "no known threat"."""
+    engine["lookup"] = {"status": "ok"}                 # the registry did not answer
+    engine["cve"] = CVE_FAILED
+    out = hook(engine, "pip install requests==2.31.0")
+    lines = _lines_for(out, "requests")
+    assert len(lines) == 1, lines
+    assert "existence on PyPI NOT verified" in lines[0]
+    assert "— approval needed" in lines[0] and "✓" not in lines[0]
+
+
 def test_a_clean_install_still_gets_its_tick(engine):
     out = hook(engine, "pip install requests==2.31.0")
     lines = _lines_for(out, "requests")

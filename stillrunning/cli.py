@@ -1957,8 +1957,10 @@ def main_cli() -> None:
         known = set(subparsers.choices) | set(parser._option_string_actions)
         send_cli_ping(VERSION, command_label(sys.argv[1:], known))
 
-    # QA X5-7: before argparse, so `--add-server NAME` is not read as a command
-    if any(a == "--add-server" or a.startswith("--add-server=") for a in sys.argv[1:]):
+    # QA X5-7: before argparse, so `--add-server NAME` is not read as a command.
+    # Any abbreviation argparse accepts counts: `--ad` already names only it.
+    if any(len(a.split("=", 1)[0]) >= 4 and "--add-server".startswith(a.split("=", 1)[0])
+           for a in sys.argv[1:]):
         print("--add-server was removed in 2.17.0 with the server monitor (" + MONITOR_REMOVED
               .split("(", 1)[1], file=sys.stderr)
         sys.exit(EXIT_USAGE)

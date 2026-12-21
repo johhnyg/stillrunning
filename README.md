@@ -261,8 +261,7 @@ detail" below.
 `sitecustomize.py` in Python's user site-packages folder (for example
 `~/.local/lib/python3.12/site-packages/sitecustomize.py`; `python3 -m site
 --user-site` prints yours). Python runs that file at every start, and the block
-keeps stillrunning's import-time checks on inside virtualenvs too ("venv
-persistence" in `stillrunning status`). It only imports stillrunning's own
+keeps stillrunning's import-time checks on inside virtualenvs too. It only imports stillrunning's own
 `venv_hook`, and does nothing if stillrunning is not installed. It starts with
 `# Added by stillrunning` and ends with `# End stillrunning block`; anything else
 in the file is yours and stays. Remove it with `stillrunning venv-uninstall`
