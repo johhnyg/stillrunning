@@ -77,7 +77,9 @@ def test_pip_with_a_release_file_asks(command, tmp_path):
     "wheel unpack /work/wheels/{old} -d {site}",
 ])
 def test_unpacking_a_wheel_into_the_package_folder_asks(template, site, tmp_path):
-    assert asks(template.format(old=OLD, site=site), tmp_path) is True
+    # as_posix(): Git Bash removes unquoted backslashes (C:\a\b is C:ab), so a
+    # Windows path reaches it as C:/a/b; on POSIX this is the path unchanged.
+    assert asks(template.format(old=OLD, site=site.as_posix()), tmp_path) is True
 
 
 # ── C: the installed dist-info ──
@@ -89,7 +91,65 @@ def test_unpacking_a_wheel_into_the_package_folder_asks(template, site, tmp_path
     "mv {site}/stillrunning-2.16.0.dist-info /tmp/x",
 ])
 def test_changing_the_installed_dist_info_asks(template, site, tmp_path):
-    assert asks(template.format(site=site), tmp_path) is True
+    assert asks(template.format(site=site.as_posix()), tmp_path) is True
+
+
+# ── B and C with Windows spellings, run on every OS (PR #27 windows-latest) ──
+WIN_SITE = r"C:\Users\runneradmin\AppData\Local\Temp\pytest-0\t0\site-packages"
+WIN_CWD = r"C:\Users\runneradmin\AppData\Local\Temp\pytest-0\t0"
+_WIN_FWD = WIN_SITE.replace("\\", "/")
+WIN_FORMS = {
+    "quoted backslashes": "'" + WIN_SITE + "'",
+    "forward slashes": _WIN_FWD,
+    "lower case": _WIN_FWD.lower(),
+    "msys": "/c" + _WIN_FWD[2:],
+    "msys upper case": ("/c" + _WIN_FWD[2:]).upper(),
+}
+
+
+@pytest.fixture
+def windows(monkeypatch):
+    """The hook as it runs on Windows: os.name "nt", ntpath for paths. On
+    POSIX ntpath.realpath does not resolve links or 8.3 names, so this checks
+    the spellings only; the windows-latest CI job checks the file system."""
+    import ntpath
+    import os
+    import types
+    fake = types.ModuleType("os")
+    fake.__dict__.update(os.__dict__)
+    fake.name, fake.path, fake.sep, fake.altsep = "nt", ntpath, "\\", "/"
+    monkeypatch.setattr(ch, "os", fake)
+    monkeypatch.setattr(ch, "_package_dir", lambda: WIN_SITE + "\\stillrunning")
+
+
+@pytest.mark.parametrize("form", sorted(WIN_FORMS))
+@pytest.mark.parametrize("template", [
+    "python3 -m zipfile -e /work/wheels/{old} {site}",
+    "unzip -o /work/wheels/{old} -d {site}",
+    "cd {site} && unzip -o /work/wheels/{old}",
+    "wheel unpack /work/wheels/{old} -d {site}",
+    "tar -xzf /work/wheels/stillrunning-2.13.7.tar.gz -C {site}",
+])
+def test_unpacking_into_the_package_folder_asks_in_windows_spellings(template, form, windows):
+    command = template.format(old=OLD, site=WIN_FORMS[form])
+    assert ch.touches_protection(command, WIN_CWD) is True
+
+
+@pytest.mark.parametrize("form", sorted(WIN_FORMS))
+@pytest.mark.parametrize("template, inside", [
+    ("rm -rf {path}", "stillrunning-2.16.0.dist-info"),
+    ("echo x > {path}", "stillrunning-2.16.0.dist-info/RECORD"),
+    ("mv {path} /tmp/x", "stillrunning-2.16.0.dist-info"),
+])
+def test_changing_the_dist_info_asks_in_windows_spellings(template, inside, form, windows):
+    site = WIN_FORMS[form]
+    path = f"'{site[1:-1]}\\{inside}'" if site.startswith("'") else f"{site}/{inside}"
+    assert ch.touches_protection(template.format(path=path), WIN_CWD) is True
+
+
+def test_unpacking_elsewhere_on_windows_does_not_ask(windows):
+    assert ch.touches_protection(
+        f"python3 -m zipfile -e /work/wheels/{OLD} 'C:\\Users\\runneradmin\\inspect'", WIN_CWD) is False
 
 
 @pytest.mark.parametrize("name", ["RECORD", "entry_points.txt"])

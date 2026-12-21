@@ -1023,8 +1023,11 @@ def _unpacks_into_package(program, args, cwds):
         targets = [os.path.join(c, target) for c in cwds]
     else:
         targets = [target]
-    site = _site_dir()
-    return any(_realpath(os.path.normpath(t)) == site for t in targets)
+    targets = [_realpath(os.path.normpath(t)) for t in targets]
+    if os.name == "nt":
+        targets += _win_candidates(target, cwds)        # /c/…, c:x (PR #27)
+    site = _path_comps(_site_dir())                     # case-insensitive on Windows
+    return any(_path_comps(t) == site for t in targets)
 
 
 # ── own commands: fail closed, with a read-only allow-list ──
