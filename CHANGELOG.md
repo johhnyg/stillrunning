@@ -91,6 +91,19 @@
   as a detail, not ✓ and then ⚠), and a look-alike asks "Did you mean `requests`?"
   instead of offering `stillrunning allow` for the typo.
 
+### Protection can no longer be switched off without a word (BUG-58, security)
+
+- **The hook's interpreter is protected.** Replacing the Python the hook command runs
+  (`ln -sf /bin/true <venv>/bin/python3`, `cp`, `mv`, a stub script), another `python*`
+  beside it, or the `pyvenv.cfg` it reads now asks, like a change to the package folder.
+  Running or reading them does not.
+- **A hook that gives no answer is blocked.** If `claude_hook.py` was emptied or replaced
+  and hands control back without answering, the launcher blocks the call and says how to
+  repair it (`pip install --force-reinstall stillrunning`), instead of letting it through.
+  Every released hook (2.14.1 on) still works under the new launcher. The launcher text
+  changed: one written by 2.15.0 to 2.16.0 keeps working, and `status` suggests
+  `stillrunning --hook-claude-code` to refresh it.
+
 ### Look-alikes and names the registry does not have need a person (BUG-51, BUG-3, BREAKING, 2026-12-13)
 
 - **BREAKING: `scan` exits 14, not 3, for a name that is not on the registry.** "Not on

@@ -478,6 +478,8 @@ def _path_kinds(word, cwds):
             kinds.add("state")
         if _DIST_INFO_TEXT.search(low):
             kinds.add("pkg")                # `$D/stillrunning-2.16.0.dist-info` (BUG-56 r2)
+        if _INTERPRETER_TEXT.search(text):
+            kinds.add("pkg")                # `$V/bin/python3`: may be the hook's interpreter (BUG-58)
         if ".claude/sett" in low:
             kinds.add("settings")
         elif low.rstrip("/").endswith(".claude"):
@@ -559,12 +561,43 @@ def _path_kinds(word, cwds):
             kinds.add("ancestor")
         if _in_installed_dist_info(parts):
             kinds.add("pkg")                # the installed dist-info (BUG-56 r2)
+        kinds |= _interpreter_kinds(candidate)  # the interpreter the hook runs on (BUG-58)
         base = parts[-1] if parts else ""
         if re.match(r"^stillrunning[\w.-]*\.pth$", base, re.I):
             kinds.add("pkg")
         if base == ".claude" and _holds_settings(candidate):
             kinds.add("project_claude")     # a project's `.claude` with a settings file in it
     return kinds
+
+
+_INTERPRETER_NAME = re.compile(r"^python[\w.-]*$", re.I)
+_INTERPRETER_TEXT = re.compile(r"[/\\](?:bin|Scripts)[/\\]python[\w.-]*$|(?:^|[/\\])pyvenv\.cfg$", re.I)
+
+
+def _interpreter_kinds(path):
+    """BUG-58: the hook command runs `sys.executable`. Replacing it, another
+    python* beside it, or the pyvenv.cfg Python reads (beside it or one folder
+    up) turns every answer into "allow". The entry itself counts, not where a
+    link points: → {"pkg"} for those, {"ancestor"} for their folder and above."""
+    exe = sys.executable
+    if not exe or not path:
+        return set()
+    folder = _realpath(os.path.dirname(os.path.abspath(exe)))
+    here = os.path.join(_realpath(os.path.dirname(path)), os.path.basename(path))
+    parts, bin_parts = _path_comps(here), _path_comps(folder)
+    if parts and parts[:-1] == bin_parts:
+        name = parts[-1]
+        if _INTERPRETER_NAME.match(name) or (any(ch in name for ch in "*?[") and any(
+                fnmatch.fnmatchcase(own, name) for own in (
+                    os.path.basename(exe), "python", "python3", "python.exe"))):
+            return {"pkg"}                  # also a glob that matches it: pyth*, *
+    for cfg in (os.path.join(folder, "pyvenv.cfg"),
+                os.path.join(os.path.dirname(folder), "pyvenv.cfg")):
+        if _relation(parts, _path_comps(cfg)) == "equal":
+            return {"pkg"}
+    if _relation(parts, bin_parts) in ("equal", "ancestor"):
+        return {"ancestor"}
+    return set()
 
 
 def _holds_settings(folder):
@@ -1538,6 +1571,8 @@ def protected_path(path, cwd=None):
         return True                         # the hook launcher (BUG-2): settings.json runs it
     if _in_installed_dist_info(_path_comps(real)):
         return True                         # RECORD, entry_points.txt … (BUG-56 r2)
+    if "pkg" in _interpreter_kinds(full):
+        return True                         # the hook's interpreter, a link not followed (BUG-58)
     return _inside(real, _package_dir())
 
 # ───────────────────────── plain-language templates ─────────────────────────
@@ -6365,6 +6400,7 @@ def _settings_path():
 # `python -I -S <launcher> <this file>`. While this file exists, the launcher runs
 # it unchanged (a crash or timeout still blocks: onFailure). When it is gone, the
 # launcher lets the call through and says, on every call, that protection is off.
+# A hook that hands control back without ending the process gave no answer: blocked.
 LAUNCHER_SOURCE = '''\
 """stillrunning: Claude Code hook launcher, written by `stillrunning --hook-claude-code`.
 Runs the installed stillrunning hook. If the stillrunning package has been removed,
@@ -6406,10 +6442,15 @@ if not os.path.isfile(hook):
 sys.argv = [hook, "--via-launcher"]
 try:
     runpy.run_path(hook, run_name="__main__")
-except SystemExit:
-    raise
+except SystemExit as exc:
+    if exc.code not in (None, 0):
+        raise
 except BaseException as exc:     # the hook failed to load: never let the call through
     block("the hook failed to start (" + type(exc).__name__ + ")")
+# Every stillrunning hook ends the process itself once it has answered. Getting
+# here means it gave no answer (an emptied or replaced file): never allow (BUG-58).
+block("the hook (" + hook + ") gave no answer; it may have been changed. Repair it in a "
+      "terminal: pip install --force-reinstall stillrunning")
 '''
 
 
@@ -6418,7 +6459,8 @@ except BaseException as exc:     # the hook failed to load: never let the call t
 # only if you must: then add its sha256 here as "current", relabel the old one,
 # and NEVER drop an entry (tests/test_bug2_round3.py pins this).
 KNOWN_LAUNCHERS = {
-    "d439d845f77e2cbb48f1218168ea9f610b8ea482727a2c6be851b436d0549642": "current",
+    "cb5a619b8123c08ea74d9f3c84fa2368e9c806ff6bb3020268e418c55b5bbaae": "current",
+    "d439d845f77e2cbb48f1218168ea9f610b8ea482727a2c6be851b436d0549642": "2.15.0-2.16.0",
     "377c54d3f4ca066082b56b4f3b49d28898099996a2269d61c35a1173b11126a0": "fix-BUG-2 r1 test build",
 }
 # The advice texts and reasons below describe the problem only: status shows the
