@@ -1262,43 +1262,14 @@ def test_doctor_does_not_claim_what_it_could_not_check(doctor, home):
     assert code == 1 and "did not flag the known-malicious test package" in out
 
 
-def test_setup_ends_by_saying_what_is_not_protected(home, capsys, monkeypatch):
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
-    monkeypatch.setattr(cli, "_run_alert_setup", lambda autonomous=False: None)
-    cli.run_setup_wizard(autonomous=True)
-    out = capsys.readouterr().out
-    assert "What is protected right now" in out and "NOT PROTECTED YET" in out
-    assert "stillrunning --hook-claude-code" in out
-    assert not (home / ".claude").exists()                   # non-interactive: nothing installed
-
-
-def test_interactive_setup_offers_the_hook_and_installs_it(home, capsys, monkeypatch):
-    monkeypatch.setattr(cli, "_run_alert_setup", lambda autonomous=False: None)
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
-    monkeypatch.setattr("builtins.input", lambda prompt="": "")
-    cli.run_setup_wizard(autonomous=False)
-    out = capsys.readouterr().out
-    assert ch.verify_install()[0] == "on"
-    assert "[ON] Claude Code hook" in out and "NOT PROTECTED YET" not in out
-
-
-def test_interactive_setup_respects_no(home, capsys, monkeypatch):
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
-    monkeypatch.setattr(cli, "_run_alert_setup", lambda autonomous=False: None)
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
-    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
-    with pytest.raises(SystemExit) as e:
-        cli.run_setup_wizard(autonomous=False)
-    out = capsys.readouterr().out
-    assert e.value.code == cli.EXIT_NOT_PROTECTED
-    assert ch.verify_install()[0] == "off" and "YOU ARE NOT PROTECTED" in out
-
+# 2.17.0: the setup wizard and its hook question are gone; tests/test_auto_setup.py
+# covers setup with no questions.
 
 def test_setup_copies_a_legacy_token_to_the_canonical_file(home, capsys, monkeypatch):
-    monkeypatch.setattr(cli, "_run_alert_setup", lambda autonomous=False: None)
+    monkeypatch.setattr(cli, "_venv_install_silent", lambda: False)
     (home / ".stillrunning").mkdir()
     (home / ".stillrunning" / "stillrunning.yaml").write_text("token: legacy-tok\n", encoding="utf-8")
-    cli.run_setup_wizard(autonomous=True)
+    cli._setup()
     config = home / ".stillrunning" / "config.json"
     assert json.loads(config.read_text(encoding="utf-8"))["token"] == "legacy-tok"
     assert os.name == "nt" or stat.S_IMODE(config.stat().st_mode) == 0o600   # Windows: no POSIX modes
@@ -1321,14 +1292,14 @@ def test_version_flag(monkeypatch, capsys):
     assert capsys.readouterr().out.strip() == f"stillrunning {cli.VERSION}"
 
 
-def test_diagnose_is_doctor_and_reconfigure_is_setup(monkeypatch):
+def test_diagnose_is_doctor_and_reconfigure_says_it_was_removed(monkeypatch, capsys):
     called = []
     monkeypatch.setattr(cli, "run_doctor", lambda: called.append("doctor") or 3)
-    monkeypatch.setattr(cli, "run_setup_wizard", lambda autonomous=False: called.append("setup"))
     assert _cli(monkeypatch, "--diagnose") == 3
     assert _cli(monkeypatch, "--doctor") == 3
-    assert _cli(monkeypatch, "--reconfigure") == 0
-    assert called == ["doctor", "doctor", "setup"]
+    assert called == ["doctor", "doctor"]
+    assert _cli(monkeypatch, "--reconfigure") == cli.EXIT_USAGE      # 2.17.0
+    assert "stillrunning setup" in capsys.readouterr().out
 
 
 def test_shield_and_statusline_subcommands(monkeypatch, capsys, home):

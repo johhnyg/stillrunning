@@ -9,6 +9,29 @@
 
 ## Unreleased (not published)
 
+### Setup with no questions; e-mail alerts only when asked for (2.17.0, BREAKING, BUG-14)
+
+- **BREAKING: the setup wizard is gone.** The first run of any `stillrunning` command, or
+  `stillrunning setup` (`--setup` still works), installs the Claude Code hook when Claude
+  Code is on this machine and, in a terminal or with `stillrunning setup`, the pip/npm
+  wrappers for bash and zsh. No questions, no network. One line says what is protected and
+  how to undo it; coding agents it found but does not cover (Cursor, Codex, Windsurf, Gemini
+  CLI, Aider, VS Code agents) are named as NOT covered. Of 34 wizard runs, 28 ended with no
+  input and 8 finished unprotected.
+- **It never ends "installed but unprotected" silently:** `stillrunning setup` exits 4 and
+  says why when nothing checks installs, 1 when a step failed. The automatic run writes to
+  stderr only and never changes a command's own output or exit code (`cve --json`, `scan`).
+- **What you remove stays removed.** `stillrunning uninstall` (new) removes every layer, and
+  it and `--uninstall-hook-claude-code` / `shell-uninstall` are remembered in
+  `~/.stillrunning/setup.json`. `STILLRUNNING_NO_AUTO_SETUP=1` skips the automatic run.
+- **BREAKING: `--autonomous` and `--reconfigure` were removed.** They exit 2 and say what
+  replaced them. `--autonomous` used to start the server monitor and never return (BUG-5).
+- **E-mail alerts are opt-in (BUG-14).** Setup no longer sends anything to
+  `/api/early-signup`, so no address leaves the machine unless you run
+  `stillrunning alerts email ADDRESS`, which says what it sends first and stores the address
+  in `~/.stillrunning/config.json` (0600). `alerts off` and `alerts status` too. No digest is
+  sent today (mail is off on the server).
+
 ### Look-alikes and names the registry does not have need a person (BUG-51, BUG-3, BREAKING, 2026-12-13)
 
 - **BREAKING: `scan` exits 14, not 3, for a name that is not on the registry.** "Not on

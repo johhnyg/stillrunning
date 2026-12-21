@@ -85,69 +85,6 @@ def config_file(for_write: bool = False) -> Path:
     return PACKAGE_CONFIG_FILE
 
 
-class SetupSaveError(Exception):
-    pass
-
-
-class SetupInputError(Exception):
-    pass
-
-
-MENU_ATTEMPTS = 5
-
-
-def _ask_menu_choice(choices: dict) -> str:
-    """Ask until the answer is one of `choices` (Enter = "1"); give up after
-    MENU_ATTEMPTS so piped junk cannot loop forever."""
-    for _ in range(MENU_ATTEMPTS):
-        answer = input("  Choose [1]: ").strip() or "1"
-        if answer in choices:
-            return answer
-        print(f"  {answer[:20]!r} is not one of the choices. Type {', '.join(choices)} and press Enter.")
-    raise SetupInputError(f"no valid choice after {MENU_ATTEMPTS} tries")
-
-
-def _save_setup_config(config: dict) -> Path:
-    """Write the setup config atomically. In the per-user file, owner-only (it
-    can hold a Telegram token), keeping a legacy `token:` / `api_token:`."""
-    path = config_file(for_write=True)
-    in_home = path != PACKAGE_CONFIG_FILE
-    tmp = path.with_suffix(".yaml.tmp")
-    try:
-        if in_home:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                with open(path) as f:
-                    old = yaml.safe_load(f)
-            except FileNotFoundError:
-                old = None
-            except (OSError, ValueError, yaml.YAMLError) as e:
-                print(f"  WARNING: could not read the old {path} ({type(e).__name__}); replacing it.")
-                old = None
-            if isinstance(old, dict):
-                config = {**{k: old[k] for k in ("token", "api_token") if old.get(k)}, **config}
-            try:
-                tmp.unlink()
-            except FileNotFoundError:
-                pass
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            if hasattr(os, "fchmod"):
-                os.fchmod(fd, 0o600)
-            f = os.fdopen(fd, "w")
-        else:
-            f = open(tmp, "w")
-        with f:
-            yaml.dump(config, f, default_flow_style=False, sort_keys=False)
-        os.replace(tmp, path)
-    except OSError as e:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise SetupSaveError(f"could not save the setup config to {path}: {e.strerror or e}") from e
-    return path
-
-
 def load_config() -> dict:
     global CONFIG
     config_path = config_file()
@@ -1312,65 +1249,6 @@ def detect_health_file(working_dir: Path) -> str | None:
     return None
 
 
-def test_telegram_credentials(token: str, chat_id: str) -> bool:
-    """Test if Telegram credentials work by sending a test message."""
-    try:
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        payload = json.dumps({
-            "chat_id": chat_id,
-            "text": "[StillRunning] Setup wizard test message - credentials verified!",
-        }).encode()
-        req = urllib.request.Request(
-            url, data=payload, headers={"Content-Type": "application/json"}
-        )
-        resp = urllib.request.urlopen(req, timeout=10)
-        return resp.status == 200
-    except Exception:
-        return False
-
-
-def _test_api_connection() -> tuple:
-    """Test connection to stillrunning.io API. Returns (success, version, scans_remaining)."""
-    try:
-        req = urllib.request.Request(
-            api_url("/api/version"),
-            headers={"User-Agent": "stillrunning-cli"}
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode())
-            return True, data.get("version", "unknown"), data.get("free_scans_remaining", 10)
-    except Exception:
-        return False, None, None
-
-
-def _post_early_signup(email: str, channel: str, machine_id_hash: str) -> bool:
-    """POST to /api/early-signup. Returns True on success, fails silently."""
-    import hashlib
-    import socket
-    try:
-        payload = {
-            "channel": channel,
-            "machine_id_hash": machine_id_hash,
-            "agent_version": VERSION,
-            "os_type": sys.platform,
-            "source": "setup",
-        }
-        if email:
-            payload["email"] = email
-
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            api_url("/api/early-signup"),
-            data=data,
-            headers={"Content-Type": "application/json", "User-Agent": f"stillrunning/{VERSION}"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status == 200
-    except Exception:
-        return False  # Fail silently, don't block setup
-
-
 def _get_setup_machine_id() -> str:
     """Generate a privacy-preserving machine ID hash for setup tracking."""
     import hashlib
@@ -1390,249 +1268,88 @@ def _validate_email(email: str) -> bool:
     return bool(re.match(pattern, email))
 
 
-def run_setup_wizard(autonomous: bool = False) -> None:
-    """Setup: the alert questions, then an honest report of what is and is
-    not protected (and an offer to switch the Claude Code hook on)."""
-    from . import funnel
+def _user_config_path() -> Path:
+    return Path.home() / ".stillrunning" / "config.json"
+
+
+def _load_user_config() -> dict:
     try:
-        _run_alert_setup(autonomous=autonomous)
-    except EOFError:
-        funnel.track_step("setup_aborted_no_input")
-        print("\n\n  Setup needs answers typed in a terminal, and none came (no input).")
-        print("  For CI or scripts, run `stillrunning --autonomous` with STILLRUNNING_* env vars.")
-        print("  Nothing was changed. Run `stillrunning --setup` in a terminal anytime.\n")
-        sys.exit(EXIT_USAGE)
-    except KeyboardInterrupt:
-        funnel.track_step("setup_aborted_interrupt")
-        print("\n\n  Setup cancelled. Run `stillrunning --setup` anytime.\n")
-        sys.exit(130)
-    except SetupInputError as e:
-        funnel.track_step("setup_aborted_invalid_input")
-        print(f"\n  Setup stopped: {e}. Nothing was saved.")
-        print("  Run `stillrunning --setup` again and answer with one of the numbers shown.\n")
-        sys.exit(EXIT_USAGE)
-    except SetupSaveError as e:
-        funnel.track_step("setup_failed_config_save")
-        print(f"\n  ERROR: {e}")
-        print("  Your alert settings were NOT saved. Make sure your home directory is writable,")
-        print("  or install stillrunning for your own user (`pip install --user stillrunning`")
-        print("  or a virtualenv), then run `stillrunning --setup` again.\n")
-        sys.exit(EXIT_ERROR)
-    if not _finish_setup(interactive=not autonomous) and not autonomous:
-        funnel.track_step("setup_ended_unprotected")
-        sys.exit(EXIT_NOT_PROTECTED)
+        with open(_user_config_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
 
 
-def _run_alert_setup(autonomous: bool = False) -> None:
-    """Interactive setup wizard. If autonomous=True, reads config from env vars."""
-    # Import funnel telemetry (opt-out, anonymous aggregate stats)
-    from . import funnel
-    funnel.track_setup_start()
+def _save_user_config(data: dict) -> None:
+    """~/.stillrunning/config.json, owner-only, replaced atomically."""
+    path = _user_config_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    if hasattr(os, "chmod"):
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
-    machine_id_hash = _get_setup_machine_id()
 
-    print("\n" + "=" * 60)
-    print("  StillRunning Setup Wizard")
-    print("=" * 60 + "\n")
-
-    # --- Autonomous mode (CI/CD) ---
-    if autonomous:
-        print("Running in autonomous mode (CI/CD)...\n")
-        app_name = os.environ.get("STILLRUNNING_APP_NAME", Path.cwd().name)
-        telegram_token = os.environ.get("STILLRUNNING_TELEGRAM_TOKEN", "")
-        telegram_chat_id = os.environ.get("STILLRUNNING_CHAT_ID", "")
-        api_token = os.environ.get("STILLRUNNING_API_TOKEN", "")
-
-        config = {
-            "app_name": app_name,
-            "working_dir": str(Path.cwd()),
-            "alert_channel": "telegram" if telegram_token else "silent",
-            "telegram_bot_token": telegram_token,
-            "telegram_chat_id": telegram_chat_id,
-            "api_token": api_token,
-            "processes": [],
-            "log_files": [],
-            "thresholds": {"cpu_percent": 85, "mem_percent": 85, "disk_percent": 85},
-            "intervals": {"process_check_sec": 30, "resource_check_sec": 60},
-        }
-
-        config_path = _save_setup_config(config)
-
-        _post_early_signup("", "autonomous", machine_id_hash)
-        print(f"Config saved to: {config_path}")
-        print("Autonomous setup complete. Starting monitor...\n")
-        main()
-        return
-
-    # === FIRST QUESTION: How to receive alerts? ===
-    print("  How would you like to receive alerts?\n")
-    print("    1) email        - weekly digest of what I caught")
-    print("    2) telegram     - real-time alerts (needs Telegram app)")
-    print("    3) silent mode  - just scan and log, no alerts")
-    print("    4) skip for now")
-    print()
-    channel_map = {"1": "email", "2": "telegram", "3": "silent", "4": "skipped"}
-    alert_choice = _ask_menu_choice(channel_map)
-    print()
-    funnel.track_step(f"alert_channel_{channel_map[alert_choice]}")
-
-    cwd = Path.cwd()
-
-    # === SKIP PATH ===
-    if alert_choice == "4":
-        config = {"setup_skipped": True, "alert_channel": "skipped"}
-        config_path = _save_setup_config(config)
-        _post_early_signup("", "skipped", machine_id_hash)
-        funnel.track_step("setup_skipped")
-        print("  Skipped. Run `stillrunning --setup` anytime to enable.\n")
-        return
-
-    # === SILENT PATH ===
-    if alert_choice == "3":
-        config = {
-            "alert_channel": "silent",
-            "working_dir": str(cwd),
-            "processes": [],
-            "log_files": [],
-            "thresholds": {"cpu_percent": 85, "mem_percent": 85, "disk_percent": 85},
-        }
-        config_path = _save_setup_config(config)
-        _post_early_signup("", "silent", machine_id_hash)
-        funnel.track_step("setup_completed")
-        print("  Silent mode. Scans will log to ~/.stillrunning/scan.log")
-        print("  You can change this later with `stillrunning --setup`")
-        print()
-        print("  Try a scan now:")
-        print("    stillrunning scan <package_name>")
-        print()
-        return
-
-    # === EMAIL PATH ===
-    if alert_choice == "1":
-        print("  Enter your email for weekly digest:")
-        user_email = input("  > ").strip()
-
-        tries = 1
-        while user_email and not _validate_email(user_email):
-            if tries >= MENU_ATTEMPTS:
-                raise SetupInputError(f"no valid email address after {MENU_ATTEMPTS} tries")
-            print("  Invalid email format. Try again (or press Enter to skip):")
-            user_email = input("  > ").strip()
-            tries += 1
-
-        if user_email:
-            config = {
-                "alert_channel": "email",
-                "email": user_email,
-                "working_dir": str(cwd),
-                "processes": [],
-                "log_files": [],
-                "thresholds": {"cpu_percent": 85, "mem_percent": 85, "disk_percent": 85},
-            }
-            config_path = _save_setup_config(config)
-            _post_early_signup(user_email, "email", machine_id_hash)
-            funnel.track_step("email_captured")
-            funnel.track_step("setup_completed")
-            print()
-            print(f"  Got it. I'll email you a weekly digest at {user_email}")
-            print("  Run `stillrunning scan <package>` to try a scan now.")
-            print()
-            return
+def _alerts(action: str, address: str = "") -> int:
+    """`stillrunning alerts email ADDR | off | status` — the weekly e-mail digest,
+    only ever switched on by this command (2.17.0, BUG-14: setup no longer sends
+    an address anywhere)."""
+    try:
+        config = _load_user_config()
+    except (OSError, ValueError) as e:
+        print(f"Could not read {_user_config_path()} ({type(e).__name__}).")
+        return EXIT_ERROR
+    current = config.get("alerts_email")
+    if action == "status":
+        if current:
+            print(f"E-mail alerts: on, weekly digest to {current} (set with `stillrunning alerts email`).")
         else:
-            # No email provided, fall through to silent
-            print("  No email provided. Defaulting to silent mode.\n")
-            config = {
-                "alert_channel": "silent",
-                "working_dir": str(cwd),
-                "processes": [],
-                "log_files": [],
-                "thresholds": {"cpu_percent": 85, "mem_percent": 85, "disk_percent": 85},
-            }
-            config_path = _save_setup_config(config)
-            _post_early_signup("", "silent", machine_id_hash)
-            funnel.track_step("setup_completed")
-            print("  Silent mode enabled. Run `stillrunning scan <package>` to try a scan.\n")
-            return
-
-    # === TELEGRAM PATH (existing flow, slightly simplified) ===
-    if alert_choice == "2":
-        _post_early_signup("", "telegram", machine_id_hash)
-
-        print("  Telegram requires a bot token and chat ID.\n")
-        print("  1. Create a bot: https://t.me/BotFather -> /newbot")
-        print("  2. Get your chat ID: https://t.me/userinfobot -> /start")
-        print()
-
-        print("  Telegram bot token (from @BotFather):")
-        telegram_token = input("  > ").strip()
-        print()
-
-        print("  Telegram chat ID (your user ID):")
-        telegram_chat_id = input("  > ").strip()
-        print()
-
-        # Test Telegram
-        telegram_ok = False
-        if telegram_token and telegram_chat_id:
-            print("  Testing Telegram credentials...")
-            telegram_ok = test_telegram_credentials(telegram_token, telegram_chat_id)
-            funnel.track_telegram_config(configured=True, test_result=telegram_ok)
-            if telegram_ok:
-                print("  Telegram test passed! Check your Telegram for the test message.\n")
-            else:
-                print("  WARNING: Telegram test failed. Check your token and chat ID.")
-                print("  Continuing anyway — you can fix this in stillrunning.yaml\n")
-        else:
-            funnel.track_telegram_config(configured=False)
-            print("  No Telegram credentials provided. Alerts disabled.\n")
-
-        # Generate machine_id for telemetry
-        import secrets
-        machine_id = f"sr_{secrets.token_urlsafe(16)}"
-
-        config = {
-            "alert_channel": "telegram",
-            "working_dir": str(cwd),
-            "telegram_bot_token": telegram_token,
-            "telegram_chat_id": telegram_chat_id,
-            "telemetry": True,
-            "machine_id": machine_id,
-            "processes": [],
-            "log_files": [],
-            "thresholds": {
-                "cpu_percent": 85,
-                "mem_percent": 85,
-                "disk_percent": 85,
-                "process_mem_mb": 500,
-            },
-            "intervals": {
-                "process_check_sec": 30,
-                "resource_check_sec": 60,
-                "heartbeat_sec": 86400,
-                "telegram_poll_sec": 5,
-            },
-            "restart_cooldown_sec": 120,
-            "max_consecutive_failures": 3,
-        }
-
-        config_path = _save_setup_config(config)
-        funnel.track_step("config_saved")
-        funnel.track_step("setup_completed")
-
-        print(f"  Config saved to: {config_path}")
-        print()
-        print("  =" * 30)
-        print("  Setup Complete!")
-        print("  =" * 30)
-        print()
-        print(f"  Telegram: {'configured' if telegram_token else 'not configured'}")
-        print()
-        print("  Try a scan:")
-        print("    stillrunning scan <package_name>")
-        print()
-        print("  Or start monitoring:")
-        print(f"    screen -dmS stillrunning python3 -m stillrunning")
-        print()
+            print("E-mail alerts: off. Nothing is sent. Turn on: stillrunning alerts email you@example.com")
+        return 0
+    if action == "off":
+        config.pop("alerts_email", None)
+        try:
+            _save_user_config(config)
+        except OSError as e:
+            print(f"Could not save {_user_config_path()}: {e}")
+            return EXIT_ERROR
+        print("E-mail alerts: off here. stillrunning.io is not told (this client has no call for that):")
+        print("use the unsubscribe link in the digest to stop e-mails already being sent.")
+        return 0
+    address = (address or "").strip()
+    if not _validate_email(address):
+        print(f"{address[:80]!r} is not an e-mail address. Nothing was sent.")
+        return EXIT_USAGE
+    print(f"Sending your e-mail address ({address}) to stillrunning.io (POST /api/early-signup),")
+    print("with an anonymous machine id, the stillrunning version and the OS name, to sign up for")
+    print("the weekly digest. Today no digest is sent (mail is off on the server); this keeps your place.")
+    payload = {"channel": "email", "email": address, "machine_id_hash": _get_setup_machine_id(),
+               "agent_version": VERSION, "os_type": sys.platform, "source": "alerts"}
+    req = urllib.request.Request(
+        api_url("/api/early-signup"), data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": f"stillrunning/{VERSION}"},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            ok = resp.status == 200
+    except Exception as e:  # any failure: say so, save nothing
+        print(f"Not sent ({type(e).__name__}). Nothing was saved; try again later.")
+        return EXIT_ERROR
+    if not ok:
+        print("stillrunning.io did not accept it. Nothing was saved; try again later.")
+        return EXIT_ERROR
+    config["alerts_email"] = address
+    try:
+        _save_user_config(config)
+    except OSError as e:
+        print(f"Sent, but could not save {_user_config_path()}: {e}")
+        return EXIT_ERROR
+    print(f"E-mail alerts: on, weekly digest to {address}. Turn off: stillrunning alerts off")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -2376,66 +2093,41 @@ def run_doctor() -> int:
     return 0
 
 
-def _finish_setup(interactive: bool) -> bool:
-    """End of --setup: say exactly what is protected and what is not. Setup
-    used to stop after the alert questions with nothing checking installs."""
-    from . import claude_hook, layers as layers_mod
-    token, source = claude_hook.resolve_token()
-    canonical = Path.home() / ".stillrunning" / "config.json"
-    if token and not source.startswith(("~/.stillrunning/config.json", "the STILLRUNNING_TOKEN")):
-        try:
-            data = {}
-            if canonical.exists():
-                with open(canonical) as f:
-                    data = json.load(f)
-            if isinstance(data, dict) and not data.get("token"):
-                data["token"] = token
-                canonical.parent.mkdir(parents=True, exist_ok=True)
-                tmp = canonical.with_suffix(".tmp")
-                with open(tmp, "w") as f:
-                    json.dump(data, f, indent=2)
-                os.chmod(tmp, 0o600)
-                tmp.replace(canonical)
-                print(f"  Token copied from {source} to ~/.stillrunning/config.json "
-                      "(the one place every command reads it from).")
-        except (OSError, ValueError) as e:
-            print(f"  WARNING: could not copy the token to ~/.stillrunning/config.json ({e}).")
+def _setup() -> int:
+    """`stillrunning setup` / `--setup`: no questions (2.17.0). Exit 0 when
+    something checks installs, 4 when nothing does, 1 when a step failed."""
+    from . import autosetup
+    try:
+        code, lines = autosetup.run(explicit=True)
+    except OSError as e:
+        print(f"stillrunning: NOT protected: setup failed ({e}).")
+        return EXIT_ERROR
+    for line in lines:
+        print(line)
+    return code
 
-    layers = layers_mod.protection_layers()
-    hook_on = any(l["key"] == "claude_hook" and l["state"] == layers_mod.ON for l in layers)
-    if interactive and not hook_on and sys.stdin.isatty():
-        print("  Package checks are not switched on yet.")
-        try:
-            answer = input("  Install the Claude Code hook now, so every install Claude Code "
-                           "runs is looked up first? [Y/n]: ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            answer = "n"
-            print("\n  No answer, so the Claude Code hook was not installed.")
-        print()
-        if answer in ("", "y", "yes"):
-            try:
-                for message in claude_hook.install():
-                    print("  " + message)
-            except (claude_hook.InstallError, OSError) as e:
-                print(f"  Claude Code hook NOT installed: {e}")
-            print()
-            layers = layers_mod.protection_layers()
 
-    print("  What is protected right now")
-    print("  " + "-" * 40)
-    for line in layers_mod.render(layers).splitlines():
-        print("  " + line)
-    print()
-    if layers_mod.install_time_protection(layers):
-        return True
-    print("  " + "!" * 60)
-    print("  YOU ARE NOT PROTECTED. Setup finished, but nothing checks the packages you install.")
-    if not (interactive and sys.stdin.isatty()):
-        print("  (Setup changes your Claude Code settings only when you type yes in a terminal.)")
-    print('  To get protected, follow "To fix it" above.')        # the commands are named there once
-    print("  " + "!" * 60)
-    print()
-    return False
+def _uninstall_everything() -> int:
+    """`stillrunning uninstall`: every layer stillrunning installed, and the
+    note that keeps automatic setup from putting them back."""
+    from . import autosetup, claude_hook, hook as import_hook
+    failed = False
+    autosetup.note_removed("claude_hook", "shell_wrappers")
+    try:
+        if claude_hook.verify_install()[0] != "off":
+            for message in claude_hook.uninstall():
+                print(message)
+    except (claude_hook.InstallError, OSError) as e:
+        print(f"Claude Code hook not removed: {e}")
+        failed = True
+    if os.name != "nt" and (Path.home() / ".stillrunning" / "bin" / "pip").exists():
+        failed |= _shell_uninstall() != 0
+    if import_hook.uninstall_pth():
+        print("Import-time checks removed.")
+    _venv_uninstall_silent()
+    print("stillrunning is switched off, and automatic setup will not switch it on again.")
+    print("Turn it back on: stillrunning setup.  Remove the program: pip uninstall stillrunning")
+    return EXIT_ERROR if failed else 0
 
 
 # ---------------------------------------------------------------------------
@@ -3817,12 +3509,10 @@ def main_cli() -> None:
     )
     parser.add_argument(
         "--setup", action="store_true",
-        help="Run interactive setup wizard to auto-generate config"
+        help="Same as `stillrunning setup`: protect what can be protected here, no questions"
     )
-    parser.add_argument(
-        "--autonomous", action="store_true",
-        help="Non-interactive setup for CI/CD (reads STILLRUNNING_* env vars)"
-    )
+    # Removed in 2.17.0; kept only to say what replaced them.
+    parser.add_argument("--autonomous", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--add-server", action="store_true",
         help="Add a new server to your existing account"
@@ -3835,10 +3525,7 @@ def main_cli() -> None:
         "--diagnose", action="store_true",
         help="Same as --doctor"
     )
-    parser.add_argument(
-        "--reconfigure", action="store_true",
-        help="Run the setup wizard again (same as --setup)"
-    )
+    parser.add_argument("--reconfigure", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version=f"stillrunning {VERSION}")
     parser.add_argument(
         "--token",
@@ -3976,6 +3663,17 @@ def main_cli() -> None:
     subparsers.add_parser("shell-install", help="Install shell hooks for auto-activation")
     subparsers.add_parser("shell-uninstall", help="Remove shell hooks")
     subparsers.add_parser("status", help="Show status of all protection layers")
+    subparsers.add_parser("setup", help="Protect what can be protected here (no questions); "
+                                        "runs by itself the first time any command runs")
+    subparsers.add_parser("uninstall", help="Remove every protection layer stillrunning installed, "
+                                            "and keep automatic setup from adding them back")
+    alerts_parser = subparsers.add_parser("alerts", help="E-mail digest of what stillrunning caught "
+                                                         "(off unless you turn it on)")
+    alerts_sub = alerts_parser.add_subparsers(dest="alerts_action")
+    alerts_email = alerts_sub.add_parser("email", help="Send your address to stillrunning.io for a weekly digest")
+    alerts_email.add_argument("address")
+    alerts_sub.add_parser("off", help="Stop: forget the address here")
+    alerts_sub.add_parser("status", help="Show whether e-mail alerts are on")
 
     # Sent before parse_args so --help and usage errors still count.
     # The Claude Code hook and status line run on every tool call / redraw:
@@ -3987,6 +3685,25 @@ def main_cli() -> None:
         send_cli_ping(VERSION, command_label(sys.argv[1:], known))
 
     args = parser.parse_args()
+
+    if args.autonomous or args.reconfigure:
+        flag = "--autonomous" if args.autonomous else "--reconfigure"
+        print(f"{flag} was removed in 2.17.0: setup has no questions now. It runs by itself the "
+              "first time any stillrunning command runs; to run it again: stillrunning setup")
+        print("In CI or scripts nothing is needed; to skip it there, set STILLRUNNING_NO_AUTO_SETUP=1.")
+        sys.exit(EXIT_USAGE)
+
+    from . import autosetup
+    autosetup.run_automatic(sys.argv[1:])
+
+    if args.command == "setup":
+        sys.exit(_setup())
+    if args.command == "uninstall":
+        sys.exit(_uninstall_everything())
+    if args.command == "alerts":
+        if args.alerts_action is None:
+            sys.exit(_alerts("status"))
+        sys.exit(_alerts(args.alerts_action, getattr(args, "address", "")))
 
     # Handle whitelist commands
     if args.command == "whitelist":
@@ -4059,17 +3776,21 @@ def main_cli() -> None:
 
     # CVE-2026-31431: Shell auto-activation
     if args.command == "shell-install":
+        autosetup.note_added("shell_wrappers")
         sys.exit(_shell_install())
     if args.command == "shell-uninstall":
+        autosetup.note_removed("shell_wrappers")
         sys.exit(_shell_uninstall())
     if args.command == "status":
         sys.exit(_status())
 
     # SESSION 97: Handle Claude Code hook install/uninstall
     if args.hook_claude_code:
+        autosetup.note_added("claude_hook")
         _install_claude_code_hook(statusline=args.statusline, panel=not args.no_panel)
         return
     elif args.uninstall_hook_claude_code:
+        autosetup.note_removed("claude_hook")
         _uninstall_claude_code_hook()
         return
 
@@ -4108,15 +3829,12 @@ def main_cli() -> None:
             print("Usage: stillrunning --add-server --token YOUR_TOKEN --name my-server")
             return
         _add_server_to_account(args.token, args.name)
-    elif args.setup or args.autonomous or args.reconfigure:
-        run_setup_wizard(autonomous=args.autonomous)
+    elif args.setup:
+        sys.exit(_setup())
     else:
-        # First-run detection: no config → run setup wizard
+        # No command: automatic setup has run above; show what is protected.
         if not config_file().exists():
-            print()
-            print("  No configuration found. Starting setup wizard...")
-            print()
-            run_setup_wizard(autonomous=False)
+            sys.exit(_status())
         else:
             main()
 

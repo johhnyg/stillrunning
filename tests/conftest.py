@@ -11,6 +11,9 @@ import urllib.request
 import pytest
 
 os.environ["STILLRUNNING_DISABLE"] = "1"
+# 2.17.0: the first run of any command sets up protection in $HOME. Only
+# tests/test_auto_setup.py lets it run (in a temporary HOME).
+os.environ["STILLRUNNING_NO_AUTO_SETUP"] = "1"
 
 
 def pytest_configure(config):

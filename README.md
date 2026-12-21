@@ -31,10 +31,25 @@ Words used below:
 
 ```bash
 pip install stillrunning
-stillrunning --hook-claude-code   # check every install Claude Code runs (no account needed)
-                                  # + the /shield side panel (restart Claude Code to see it)
-stillrunning status               # each protection layer: ON / OFF / NOT VERIFIED, and why
+stillrunning                      # sets up what it can (no questions), then shows each
+                                  # protection layer: ON / OFF / NOT VERIFIED, and why
 ```
+
+There are no questions. The first time any `stillrunning` command runs (or
+when you type `stillrunning setup`), it:
+
+- installs the Claude Code hook, when Claude Code is on this machine (no
+  account needed), with the /shield side panel;
+- adds the pip/npm terminal wrappers for bash and zsh (Linux and macOS), but
+  only in a terminal or with `stillrunning setup`: a script or CI job never
+  has its shell files changed;
+- prints one line saying what is protected and how to undo it, and names the
+  coding agents it found but does **not** cover yet (Cursor, Codex, Windsurf,
+  Gemini CLI, Aider, VS Code agents). It never calls them protected.
+
+If nothing could be switched on, it says `NOT protected` and why, and
+`stillrunning setup` exits 4. To skip the automatic run (CI, images), set
+`STILLRUNNING_NO_AUTO_SETUP=1`.
 
 `stillrunning status` should now show `[ON] Claude Code hook`. Start a new
 Claude Code session. From then on, every install it runs gets one line per
@@ -49,9 +64,10 @@ package, for example:
 ✓ goes ahead. ✗ is refused. ⚠ means it could not be checked, so Claude Code
 asks you before running the command. (The advisory id above is an example.)
 
-**Undo it:** `stillrunning --uninstall-hook-claude-code` puts your Claude Code
-settings file back exactly as it was. Then `pip uninstall stillrunning` if you
-want it gone completely (see "Troubleshooting" for a clean removal). Removed in
+**Undo it:** `stillrunning uninstall` removes every layer it installed (the
+Claude Code hook puts your settings file back exactly as it was) and keeps the
+automatic setup from adding them back; `stillrunning setup` turns it on again.
+Then `pip uninstall stillrunning` if you want it gone completely (see "Troubleshooting" for a clean removal). Removed in
 the other order, the hook stays registered with protection off: Claude Code
 then shows "stillrunning: protection is off" on every tool call until you remove it.
 Also remove the hook before deleting the Python environment stillrunning is installed in, or
@@ -227,6 +243,8 @@ detail" below.
 
 | To turn off | Do this |
 |---|---|
+| Everything stillrunning installed | `stillrunning uninstall` (automatic setup then leaves it off) |
+| The automatic setup on first run | `STILLRUNNING_NO_AUTO_SETUP=1` in the environment |
 | The Claude Code hook | `stillrunning --uninstall-hook-claude-code` |
 | The terminal wrappers | `stillrunning shell-uninstall` (then open a new shell) |
 | Import-time checks | `stillrunning --uninstall-hook` |
@@ -235,7 +253,8 @@ detail" below.
 | The install-time CVE hold | `STILLRUNNING_CVE_CHECK=0` in the environment Claude Code runs in |
 | The local verdict cache | `STILLRUNNING_CACHE=0` |
 | Heartbeats (usage pings) | `STILLRUNNING_NO_TELEMETRY=1` |
-| Setup-wizard and first-scan pings | `STILLRUNNING_NO_FUNNEL=1` (or `STILLRUNNING_NO_TELEMETRY=1`) |
+| Setup and first-scan pings | `STILLRUNNING_NO_FUNNEL=1` (or `STILLRUNNING_NO_TELEMETRY=1`) |
+| E-mail alerts | `stillrunning alerts off` (they are off unless you turned them on) |
 
 ## Privacy: what leaves your machine
 
@@ -248,8 +267,17 @@ detail" below.
   paths or your token.
 - **Heartbeats** contain: command name, version, OS, an anonymous id,
   timestamp. No code or file paths. Turn off with `STILLRUNNING_NO_TELEMETRY=1`.
-- **Setup-wizard steps** (`stillrunning --setup`): which step was reached, the
-  same anonymous id as heartbeats, the version and time. Once per machine, the
+- **Setup** (automatic, or `stillrunning setup`) sends nothing of its own except
+  one step ping when its result changes: whether it ended protected, not
+  protected or failed, with the same anonymous id as heartbeats, the version and
+  time. It never sends an e-mail address. Turn off with `STILLRUNNING_NO_FUNNEL=1`.
+- **E-mail alerts** are off unless you run `stillrunning alerts email ADDRESS`.
+  That command sends the address, an anonymous machine id, the version and the
+  OS name to stillrunning.io (`/api/early-signup`), says so before sending, and
+  stores the address in `~/.stillrunning/config.json` (readable only by you).
+  Today no digest is sent (mail is off on the server). `stillrunning alerts off`
+  forgets it here; stillrunning.io is not told.
+- Once per machine, the
   first `stillrunning scan` / `scan-manifest` also sends whether that scan ran
   or could not check (its exit code), never the package name; a marker at
   `~/.stillrunning/first_scan_sent` stops it repeating. Turn off with
@@ -731,7 +759,8 @@ What it does not cover, stated plainly.
 | Variable | Purpose |
 |----------|---------|
 | `STILLRUNNING_NO_TELEMETRY=1` | Disable heartbeat |
-| `STILLRUNNING_NO_FUNNEL=1` | Disable the setup wizard's step pings and the one-time first-scan ping |
+| `STILLRUNNING_NO_FUNNEL=1` | Disable the setup step ping and the one-time first-scan ping |
+| `STILLRUNNING_NO_AUTO_SETUP=1` | Do not set up on the first run of a command (`stillrunning setup` still works) |
 | `STILLRUNNING_CVE_CHECK=0` | Turn off the Claude Code hook's install-time CVE check |
 | `BLOCKLIST_MAX_AGE_DAYS=730` | Max age for blocklist entries (default 2 years) |
 | `STILLRUNNING_TOKEN` | API token (enables import-time checks) |
@@ -762,14 +791,15 @@ Unsupported combinations say so and exit instead of failing part-way.
 ## Commands
 
 ```bash
-stillrunning --setup          # Setup wizard; exits 4 when it ends with nothing checking installs
+stillrunning setup            # Protect what can be protected here, no questions (also --setup);
+                              # runs by itself the first time any command runs
+stillrunning uninstall        # Remove every layer stillrunning installed; setup leaves them off
+stillrunning alerts email <address>   # Opt in to the e-mail digest (alerts off / alerts status)
 stillrunning --doctor         # Health check (alias: --diagnose); exits 1 when nothing checks installs
-stillrunning --reconfigure    # Run setup again
 stillrunning --version
 stillrunning status           # Protection layers: ON / OFF / NOT VERIFIED
 stillrunning shield           # Claude Code hook report card (--json for other front ends)
 stillrunning --install-hook   # Enable always-on import protection
-stillrunning --autonomous     # CI/CD mode
 stillrunning --allow <pkg>    # Allow a blocked package
 stillrunning scan <pkg>       # Look one package up (also pkg==1.2.3, or pkg@1.2.3 --npm)
 stillrunning scan-manifest <file>   # requirements*.txt, pyproject.toml, Pipfile, poetry.lock, uv.lock,
@@ -783,17 +813,18 @@ stillrunning venv-install           # keep import checks in virtualenvs (venv-un
 stillrunning remember / forget      # "don't ask again" — switched off in this version (refuses)
 ```
 
-### `--setup` exit codes
+### `stillrunning setup` exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | Setup finished and at least one layer checks installs (for example the Claude Code hook is ON). |
-| 1 | The alert settings could not be saved (for example the home directory is not writable). Nothing was saved. |
-| 2 | No answer came (piped or closed input), or 5 answers in a row were not valid (menu choice or email address). Nothing was saved. |
-| 4 | Setup finished, but **nothing checks the packages you install**: run `stillrunning --hook-claude-code` or `stillrunning shell-install`. Setup changes Claude Code settings only when you type yes in a terminal, so piped setup ends here. |
-| 130 | Cancelled with Ctrl-C during the alert questions (Ctrl-C at the hook question counts as no, so that ends with 4). |
+| 0 | At least one layer checks installs: the Claude Code hook is ON, or the pip/npm wrappers are in your bash/zsh startup files (they work in new terminals). |
+| 1 | A step failed (for example the home directory is not writable). Never reported as protected. |
+| 4 | **Nothing checks the packages you install**: Claude Code was not found and the wrappers could not be added (Windows, no bash or zsh), or you removed them with `stillrunning uninstall`. The output says which. |
 
-`--autonomous` exits 0 as before, even when nothing checks installs (it says so in its output).
+Setup asks no questions, so it behaves the same with or without a terminal,
+except that the automatic first run adds the terminal wrappers only in a
+terminal. `--autonomous` and `--reconfigure` were removed in 2.17.0; they exit
+2 and say what replaced them.
 
 ## Security Advisories
 
