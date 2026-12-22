@@ -130,6 +130,11 @@
   included.
 - A second backup never overwrites the first (`stillrunning-2.16-2.yaml`, …).
 
+### Faster on very long commands
+
+- `rm` with 2,000 names, 300 `cp` or 300 `find` in one line take about as long as before
+  the check on the hook's Python was added (that check had doubled it). No decision changed.
+
 ### More ways to swap the hook's Python ask first (rest of BUG-99, security)
 
 - `B=<venv>/bin; ln -sf x $B/python3`, `${P}3`, `"${P:-x}"`, a link to the folder made in the

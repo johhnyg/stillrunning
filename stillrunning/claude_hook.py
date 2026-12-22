@@ -426,15 +426,21 @@ def _comp_match(pattern, name):
     return fnmatch.fnmatchcase(name, pattern)
 
 
+_PATTERN_CHARS = re.compile(r"[*?\[{]")
+
+
 def _relation(pattern, target):
     """How a (possibly wildcard) path relates to a protected one:
     "equal", "ancestor" (it names a folder above it), "inside", or None."""
     if "**" in pattern:
         cut = pattern.index("**")
         return "equal" if _relation(pattern[:cut], target[:len(pattern[:cut])]) else None
-    shared = min(len(pattern), len(target))
-    if not all(_comp_match(pattern[i], target[i]) for i in range(shared)):
-        return None
+    for part, name in zip(pattern, target):     # a loop: this runs for every word of a command
+        if _PATTERN_CHARS.search(part):
+            if not _comp_match(part, name):
+                return None
+        elif part != name:
+            return None
     if len(pattern) == len(target):
         return "equal"
     return "ancestor" if len(pattern) < len(target) else "inside"
@@ -453,8 +459,18 @@ def _realpath(path, parent=False):
     else:
         real = _REALPATHS.get(path)
         if real is None:
-            real = _REALPATHS[path] = os.path.realpath(path)
+            real = _REALPATHS[path] = _resolve(path)
     return os.path.dirname(real) if parent else real
+
+
+def _resolve(path):
+    """os.path.realpath with the folder looked up once for all the names in it
+    (`rm` with 2,000 names in one folder)."""
+    folder, name = os.path.split(path)
+    if os.name == "nt" or not os.path.isabs(path) or name in ("", ".", "..") or "\0" in path \
+            or "//" in path or os.path.islink(path):
+        return os.path.realpath(path)
+    return os.path.join(_realpath(folder), name)
 
 
 def _path_kinds(word, cwds):
@@ -584,7 +600,8 @@ def _path_kinds(word, cwds):
 _INTERPRETER_NAME = re.compile(r"^python[\w.-]*$", re.I)
 _INTERPRETER_NAMES = ("python", "python3", "python3.12", "python.exe", "pythonw.exe", "pyvenv.cfg")
 _INTO_WRITERS = {"cp", "mv", "ln", "install", "rsync", "scp"}
-_INTERPRETER_CACHE = None      # (the _REALPATHS of this call, sys.executable, spots)
+# (the _REALPATHS of this call, sys.executable, spots, {path: its kinds}, folders above them)
+_INTERPRETER_CACHE = None
 
 
 def _could_be_interpreter_name(name):
@@ -638,7 +655,8 @@ def _interpreter_spots():
     spots = ([_path_comps(f) for f in dict.fromkeys(files)],
              [_path_comps(d) for d in dict.fromkeys(folders)])
     if _REALPATHS is not None:
-        _INTERPRETER_CACHE = (_REALPATHS, exe, spots)
+        above = {tuple(f[:n]) for f in spots[0] for n in range(len(f))}
+        _INTERPRETER_CACHE = (_REALPATHS, exe, spots, {}, above)
     return spots
 
 
@@ -648,15 +666,24 @@ def _interpreter_kinds(path):
     if not path:
         return set()
     files, _ = _interpreter_spots()
+    cache = _INTERPRETER_CACHE if _REALPATHS is not None else None
+    if cache and path in cache[3]:
+        return cache[3][path]
+    above = cache[4] if cache else {tuple(f[:n]) for f in files for n in range(len(f))}
     kinds = set()
-    for spelled in (path, _entry(path)):
+    for spelled in dict.fromkeys((path, _entry(path))):
         parts = _path_comps(spelled)
-        for target in files:
-            rel = _relation(parts, target)
-            if rel == "equal":
-                return {"interp"}
-            if rel == "ancestor":
-                kinds.add("ancestor")
+        if not _PATTERN_CHARS.search(spelled):      # a plain path: look it up
+            found = {"equal"} if parts in files else {"ancestor"} if tuple(parts) in above else ()
+        else:
+            found = {_relation(parts, target) for target in files}
+        if "equal" in found:
+            kinds = {"interp"}
+            break
+        if "ancestor" in found:
+            kinds.add("ancestor")
+    if cache:
+        cache[3][path] = kinds
     return kinds
 
 
