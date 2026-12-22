@@ -130,6 +130,18 @@
   included.
 - A second backup never overwrites the first (`stillrunning-2.16-2.yaml`, …).
 
+### Reinstalling, Python 3.8/3.9 and linked settings (BUG-92, BUG-93, BUG-94)
+
+- **A Claude Code hook whose Python is gone repairs itself.** After deleting the virtualenv
+  and installing stillrunning in a new one, the next stillrunning command registers the hook
+  again and says so. Only when the file is gone: a hook you removed, a deleted settings entry
+  or a changed launcher is left alone, and `STILLRUNNING_NO_AUTO_SETUP=1` switches it off.
+- **Python 3.8 and 3.9 no longer print "import-time checks are OFF" on nearly every
+  command.** Standard-library modules were taken for packages there.
+- **A `~/.stillrunning/stillrunning.yaml` that is a link is cleaned where the link points.**
+  Before, only the link was replaced and the real file kept its secrets. The notice names the
+  real file, and says so if it cannot be written.
+
 ### Polish after the QA rounds (BUG-83 to BUG-85, BUG-87 to BUG-90, BUG-55, BUG-69, BUG-81)
 
 - **An install that waits for you is never counted as "no known threat".** The status line

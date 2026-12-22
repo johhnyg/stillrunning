@@ -7367,6 +7367,25 @@ def verify_install():
     return "on", "registered in ~/.claude/settings.json; hook script found"
 
 
+def hook_files_gone():
+    """True when settings.json still runs our hook, but the Python or a script it
+    names no longer exists (its virtualenv was deleted, BUG-92). A file that is
+    there and unreadable or changed is not "gone": the person decides. Read-only."""
+    import shlex
+    try:
+        data, _ = _load_settings(_settings_path())
+        ours = [h.get("command", "") for group in data.get("hooks", {}).get("PreToolUse", [])
+                if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+                for h in group["hooks"] if isinstance(h, dict) and _is_ours(h.get("command", ""))]
+        if not ours or ours[0].strip() == "stillrunning hook":
+            return False
+        parts = shlex.split(ours[0])
+    except (InstallError, OSError, ValueError):  # lint: allowed-silent(verify_install reports these)
+        return False
+    names = parts[:1] + [p for p in parts if p.endswith(("claude_hook.py", LAUNCHER_NAME))]
+    return not all(os.path.exists(name) for name in names)
+
+
 def _script_problem(script):
     """Why a script the hook command runs cannot do its job, or None (BUG-39/40):
     missing, unreadable, or (the launcher) not the exact file install() wrote."""

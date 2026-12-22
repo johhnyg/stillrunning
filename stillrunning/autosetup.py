@@ -183,7 +183,18 @@ def _skipped(argv):
 
 def wanted(argv):
     """Should this command line run the automatic setup first?"""
-    return not _skipped(argv) and load_marker().get("outcome") != PROTECTED
+    if _skipped(argv):
+        return False
+    marker = load_marker()
+    return marker.get("outcome") != PROTECTED or _dead_hook(marker)
+
+
+def _dead_hook(marker):
+    """BUG-92: the registered hook runs a Python or script that is gone, and the
+    user did not take the hook away."""
+    removed = marker.get("removed")
+    return not (isinstance(removed, list) and "claude_hook" in removed) \
+        and claude_hook.hook_files_gone()
 
 
 def _has_terminal():
@@ -475,11 +486,17 @@ def _clean_home_config(path):
                     kept[key] = data[key]
                     removed.remove(key)
         if kept != data:
-            _write_private(path, yaml.safe_dump(kept, sort_keys=False))
+            # BUG-94: a link is followed, or the clean copy would only replace the link
+            _write_private(os.path.realpath(path), yaml.safe_dump(kept, sort_keys=False))
             done.changed = True
             done.notes += _rotate_lines(removed, data, saved, path)
+            if os.path.islink(path):
+                done.notes.append(f"  {path} is a link; the file cleaned is")
+                done.notes.append(f"  {os.path.realpath(path)}. If that folder is in git, its history "
+                                  "still has the old values.")
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        done.fail(_reason(exc), f"  Could not clean {path} ({type(exc).__name__}: {exc}). "
+        real = f" (a link to {os.path.realpath(path)})" if os.path.islink(path) else ""
+        done.fail(_reason(exc), f"  Could not clean {path}{real} ({type(exc).__name__}: {exc}). "
                                 "It may still hold secrets.")
     return done
 
@@ -638,7 +655,9 @@ def run(explicit=False):
     with _locked():
         upgrade = _migrate(explicit) + _refresh_own_files(explicit)
         marker = load_marker()
-        if not explicit and marker.get("outcome") == PROTECTED:
+        # set up before, and only the hook died: put back that, nothing else (BUG-92)
+        repair = not explicit and marker.get("outcome") == PROTECTED
+        if repair and not _dead_hook(marker):
             return 0, upgrade               # another run finished first
         removed = set() if explicit else {k for k in marker.get("removed", []) if isinstance(k, str)}
         agents = detect_agents()
@@ -660,7 +679,7 @@ def run(explicit=False):
 
         posix = os.name != "nt"
         wrappers_new = False
-        if posix and "shell_wrappers" not in removed and not _wrappers_installed():
+        if posix and not repair and "shell_wrappers" not in removed and not _wrappers_installed():
             if not _a_shell_to_hook():
                 notes.append("  pip/npm terminal wrappers were not added: no bash or zsh found")
             elif explicit or _has_terminal():
@@ -679,7 +698,9 @@ def run(explicit=False):
         wrappers = posix and _wrappers_installed()
         covered = []
         if hook_on:
-            covered.append("Claude Code (hook%s)" % (", from its next session" if claude_new else ""))
+            covered.append("Claude Code (hook%s%s)" % (
+                " repaired: the Python or script it ran was gone" if claude_new and repair else "",
+                ", from its next session" if claude_new else ""))
         if wrappers:
             # QA X1-2: this terminal is not covered yet; say how to cover it
             covered.append("pip/npm typed in new bash/zsh terminals (open one, or run: "
@@ -726,7 +747,7 @@ def run(explicit=False):
         if problems and covered:
             notes.insert(0, "  Not done: " + "; ".join(problems))
         for key, name in agents:
-            if key != "claude_code":
+            if key != "claude_code" and not repair:
                 notes.append(f"  {name}: found, NOT covered (stillrunning has no hook for it yet; "
                              "the pip/npm wrappers reach it only if its shell loads ~/.bashrc or "
                              "~/.zshrc, which is not verified)")
