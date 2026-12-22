@@ -582,9 +582,31 @@ def _entry_end(node):
     return node.end_mark.index
 
 
+def _texts(node):
+    """The (start, end) of every key and value in a YAML node: a # in there is no comment."""
+    if not isinstance(node.value, list):
+        return [(node.start_mark.index, node.end_mark.index)]
+    return [span for item in node.value for n in (item if isinstance(item, tuple) else (item,))
+            for span in _texts(n)]
+
+
+def _comment_lines(text, start, stop, nodes):
+    """The lines of text[start:stop] that are only a comment."""
+    spans, lines = [span for node in nodes for span in _texts(node)], ""
+    while start < stop:
+        end = text.find("\n", start, stop) + 1 or stop
+        line = text[start:end]
+        at = start + len(line) - len(line.lstrip())
+        if line.lstrip().startswith("#") and not any(a <= at < b for a, b in spans):
+            lines += line
+        start = end
+    return lines
+
+
 def _cut_entries(text, node, top=False):
-    """→ (the (start, end) of every entry _without_secrets leaves out, whole
-    lines each, None for one that shares a line; was that everything in this node?)"""
+    """→ (the (start, end, comment lines inside) of every entry _without_secrets
+    leaves out, whole lines each, None for one that shares a line; was that
+    everything in this node?)"""
     mapping = node.id == "mapping"
     if not isinstance(node.value, list) or not node.value:
         return [], False
@@ -611,20 +633,21 @@ def _cut_entries(text, node, top=False):
         if text[start:first].strip() != ("" if mapping else "-") or (rest and not rest.startswith("#")):
             cuts.append(None)
         else:
-            cuts.append((start, stop))
+            cuts.append((start, stop, _comment_lines(text, start, stop, entry if mapping else (item,))))
     return cuts, not left
 
 
-def _cut_by_line(text, kept):
-    """text without the lines of the entries that hold secrets, every other line
-    as it was; None when that does not give exactly the settings in kept."""
+def _cut_by_line(text, kept, comments=True):
+    """text without the lines of the entries that hold secrets; the comment lines
+    inside those entries stay in place (comments=False: they go too), and every
+    other line. None when that does not give exactly the settings in kept."""
     import yaml
     try:
         cuts, _all = _cut_entries(text, yaml.compose(text, Loader=yaml.SafeLoader), top=True)
         if None in cuts:
             return None
-        for start, stop in sorted(set(cuts), reverse=True):
-            text = text[:start] + text[stop:]
+        for start, stop, inside in sorted(set(cuts), reverse=True):
+            text = text[:start] + (inside if comments else "") + text[stop:]
         return text if (yaml.safe_load(text) or {}) == kept else None
     except (ValueError, yaml.YAMLError):  # lint: allowed-silent(the caller rewrites the file and says so)
         return None
@@ -668,9 +691,16 @@ def _clean_linked_file(path, saved, done):
     if not taken:
         return
     after = _cut_by_line(text, kept)
-    by_line = after is not None
-    if not by_line:
+    said = ["  The cleaned file's other settings and comment lines did not change;",
+            "  check its comments for old secrets yourself.",
+            "  A comment on the same line as a removed setting is only in that copy."]
+    if after is None:       # a comment left in place would become part of the text above it
+        after = _cut_by_line(text, kept, comments=False)
+        said = ["  The cleaned file's other settings did not change. Comments inside a removed block are only in that copy;",
+                "  check its comments for old secrets yourself."]
+    if after is None:
         after = yaml.safe_dump(kept, sort_keys=False)
+        said = ["  It had to be rewritten: its comments are only in that copy."]
     tmp, copies = _copy_beside(real, after.encode("utf-8")), []
     try:
         original = _save_new("original-config", before)
@@ -690,10 +720,27 @@ def _clean_linked_file(path, saved, done):
         f"{k} (also moved to {CANONICAL})" if k in moved else k for k in taken) + ".")
     done.notes.append(f"  Their values are saved, readable only by you, in {store}.")
     done.notes.append(f"  The whole file as it was is saved, readable only by you, in {original}.")
-    done.notes.append("  No other line in it changed: check its comments for old secrets yourself." if by_line else
-                      "  It had to be rewritten: its comments are only in that copy.")
+    done.notes += said
     done.notes.append("  Move what you still need to your own secret store, then delete those two files.")
     done.notes.append("  If the cleaned file is in git, its history still has the old values.")
+
+
+def _earlier_copies(notes):
+    """Notice lines for the saved copies the notes do not name yet: a run that was
+    interrupted after the swap never told anyone about its own (QA N2)."""
+    folder = claude_hook._state_dir()
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:  # lint: allowed-silent(a hint only: the link is gone and the file is clean)
+        return []
+    copies = [os.path.join(folder, name) for name in names
+              if re.fullmatch(r"(original-config|removed-secrets)-\d{4}-\d\d-\d\d(-\d+)?\.yaml", name)]
+    copies = [path for path in copies if not os.path.islink(path)       # a link is never ours
+              and not any(path in note for note in notes)]
+    if not copies:
+        return []
+    return ["  Also saved earlier, with old secrets in them (delete them once you have what you need):"] + [
+        f"    {path}" for path in copies]
 
 
 def _clean_package_config(path):
@@ -726,7 +773,9 @@ def _clean_package_config(path):
                           f"  Deleted {path} (it kept secrets in the package folder).")
         done.notes.append("  A copy without the secrets stillrunning recognises,")
         done.notes.append(f"  readable only by you: {backup}")
-        if not link:
+        if link:
+            done.notes += _earlier_copies(done.notes)
+        else:
             done.notes += _rotate_lines(removed, data, saved, "that copy")
     except _BackupFailed as exc:
         done.fail("backup", f"  Could not back up {shown} ({exc}), so it was not deleted. "

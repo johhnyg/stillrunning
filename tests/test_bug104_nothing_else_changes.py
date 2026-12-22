@@ -83,6 +83,77 @@ def test_everything_else_stays_byte_for_byte(machine, linked, monkeypatch, capsy
     assert not os.path.lexists(str(linked[1]))
 
 
+# ── QA round 3, N1: the comments inside a block that goes whole ──
+
+ONLY_COPY = "Comments inside a removed block are only in that copy"
+
+
+@pytest.mark.parametrize("before, after", [
+    ("a: 1\ndb:\n  # ask Bob\n  password: zzq-1\n  # and Ann\n  token: zzq-2  # x\nz: 2\n",
+     "a: 1\n  # ask Bob\n  # and Ann\nz: 2\n"),
+    # nested, and nothing else in the file
+    ("db:\n  # one\n  in:\n    # two\n    password: zzq-1\n", "  # one\n    # two\n"),
+    # a list, and a value over several lines
+    ("a: 1\nsecret:\n# one\n- zzq-1\n  # two\n- zzq-2\nz: 2\n", "a: 1\n# one\n  # two\nz: 2\n"),
+    ("a: 1\nsecret: {b: zzq-1,\n  # one\n  c: zzq-2}\nz: 2\n", "a: 1\n  # one\nz: 2\n"),
+    # what only looks like a comment is part of the secret
+    ("a: 1\ndb:\n  # one\n  private_key: |\n    # zzq-1\n    zzq-2\n  # two\n  password: \"zzq-3\n    # zzq-4\"\nz: 2\n",
+     "a: 1\n  # one\n  # two\nz: 2\n"),
+    ("a: 1\ndb:\n  private_key: >-\n    zzq-1\n\n    # zzq-2\n\n\n  # two\n  token: zzq-3\nz: 2\n", "a: 1\n  # two\nz: 2\n"),
+])
+@pytest.mark.parametrize("end", ["\n", "\r\n"])
+def test_comments_inside_a_removed_block_stay(machine, linked, monkeypatch, capsys, before, after, end):  # noqa: F811
+    now, said = clean(linked, monkeypatch, capsys, before.replace("\n", end).encode())
+    assert now.decode() == after.replace("\n", end)
+    assert "check its comments" in said and ONLY_COPY not in said and "rewritten" not in said
+    assert "A comment on the same line as a removed setting is only in that copy" in said
+
+
+def test_comments_that_cannot_stay_are_said(machine, linked, monkeypatch, capsys):  # noqa: F811
+    """Left in place, the comment would become a line of the text above it."""
+    before = "# top\ntext: |\n  hello\ndb:\n  # ask Bob\n  password: zzq-1\n# end\nz: 2\n"
+    now, said = clean(linked, monkeypatch, capsys, before.encode())
+    assert now.decode() == "# top\ntext: |\n  hello\n# end\nz: 2\n"
+    assert ONLY_COPY in said and "rewritten" not in said and "o other line" not in said
+    assert originals(machine)[0].read_bytes() == before.encode()
+
+
+# ── QA round 3, N2: copies an interrupted run never named ──
+
+def test_copies_from_an_interrupted_run_are_named_when_the_link_goes(machine, linked, monkeypatch, capsys):  # noqa: F811
+    real, link = linked
+    swap = os.replace
+
+    def interrupted(src, dst):
+        swap(src, dst)
+        if dst == str(real):
+            raise KeyboardInterrupt
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            autosetup._clean_linked_file(str(link), None, autosetup._Cleaned())
+    [store], [copy] = saved(machine), originals(machine)
+    code, out, err = run(monkeypatch, capsys, "setup")
+    assert code == 0 and not os.path.lexists(str(link))
+    assert str(store) in out and str(copy) in out and "zzq-" not in out + err
+    code, out, err = run(monkeypatch, capsys, "setup")
+    assert str(store) not in out
+
+
+def test_a_normal_run_names_each_copy_once(machine, linked, monkeypatch, capsys):  # noqa: F811
+    now, said = clean(linked, monkeypatch, capsys, COMMENTED)
+    assert said.count(str(saved(machine)[0])) == said.count(str(originals(machine)[0])) == 1
+    assert "saved earlier" not in said
+
+
+def test_no_copies_no_word_about_them(machine, linked, monkeypatch, capsys):  # noqa: F811
+    folder = machine.home / ".stillrunning"
+    folder.mkdir(exist_ok=True)
+    (folder / "original-config-2026-01-01.yaml").symlink_to(machine.home / "elsewhere")    # not ours
+    now, said = clean(linked, monkeypatch, capsys, b"name: x\n")
+    assert not os.path.lexists(str(linked[1])) and "saved earlier" not in said
+
+
 @pytest.mark.parametrize("before, kept", [
     ("# note\ndb: {password: zzq-1, host: h}\n", {"db": {"host": "h"}}),
     ("# note\nbots:\n- token: zzq-1\n  name: n\n", {"bots": [{"name": "n"}]}),

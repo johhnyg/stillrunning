@@ -139,10 +139,15 @@
   (0600, never overwritten): `original-config-<date>.yaml`, the whole file byte for byte, and
   `removed-secrets-<date>.yaml`, the values taken out. The notice names the real file, the
   keys taken out and both saved files.
-- **Only the entries that hold secrets leave.** Every other line stays byte for byte, comments
-  too, so a secret in a comment stays: check for those yourself. When an entry shares its line
-  with something else, the file is rewritten instead; the notice then says its comments are
-  only in the saved copy.
+- **Only the entries that hold secrets leave.** The other settings and the comment lines stay
+  byte for byte, also the comment lines inside a block that is removed whole. So a secret in a
+  comment stays: check for those yourself. Only in the saved copy, and the notice says so:
+  - a comment on the same line as a removed setting;
+  - comments inside a removed block that cannot stay there safely (they would become part of
+    the text above them);
+  - all comments, when a secret shares its line with something else: the file is then rewritten.
+- If a run is interrupted before it can say where the copies are, the next one that deletes the
+  link names them.
 - The file keeps its mode and owner. If they cannot be kept, or the file is read-only, it is
   left alone. The Claude Code hook no longer changes the mode of a config that is a link.
 - If the real file cannot be cleaned, or the values cannot be saved, nothing is taken out, the
