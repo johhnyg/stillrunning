@@ -6854,8 +6854,14 @@ def _old_config_notice_due():
         no_auto = os.environ.get("STILLRUNNING_NO_AUTO_SETUP", "").strip().lower() in (
             "1", "true", "yes")
         open_to_others = os.name != "nt" and bool(mode & 0o077)
-        why = ""
-        if open_to_others and not no_auto:
+        why, what = "", "delete it"
+        if os.path.islink(path):
+            # BUG-104: the user's own file: its mode is theirs, and 0444 means hands off
+            if not open_to_others and not no_auto:
+                return
+            why = f" It is a link to {os.path.realpath(path)}, so its mode was not changed."
+            what = "delete the link"
+        elif open_to_others and not no_auto:
             try:
                 os.chmod(path, 0o600)
                 _NOTICE.append(
@@ -6877,7 +6883,7 @@ def _old_config_notice_due():
         _NOTICE.append(
             f"{SHIELD} stillrunning: {path} (mode {mode:04o}) still holds secrets stillrunning "
             f"2.16 kept there.{why}{changed} Run `stillrunning setup` to move them out and "
-            "delete it. (Shown once a day.)")
+            f"{what}. (Shown once a day.)")
         try:
             _atomic_write(stamp, time.strftime("%Y-%m-%dT%H:%M:%S") + "\n")
         except Exception:  # lint: allowed-silent(shown again on the next call)

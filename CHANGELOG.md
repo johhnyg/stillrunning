@@ -135,13 +135,19 @@
 - **When `stillrunning.yaml` in the package folder is a link, the file it leads to is
   cleaned, then the link is deleted.** Before, only the link was deleted: the real file kept
   the tokens while the notice said they were gone and `setup` exited 0.
-- **Nothing is lost.** Every value taken out is saved first in a new file,
-  `~/.stillrunning/removed-secrets-<date>.yaml` (0600, never overwritten). The notice names
-  the real file, the keys taken out and where they are saved.
+- **Nothing is lost.** Before the file changes, two new files are saved in `~/.stillrunning/`
+  (0600, never overwritten): `original-config-<date>.yaml`, the whole file byte for byte, and
+  `removed-secrets-<date>.yaml`, the values taken out. The notice names the real file, the
+  keys taken out and both saved files.
+- **Only the entries that hold secrets leave.** Every other line stays byte for byte, comments
+  too, so a secret in a comment stays: check for those yourself. When an entry shares its line
+  with something else, the file is rewritten instead; the notice then says its comments are
+  only in the saved copy.
+- The file keeps its mode and owner. If they cannot be kept, or the file is read-only, it is
+  left alone. The Claude Code hook no longer changes the mode of a config that is a link.
 - If the real file cannot be cleaned, or the values cannot be saved, nothing is taken out, the
   link stays, and `setup` says "not finished" and exits 1. It is tried again next time.
-- The cleaned file loses its YAML comments and becomes readable only by you (0600). A file
-  with no secrets in it is not changed.
+- A file with no secrets in it is not changed.
 - **Known limit:** a hard link (the same file under a second name) is not recognised. The
   package folder's name for it is deleted, and the file keeps its secrets under the other.
 

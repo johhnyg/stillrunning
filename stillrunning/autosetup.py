@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -530,13 +531,20 @@ _SAVED_HEADER = ("# Values stillrunning took out of %s\n"
 
 
 def _save_removed(taken, source):
-    """Every value about to leave a file of the user's, in a new 0600 file in
-    ~/.stillrunning, read back. Never one that exists. → its path."""
+    """Every value about to leave a file of the user's, in a file of ours. → its path."""
     import yaml
+    text = _SAVED_HEADER % ascii(source) + yaml.safe_dump(taken, sort_keys=False)
+    if yaml.safe_load(text) != taken:
+        raise ValueError("the saved values read back different")
+    return _save_new("removed-secrets", text.encode("utf-8"))
+
+
+def _save_new(name, data):
+    """data (bytes) in a new 0600 file ~/.stillrunning/<name>-<date>.yaml, read
+    back. Never one that exists. → its path."""
     folder = claude_hook._state_dir()
     _make_folder(folder)
-    base = os.path.join(folder, time.strftime("removed-secrets-%Y-%m-%d"))
-    text = _SAVED_HEADER % ascii(source) + yaml.safe_dump(taken, sort_keys=False)
+    base = os.path.join(folder, name + time.strftime("-%Y-%m-%d"))
     number = 1
     while True:
         path = f"{base}.yaml" if number == 1 else f"{base}-{number}.yaml"
@@ -546,13 +554,14 @@ def _save_removed(taken, source):
         except FileExistsError:
             number += 1
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        if _read_yaml(path) != taken:
-            raise ValueError("the saved values read back different")
-    except (OSError, ValueError, yaml.YAMLError):
+        with open(path, "rb") as handle:
+            if handle.read() != data:
+                raise ValueError(f"{path} reads back different")
+    except BaseException:
         _discard(path)
         raise
     return path
@@ -565,21 +574,114 @@ def _discard(path):
         pass
 
 
+def _entry_end(node):
+    """Where the text of a YAML node ends, without the comments after it."""
+    if getattr(node, "flow_style", None) is False:      # a block of lines: where its last entry ends
+        inner = [n for item in node.value for n in (item if isinstance(item, tuple) else (item,))]
+        return max(map(_entry_end, inner), default=node.end_mark.index)
+    return node.end_mark.index
+
+
+def _cut_entries(text, node, top=False):
+    """→ (the (start, end) of every entry _without_secrets leaves out, whole
+    lines each, None for one that shares a line; was that everything in this node?)"""
+    mapping = node.id == "mapping"
+    if not isinstance(node.value, list) or not node.value:
+        return [], False
+    cuts, left = [], 0
+    for entry in node.value:
+        key, item = entry if mapping else (None, entry)
+        out = isinstance(item.value, str) and _secret_value(item.value)
+        if mapping:
+            out = (out or key.value in _DROPPED_KEYS or _secret_name(key.value)
+                   or (top and key.value == "alert_channel" and item.value == "telegram"))
+        if not out:
+            inner, out = _cut_entries(text, item)
+        if not out:
+            left += 1
+            cuts += inner
+            continue
+        first = (key or item).start_mark.index
+        start = text.rfind("\n", 0, first) + 1
+        end = max(_entry_end(item), _entry_end(key) if key else 0)
+        end = len(text[:end].rstrip())
+        stop = text.find("\n", end) + 1 or len(text)
+        rest = text[end:stop].strip()
+        # another entry on the same line, before or after it
+        if text[start:first].strip() != ("" if mapping else "-") or (rest and not rest.startswith("#")):
+            cuts.append(None)
+        else:
+            cuts.append((start, stop))
+    return cuts, not left
+
+
+def _cut_by_line(text, kept):
+    """text without the lines of the entries that hold secrets, every other line
+    as it was; None when that does not give exactly the settings in kept."""
+    import yaml
+    try:
+        cuts, _all = _cut_entries(text, yaml.compose(text, Loader=yaml.SafeLoader), top=True)
+        if None in cuts:
+            return None
+        for start, stop in sorted(set(cuts), reverse=True):
+            text = text[:start] + text[stop:]
+        return text if (yaml.safe_load(text) or {}) == kept else None
+    except (ValueError, yaml.YAMLError):  # lint: allowed-silent(the caller rewrites the file and says so)
+        return None
+
+
+def _copy_beside(path, data):
+    """data (bytes) in a temp file beside path, with path's mode and owner:
+    ready to take its place. → the temp file."""
+    was = os.stat(path)
+    # by its mode too: with sudo every file is writable
+    if not was.st_mode & stat.S_IWUSR or not os.access(path, os.W_OK):
+        raise PermissionError(13, "it is read-only")
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if hasattr(os, "chown"):        # with sudo, the file stays its owner's
+            os.chown(tmp, was.st_uid, was.st_gid)
+        os.chmod(tmp, stat.S_IMODE(was.st_mode))
+    except BaseException:
+        _discard(tmp)
+        raise
+    return tmp
+
+
 def _clean_linked_file(path, saved, done):
-    """The package folder's config is a link: take the secrets out of the
-    user's own file it leads to, after saving them (BUG-104)."""
+    """The package folder's config is a link: take the secrets out of the user's
+    own file it leads to, and nothing else, after saving the values and the whole
+    file as it was (BUG-104)."""
     import yaml
     real = os.path.realpath(path)
+    with open(real, "rb") as handle:
+        before = handle.read()
+    text = before.decode("utf-8")
+    data = yaml.safe_load(text)
+    data = data if isinstance(data, dict) else {}
     taken = {}
-    data = _read_yaml(real)
     kept = _without_secrets(data, "", [], taken)
     if not taken:
         return
-    store = _save_removed(taken, real)
+    after = _cut_by_line(text, kept)
+    by_line = after is not None
+    if not by_line:
+        after = yaml.safe_dump(kept, sort_keys=False)
+    tmp, copies = _copy_beside(real, after.encode("utf-8")), []
     try:
-        _write_private(real, yaml.safe_dump(kept, sort_keys=False))
+        original = _save_new("original-config", before)
+        copies.append(original)
+        store = _save_removed(taken, real)
+        copies.append(store)
+        os.replace(tmp, real)
     except BaseException:
-        _discard(store)         # the values are still where they were
+        if os.path.lexists(tmp):    # not swapped (Ctrl-C can come just after): the values are where they were
+            for each in copies + [tmp]:
+                _discard(each)
         raise
     done.changed, done.where = True, real
     moved = [k for k in _TOKEN_KEYS if saved and str(data.get(k) or "").strip() == saved]
@@ -587,7 +689,10 @@ def _clean_linked_file(path, saved, done):
     done.notes.append("  Taken out of that file: " + ", ".join(
         f"{k} (also moved to {CANONICAL})" if k in moved else k for k in taken) + ".")
     done.notes.append(f"  Their values are saved, readable only by you, in {store}.")
-    done.notes.append("  Move what you still need to your own secret store, then delete that file.")
+    done.notes.append(f"  The whole file as it was is saved, readable only by you, in {original}.")
+    done.notes.append("  No other line in it changed: check its comments for old secrets yourself." if by_line else
+                      "  It had to be rewritten: its comments are only in that copy.")
+    done.notes.append("  Move what you still need to your own secret store, then delete those two files.")
     done.notes.append("  If the cleaned file is in git, its history still has the old values.")
 
 
