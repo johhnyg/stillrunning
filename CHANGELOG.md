@@ -170,7 +170,8 @@
   an e-mail address. Sections emptied by the clean-up and `alert_channel: telegram` are not
   kept. The README says which secrets the clean-up cannot recognise (BUG-67).
 - An unedited `# Added by stillrunning v2.5.0` block in `sitecustomize.py` is rewritten to
-  the current one, which says how to remove it.
+  the current one, which says how to remove it. The rest of the file keeps every byte, its
+  mode and its owner, and no other file in that folder is touched (BUG-100).
 - Showing another notice no longer marks the "registered by an older version" notice as shown.
 
 ### Look-alikes and names the registry does not have need a person (BUG-51, BUG-3, BREAKING, 2026-12-13)

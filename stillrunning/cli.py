@@ -15,8 +15,10 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -1026,31 +1028,49 @@ except ImportError:
 
 
 def _old_sitecustomize():
-    """→ (path, text) of a sitecustomize.py that still holds the block 2.5.0 to
-    2.16 wrote, unedited; None otherwise. Read-only."""
+    """→ (path, its new bytes) of a sitecustomize.py that still holds the block
+    2.5.0 to 2.16 wrote, unedited; None otherwise. Read-only. Bytes, so that the
+    user's own lines keep their line endings (BUG-100)."""
     try:
         path = _get_user_site_packages() / "sitecustomize.py"
         if path.is_symlink() or not path.is_file():
             return None
-        text = path.read_text(encoding="utf-8")
+        data = path.read_bytes()
     except (OSError, ValueError):  # lint: allowed-silent(cannot be read → left as it is)
         return None
-    return (path, text) if text.count(_SITECUSTOMIZE_OLD_BLOCK) == 1 else None
+    blocks = [(_SITECUSTOMIZE_OLD_BLOCK.replace("\n", end).encode(), _SITECUSTOMIZE_BLOCK.replace("\n", end).encode())
+              for end in ("\n", "\r\n")]            # Windows wrote it with \r\n
+    if sum(data.count(old) for old, _ in blocks) != 1:
+        return None
+    for old, new in blocks:
+        data = data.replace(old, new)
+    return path, data
 
 
 def _refresh_sitecustomize() -> list:
     """After an upgrade: our old block becomes the current one, which says how to
-    remove it. Everything else in the file stays. → lines to show."""
+    remove it. Everything else in the file stays, its mode and owner too.
+    → lines to show."""
     old = _old_sitecustomize()
     if not old:
         return []
-    path, text = old
+    path, data = old
+    tmp = None
     try:
-        tmp_path = path.with_suffix(".tmp")
-        tmp_path.write_text(text.replace(_SITECUSTOMIZE_OLD_BLOCK, _SITECUSTOMIZE_BLOCK),
-                            encoding="utf-8")
-        tmp_path.replace(path)
+        was = os.stat(path)
+        fd, tmp = tempfile.mkstemp(prefix=".sitecustomize-", suffix=".tmp", dir=str(path.parent))
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        if hasattr(os, "chown"):        # with sudo: a 0600 file must stay readable by its owner
+            os.chown(tmp, was.st_uid, was.st_gid)
+        os.chmod(tmp, stat.S_IMODE(was.st_mode))
+        os.replace(tmp, path)
     except OSError:  # lint: allowed-silent(the old block does the same job; tried again next time)
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:  # lint: allowed-silent(already gone, or the folder is read-only)
+                pass
         return []
     return ["stillrunning: updated its own block in", f"  {path} (nothing else in it changed)."]
 
