@@ -27,7 +27,7 @@
   `stillrunning-scan` and `stillrunning-intercept` are gone, and nothing reads
   `TELEGRAM_*` from `.env` files. `stillrunning-intercept` itself stays (it is an install
   check, not a monitor) and now reads the token the same way every command does.
-- **Upgrade, once, on the first 2.17 run** (skipped with `STILLRUNNING_NO_AUTO_SETUP=1`):
+- **Upgrade, on the first 2.17 run in each virtualenv** (skipped with `STILLRUNNING_NO_AUTO_SETUP=1`):
   `telegram_bot_token`, `telegram_chat_id` and `email` are taken out of
   `~/.stillrunning/stillrunning.yaml`. A token in the package folder's `stillrunning.yaml`
   is copied to `~/.stillrunning/config.json` (0600) and read back, the file is copied to
@@ -117,6 +117,62 @@
   and only over a launcher stillrunning itself once wrote. With
   `STILLRUNNING_NO_AUTO_SETUP=1`, or if you only use Claude Code and run no stillrunning
   command, it stays; run `stillrunning --hook-claude-code` then.
+
+### Old secrets are cleaned per file, not once per home folder (BUG-91, security)
+
+- **Every old config file is cleaned, whenever it turns up.** The clean-up ran once and then
+  marked the whole home folder as done, so a second virtualenv, a first try that failed, or a
+  downgrade and second upgrade kept their bot token, API token and keys. Now the files
+  decide: any command (and `stillrunning setup`) cleans what still holds a secret.
+- **`stillrunning setup` does not say "protected" and exits 1 while a secret remains.** It
+  names the file and the reason. A clean-up that fails is explained once, not on every
+  command; `status` and `--doctor` keep naming the file, `~/.stillrunning/stillrunning.yaml`
+  included.
+- A second backup never overwrites the first (`stillrunning-2.16-2.yaml`, …).
+
+### Faster on very long commands
+
+- `rm` with 2,000 names, 300 `cp` or 300 `find` in one line take about as long as before
+  the check on the hook's Python was added (that check had doubled it). No decision changed.
+
+### More ways to swap the hook's Python ask first (rest of BUG-99, security)
+
+- `B=<venv>/bin; ln -sf x $B/python3`, `${P}3`, `"${P:-x}"`, a link to the folder made in the
+  same command, `bash -c '… $0' <python>`, and `cd $V/bin && python3 -c "os.remove('python3')"`
+  passed without a question.
+- `tar -x -C /usr/local bin/python3` (or `bin`) asks too. Archives unpacked there without
+  naming Python, such as Go or Node, do not.
+
+### Reinstalling, Python 3.8/3.9 and linked settings (BUG-92, BUG-93, BUG-94)
+
+- **A Claude Code hook whose Python is gone repairs itself.** After deleting the virtualenv
+  and installing stillrunning in a new one, the next stillrunning command registers the hook
+  again and says so. Only when the file is gone: a hook you removed, a deleted settings entry
+  or a changed launcher is left alone, and `STILLRUNNING_NO_AUTO_SETUP=1` switches it off.
+- **Python 3.8 and 3.9 no longer print "import-time checks are OFF" on nearly every
+  command.** Standard-library modules were taken for packages there.
+- **A `~/.stillrunning/stillrunning.yaml` that is a link is cleaned where the link points.**
+  Before, only the link was replaced and the real file kept its secrets. The notice names the
+  real file, and says so if it cannot be written.
+
+### Polish after the QA rounds (BUG-83 to BUG-85, BUG-87 to BUG-90, BUG-55, BUG-69, BUG-81)
+
+- **An install that waits for you is never counted as "no known threat".** The status line
+  counts each package once, with its worst state: "1 held for approval" when a check found
+  something (a known vulnerability, a look-alike, a name not on the registry, a change to
+  stillrunning itself), "1 couldn't check" when a check did not run. `shield` and the
+  decision log have one entry per held package, with the evidence of both checks.
+- **The question says "could not verify this command" only when a check did not run.**
+  Otherwise it opens with "stillrunning is holding this install for your approval".
+- `status` gives the Claude Code advice only when Claude Code is on the machine. "Partly
+  protected" is three short lines: what is on, what is not and why, and the next step.
+- The upgrade notice says a token move once and no longer tells you to rotate a chat id or
+  an e-mail address. Sections emptied by the clean-up and `alert_channel: telegram` are not
+  kept. The README says which secrets the clean-up cannot recognise (BUG-67).
+- An unedited `# Added by stillrunning v2.5.0` block in `sitecustomize.py` is rewritten to
+  the current one, which says how to remove it. The rest of the file keeps every byte, its
+  mode and its owner, and no other file in that folder is touched (BUG-100).
+- Showing another notice no longer marks the "registered by an older version" notice as shown.
 
 ### Look-alikes and names the registry does not have need a person (BUG-51, BUG-3, BREAKING, 2026-12-13)
 

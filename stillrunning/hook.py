@@ -456,6 +456,53 @@ def _remember_checked(dist: str, status: str) -> None:
 
 # ─── Import Hook ─────────────────────────────────────────────────────────────
 
+# BUG-93: sys.stdlib_module_names came with Python 3.10. On 3.8 and 3.9 these are
+# the names of the same kinds of module, read from CPython 3.8.20 and 3.9.25 (built
+# in, pure Python and extension modules, without the test ones) plus the
+# Windows and macOS ones 3.12 lists. Nothing named here is ever checked, so a
+# name only one of the two versions has is kept to that version.
+_STDLIB_3_8_AND_3_9 = frozenset("""
+    __future__ _abc _ast _asyncio _bisect _blake2 _bootlocale _bz2 _codecs _codecs_cn _codecs_hk
+    _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw _collections _collections_abc _compat_pickle
+    _compression _contextvars _crypt _csv _ctypes _curses _curses_panel _datetime _dbm _decimal
+    _elementtree _frozen_importlib _frozen_importlib_external _functools _gdbm _hashlib _heapq _imp
+    _io _json _locale _lsprof _lzma _markupbase _md5 _msi _multibytecodec _multiprocessing _opcode
+    _operator _osx_support _overlapped _pickle _posixshmem _posixsubprocess _py_abc _pydecimal _pyio
+    _queue _random _scproxy _sha1 _sha256 _sha3 _sha512 _signal _sitebuiltins _socket _sqlite3 _sre
+    _ssl _stat _statistics _string _strptime _struct _symtable _thread _threading_local _tkinter
+    _tracemalloc _uuid _warnings _weakref _weakrefset _winapi abc aifc antigravity argparse array ast
+    asynchat asyncio asyncore atexit audioop base64 bdb binascii binhex bisect builtins bz2 cProfile
+    calendar cgi cgitb chunk cmath cmd code codecs codeop collections colorsys compileall concurrent
+    configparser contextlib contextvars copy copyreg crypt csv ctypes curses dataclasses datetime dbm
+    decimal difflib dis distutils doctest email encodings ensurepip enum errno faulthandler fcntl
+    filecmp fileinput fnmatch formatter fractions ftplib functools gc genericpath getopt getpass
+    gettext glob grp gzip hashlib heapq hmac html http idlelib imaplib imghdr imp importlib inspect io
+    ipaddress itertools json keyword lib2to3 linecache locale logging lzma mailbox mailcap marshal math
+    mimetypes mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt ntpath nturl2path
+    numbers opcode operator optparse os ossaudiodev parser pathlib pdb pickle pickletools pipes pkgutil
+    platform plistlib poplib posix posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc
+    pydoc_data pyexpat queue quopri random re readline reprlib resource rlcompleter runpy sched secrets
+    select selectors shelve shlex shutil signal site smtpd smtplib sndhdr socket socketserver spwd
+    sqlite3 sre_compile sre_constants sre_parse ssl stat statistics string stringprep struct subprocess
+    sunau symbol symtable sys sysconfig syslog tabnanny tarfile telnetlib tempfile termios textwrap this
+    threading time timeit tkinter token tokenize trace traceback tracemalloc tty turtle turtledemo types
+    typing unicodedata unittest urllib uu uuid venv warnings wave weakref webbrowser winreg winsound
+    wsgiref xdrlib xml xmlrpc zipapp zipfile zipimport zlib
+""".split())
+_STDLIB_3_8 = _STDLIB_3_8_AND_3_9 | {"_dummy_thread", "dummy_threading"}
+_STDLIB_3_9 = _STDLIB_3_8_AND_3_9 | {"_aix_support", "_bootsubprocess", "_peg_parser", "_zoneinfo",
+                                     "graphlib", "zoneinfo"}
+
+
+def _stdlib_before_3_10(version):
+    return _STDLIB_3_8 if tuple(version[:2]) < (3, 9) else _STDLIB_3_9
+
+
+def _stdlib_modules():
+    names = getattr(sys, "stdlib_module_names", None)
+    return names if names is not None else _stdlib_before_3_10(sys.version_info)
+
+
 class StillRunningFinder(importlib.abc.MetaPathFinder):
     """
     Meta path finder that intercepts imports for security scanning.
@@ -489,7 +536,7 @@ class StillRunningFinder(importlib.abc.MetaPathFinder):
             return None
 
         # Skip standard library
-        if top_level in sys.stdlib_module_names if hasattr(sys, 'stdlib_module_names') else False:
+        if top_level in _stdlib_modules():
             return None
 
         # Skip if already in sys.modules (already imported)

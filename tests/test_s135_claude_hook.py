@@ -758,7 +758,9 @@ def _sample_day(hook):
         hook(event(command))
 
 
-def test_shield_report_fits_80_columns_without_colour(hook, home):
+def test_shield_report_fits_80_columns_without_colour(hook, home, monkeypatch):
+    # offline, every install is held now (BUG-83): answer the vulnerability check here
+    monkeypatch.setattr(ch, "cve_lookup", lambda pkg: {"status": "none"})
     _sample_day(hook)
     ch.install()
     data = shield.collect()

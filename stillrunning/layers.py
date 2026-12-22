@@ -120,8 +120,9 @@ def render(layers):
         lines.append("Not protected in THIS terminal yet: the pip/npm wrappers are installed")
         lines.append("and check installs in new terminals. Open a new terminal, or run:")
         lines.append("  source ~/.stillrunning/activate.sh")
+        from .autosetup import detect_agents
         if any(layer["key"] == "claude_hook" and layer["state"] != ON and layer["next"]
-               for layer in layers):
+               for layer in layers) and any(key == "claude_code" for key, _ in detect_agents()):
             lines.append('For Claude Code: run the "next step" shown above for its hook.')
     else:
         lines.append("NOT PROTECTED YET: no layer that checks installs is ON, so nothing is "

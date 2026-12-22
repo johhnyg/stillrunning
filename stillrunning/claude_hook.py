@@ -426,15 +426,21 @@ def _comp_match(pattern, name):
     return fnmatch.fnmatchcase(name, pattern)
 
 
+_PATTERN_CHARS = re.compile(r"[*?\[{]")
+
+
 def _relation(pattern, target):
     """How a (possibly wildcard) path relates to a protected one:
     "equal", "ancestor" (it names a folder above it), "inside", or None."""
     if "**" in pattern:
         cut = pattern.index("**")
         return "equal" if _relation(pattern[:cut], target[:len(pattern[:cut])]) else None
-    shared = min(len(pattern), len(target))
-    if not all(_comp_match(pattern[i], target[i]) for i in range(shared)):
-        return None
+    for part, name in zip(pattern, target):     # a loop: this runs for every word of a command
+        if _PATTERN_CHARS.search(part):
+            if not _comp_match(part, name):
+                return None
+        elif part != name:
+            return None
     if len(pattern) == len(target):
         return "equal"
     return "ancestor" if len(pattern) < len(target) else "inside"
@@ -453,8 +459,18 @@ def _realpath(path, parent=False):
     else:
         real = _REALPATHS.get(path)
         if real is None:
-            real = _REALPATHS[path] = os.path.realpath(path)
+            real = _REALPATHS[path] = _resolve(path)
     return os.path.dirname(real) if parent else real
+
+
+def _resolve(path):
+    """os.path.realpath with the folder looked up once for all the names in it
+    (`rm` with 2,000 names in one folder)."""
+    folder, name = os.path.split(path)
+    if os.name == "nt" or not os.path.isabs(path) or name in ("", ".", "..") or "\0" in path \
+            or "//" in path or os.path.islink(path):
+        return os.path.realpath(path)
+    return os.path.join(_realpath(folder), name)
 
 
 def _path_kinds(word, cwds):
@@ -584,7 +600,8 @@ def _path_kinds(word, cwds):
 _INTERPRETER_NAME = re.compile(r"^python[\w.-]*$", re.I)
 _INTERPRETER_NAMES = ("python", "python3", "python3.12", "python.exe", "pythonw.exe", "pyvenv.cfg")
 _INTO_WRITERS = {"cp", "mv", "ln", "install", "rsync", "scp"}
-_INTERPRETER_CACHE = None      # (the _REALPATHS of this call, sys.executable, spots)
+# (the _REALPATHS of this call, sys.executable, spots, {path: its kinds}, folders above them)
+_INTERPRETER_CACHE = None
 
 
 def _could_be_interpreter_name(name):
@@ -638,7 +655,8 @@ def _interpreter_spots():
     spots = ([_path_comps(f) for f in dict.fromkeys(files)],
              [_path_comps(d) for d in dict.fromkeys(folders)])
     if _REALPATHS is not None:
-        _INTERPRETER_CACHE = (_REALPATHS, exe, spots)
+        above = {tuple(f[:n]) for f in spots[0] for n in range(len(f))}
+        _INTERPRETER_CACHE = (_REALPATHS, exe, spots, {}, above)
     return spots
 
 
@@ -648,15 +666,24 @@ def _interpreter_kinds(path):
     if not path:
         return set()
     files, _ = _interpreter_spots()
+    cache = _INTERPRETER_CACHE if _REALPATHS is not None else None
+    if cache and path in cache[3]:
+        return cache[3][path]
+    above = cache[4] if cache else {tuple(f[:n]) for f in files for n in range(len(f))}
     kinds = set()
-    for spelled in (path, _entry(path)):
+    for spelled in dict.fromkeys((path, _entry(path))):
         parts = _path_comps(spelled)
-        for target in files:
-            rel = _relation(parts, target)
-            if rel == "equal":
-                return {"interp"}
-            if rel == "ancestor":
-                kinds.add("ancestor")
+        if not _PATTERN_CHARS.search(spelled):      # a plain path: look it up
+            found = {"equal"} if parts in files else {"ancestor"} if tuple(parts) in above else ()
+        else:
+            found = {_relation(parts, target) for target in files}
+        if "equal" in found:
+            kinds = {"interp"}
+            break
+        if "ancestor" in found:
+            kinds.add("ancestor")
+    if cache:
+        cache[3][path] = kinds
     return kinds
 
 
@@ -668,35 +695,112 @@ def _interpreter_text(text):
     return bool(re.search(r"(?:^|[/\\])pyvenv\.cfg$", text, re.I))
 
 
-def _is_interpreter_folder(dest, cwds):
+def _is_interpreter_folder(dest, cwds, seen):
     """Is `dest` a folder holding the interpreter (or its venv folder)?"""
     if "$" in dest or "`" in dest:
         return bool(re.search(r"[/\\](?:bin|Scripts)[/\\]?$", dest, re.I))
     dest = os.path.expanduser(dest)
     spots = [dest] if os.path.isabs(dest) else [
-        os.path.join(c, dest) for c in cwds if c != _UNKNOWN_CWD]
+        os.path.join(c, dest) for c in list(cwds) + seen.here if c != _UNKNOWN_CWD]
     _, folders = _interpreter_spots()
-    return any(_relation(_path_comps(_realpath(os.path.normpath(s))), f) == "equal"
-               for s in spots for f in folders)
+    return any(_relation(_path_comps(_realpath(s)), f) == "equal"
+               for s in seen.through_links([os.path.normpath(s) for s in spots]) for f in folders)
 
 
-_VAR_WORD = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+_ONE_VAR = re.compile(r"\$(?:\{(\w+|[@*])\}|(\w+|[@*]))")
+# `$B`, `${B}`, `${B:-x}`: (name, operator, its word, name)
+_VAR_USE = re.compile(r"\$(?:\{(\w+|[@*])(?::?([-=?+])([^{}]*))?\}|(\w+|[@*]))")
 _NAME_REPLACERS = {"rm", "unlink", "rmdir", "mv", "ln"}     # act on a link itself, not on what it leads to
 
 
 class _InterpreterNames:
     """What one command line has called the hook's interpreter so far (BUG-98,
     BUG-99): variables set to it, links made to it, and the folder of a
-    `cd $V/bin`. Naming it asks nothing; writing through one of the names does."""
+    `cd $V/bin`. Naming it asks nothing; writing through one of the names does.
+    Also the values of the variables it sets, the links it makes to a folder
+    above the interpreter, and where `cd $B` leads when B is one of them."""
 
-    def __init__(self, held=None, links=None, folder=None):
+    def __init__(self, held=None, links=None, folder=None, values=None, folders=None, here=()):
         self.held = set() if held is None else held
         self.links = set() if links is None else links
         self.folder = folder
+        self.values = {} if values is None else values          # name → its last few values
+        self.folders = {} if folders is None else folders       # link → the folder it leads to
+        self.here = list(here)
 
     def inner(self):
         """For a command inside this one (`eval "…"`): its own `cd` stays there."""
-        return _InterpreterNames(self.held, self.links, self.folder)
+        return _InterpreterNames(self.held, self.links, self.folder, self.values, self.folders, self.here)
+
+    def nested(self, given, cwds):
+        """For `bash -c '…' A B`: there $0 is A, $1 is B and "$@" is B. What that
+        shell sets stays in it."""
+        def own(name):              # not the numbers of the shell around it
+            return not (name.isdigit() or name in "@*")
+        new = _InterpreterNames({n for n in self.held if own(n)}, self.links, self.folder,
+                                {n: list(v) for n, v in self.values.items() if own(n)},
+                                self.folders, self.here)
+        for at, word in enumerate(given):
+            new.set(str(at), word, cwds)
+            if at and str(at) in new.held:
+                new.held.update("@*")
+        return new
+
+    def set(self, name, value, cwds):
+        for text in [value] + [v[0] for v in self.variants([value])]:
+            if self.names(text, cwds):
+                self.held.add(name)
+            if "$" not in text and "`" not in text and len(text) <= 4096:
+                self.values[name] = (self.values.get(name, []) + [text])[-4:]
+
+    def variants(self, words):
+        """`words` with the variables this command line has set filled in, once
+        for each value they may have (at most 4); [] when that changes nothing."""
+        if not any("$" in w for w in words) or not (self.values or any("${" in w for w in words)):
+            return []
+        out = []
+        for turn in range(4):
+            more = False
+
+            def fill(match):
+                nonlocal more
+                name, use, other = match.group(1) or match.group(4), match.group(2), match.group(3)
+                known = self.values.get(name)
+                if use == "+" and known:
+                    return other
+                if known:
+                    more = more or turn + 1 < len(known)
+                    return known[min(turn, len(known) - 1)]
+                return other if use in ("-", "=") else match.group(0)
+
+            filled = [_VAR_USE.sub(fill, w) if "$" in w else w for w in words]
+            if filled != words and filled not in out:
+                out.append(filled)
+            if not more:
+                break
+        return out
+
+    def through_links(self, spots):
+        """`spots`, and where each leads through a link this command line made."""
+        found = list(spots)
+        for link, folder in self.folders.items():
+            found += [folder + spot[len(link):] for spot in spots
+                      if spot == link or spot.startswith(link + os.sep)]
+        return found
+
+    def made_link(self, sources, dest, cwds):
+        """`ln -s <venv>/bin d`: `d/python3` is the interpreter from here on.
+        (Not a link to the file itself: `rm` or `mv` of that link leaves it alone.)"""
+        inside = dest.endswith("/") or os.path.basename(dest) in (".", "..")    # surely a folder
+        for source in sources:
+            for real in self.spots(source, cwds):
+                if "$" in real or "`" in real or \
+                        _interpreter_kinds(real) | _interpreter_kinds(_realpath(real)) != {"ancestor"}:
+                    continue
+                for link in self.spots(dest, cwds):
+                    for made in [os.path.join(link, os.path.basename(real))] + ([] if inside else [link]):
+                        if made != real and len(self.folders) < 32:
+                            self.folders[made] = real
 
     def at(self, path):
         """A relative path below the folder of `cd $V/bin`."""
@@ -708,9 +812,10 @@ class _InterpreterNames:
         text = re.sub(r"^\$\{?HOME\}?(?=/|$)", lambda m: _home(), word)
         text = os.path.expanduser(text)
         if os.path.isabs(text):
-            return [os.path.normpath(text)]
-        return [os.path.normpath(os.path.join("/.unknown-folder" if c == _UNKNOWN_CWD else c, text))
-                for c in cwds]
+            return self.through_links([os.path.normpath(text)])
+        return self.through_links([
+            os.path.normpath(os.path.join("/.unknown-folder" if c == _UNKNOWN_CWD else c, text))
+            for c in list(cwds) + self.here])
 
     def names(self, word, cwds, through=True):
         """Does `word` name one of the interpreter's files? `through`: also as a
@@ -718,7 +823,7 @@ class _InterpreterNames:
         word = word.strip()
         if not word or len(word) > 4096 or any(ch.isspace() for ch in word):
             return False
-        variable = _VAR_WORD.fullmatch(word)
+        variable = _ONE_VAR.fullmatch(word)
         if variable:
             return (variable.group(1) or variable.group(2)) in self.held
         if os.name == "nt":
@@ -746,8 +851,7 @@ class _InterpreterNames:
         if program in _ENV_WORDS:
             assigned += [a for a in args if _ASSIGN.match(a)]
         for name, _, value in (t.partition("=") for t in assigned):
-            if self.names(value, cwds):
-                self.held.add(name)
+            self.set(name, value, cwds)
         if program == "for" and args[1:2] == ["in"] and any(self.names(a, cwds) for a in args[2:]):
             self.held.add(args[0])
 
@@ -786,6 +890,11 @@ def _writes_interpreter(program, args, cwds, seen):
     if symlink and len(plain) > 1 and any(seen.names(a, cwds) for a in plain[:-1]):
         for spot in seen.spots(plain[-1], cwds):        # `ln -s <python> py && cp x py`
             seen.links.update([spot] + [os.path.join(spot, os.path.basename(a)) for a in plain[:-1]])
+    if symlink and plain:
+        if targets:
+            seen.made_link([a for a in plain if a not in targets], targets[-1] + "/", cwds)
+        else:
+            seen.made_link(plain[:-1] or plain, plain[-1] if len(plain) > 1 else ".", cwds)
     return False
 
 
@@ -821,7 +930,7 @@ def _find_reaches_interpreter(args, cwds, seen):
         if seen.names(root, cwds):
             return True
         if "$" in root or "`" in root:
-            if named or _is_interpreter_folder(root, cwds):
+            if named or _is_interpreter_folder(root, cwds, seen):
                 return True
         elif any(_interpreter_kinds(spot) or _interpreter_kinds(_realpath(spot))
                  for spot in seen.spots(root, cwds)):
@@ -917,7 +1026,7 @@ def _writes_into_interpreter_folder(program, args, targets, cwds, seen):
     else:
         return False
     dests = [seen.at(d) for d in dests]
-    if not any(_is_interpreter_folder(d, cwds) for d in dests):
+    if not any(_is_interpreter_folder(d, cwds, seen) for d in dests):
         return False
     if any(re.match(r"^-[A-Za-z]*T|^--no-target-directory$", a) for a in args) or \
             any(_copies_contents(program, args, s) for s in sources):
@@ -1004,6 +1113,22 @@ def _tar_leaves_interpreter(args, target, cwds, seen):
     return True
 
 
+def _tar_names_interpreter(args, folders, cwds, seen):
+    """`tar -x -C /usr/local bin/python3`, `-C /usr/local bin`: does a file or folder
+    it names land on the interpreter or its folder? An archive unpacked there
+    without names (Go, Node) does not ask."""
+    _, members, strip, _ = _tar_words(args)
+    for member in members:
+        landing = os.path.normpath("/".join(member.split("/")[strip:]) or ".")
+        if landing == "." or os.path.isabs(landing):
+            continue
+        for folder in folders:
+            there = os.path.join(folder, landing)
+            if seen.names(there, cwds) or ("$" not in there and _is_interpreter_folder(there, cwds, seen)):
+                return True
+    return False
+
+
 def _unpacks_into_interpreter_folder(program, args, cwds, seen, fed=False):
     """`tar -xf x.tar -C <venv>/bin`, `unzip x.zip -d <venv>/bin`: what lands
     there is unknown, unless tar names its files (BUG-98). `fed`: xargs adds names."""
@@ -1011,10 +1136,10 @@ def _unpacks_into_interpreter_folder(program, args, cwds, seen, fed=False):
     if target is None:
         return False
     tar = program in ("tar", "bsdtar", "gtar")
-    target = next((t for t in map(seen.at, _tar_words(args)[0] if tar else [target])
-                   if _is_interpreter_folder(t, cwds)), None)
+    folders = [seen.at(t) for t in (_tar_words(args)[0] if tar else [target])]
+    target = next((t for t in folders if _is_interpreter_folder(t, cwds, seen)), None)
     if target is None:
-        return False
+        return tar and _tar_names_interpreter(args, folders, cwds, seen)
     return fed or not tar or not _tar_leaves_interpreter(args, target, cwds, seen)
 
 
@@ -1094,7 +1219,8 @@ def _code_touches(code, cwds, seen):
         kinds = _path_kinds(literal, list(cwds) + [_UNKNOWN_CWD])
         if kinds & {"state", "settings", "claude_dir", "pkg"}:
             return True
-        named = "interp" in kinds or ("$" in literal and seen.names(literal, cwds))
+        named = "interp" in kinds or (("$" in literal or seen.folder is not None or seen.here or seen.folders)
+                                      and seen.names(literal, cwds))
         if named and (_CODE_FILE_WRITES.search(code) or _WRITER_WORD.search(code)):
             return True         # not code that only runs or prints the interpreter (BUG-98)
     return False
@@ -1792,13 +1918,18 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
             return True
         if _unpacks_into_package(program, args, cwds):
             return True
-        # the hook's interpreter, or a file beside it (BUG-58)
-        if _unpacks_into_interpreter_folder(program, args, cwds, seen,
-                                            any(_prog_name(w) in _ARG_FEEDERS for w in cmd[:start])) or \
-                _writes_into_interpreter_folder(program, args, _target_dirs(program, args), cwds, seen) or \
-                _writes_interpreter(program, args, cwds, seen) or \
-                any(seen.names(target, cwds) for target in cmd.writes):
-            return True
+        # the hook's interpreter, or a file beside it (BUG-58); also with the
+        # variables this command line has set filled in (`B=<venv>/bin; rm $B/python3`)
+        feeder = any(_prog_name(w) in _ARG_FEEDERS for w in cmd[:start])
+        for spelled in [args] + seen.variants(args):
+            if _unpacks_into_interpreter_folder(program, spelled, cwds, seen, feeder) or \
+                    _writes_into_interpreter_folder(program, spelled, _target_dirs(program, spelled),
+                                                    cwds, seen) or \
+                    _writes_interpreter(program, spelled, cwds, seen):
+                return True
+        for spelled in [cmd.writes] + seen.variants(list(cmd.writes)):
+            if any(seen.names(target, cwds) for target in spelled):
+                return True
         if body and depth < 3 and (fed[number] or _reads_stdin_as_shell(cmd)) and \
                 _paths_touch_protection(body, cwds, depth + 1, seen.inner()):
             return True
@@ -1928,14 +2059,19 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                     target = _win_env(target)                    # Windows: cd $USERPROFILE/…
                 target = _win_spelling(target) or target         # cd /d/…, cd //localhost/d$/…
             if "$" in target and not re.match(r"^\$\{?HOME\}?(/|$)", target) or target == "-":
+                # `B=<venv>/bin; cd $B`: where that leads, for the interpreter only
+                known = [os.path.expanduser(v[0]) for v in seen.variants([target]) if "$" not in v[0]]
+                seen.here = [os.path.normpath(os.path.join(c, k)) for k in known
+                             for c in [c for c in cwds if c != _UNKNOWN_CWD][:1] or ["/.unknown-folder"]]
                 cwds = [_UNKNOWN_CWD]
                 seen.folder = target if "$" in target else None
             elif _UNKNOWN_CWD in cwds and not os.path.isabs(os.path.expanduser(target)) \
                     and not target.startswith("$"):
                 cwds = [_UNKNOWN_CWD]
                 seen.folder = seen.folder and seen.at(target)
+                seen.here = [os.path.normpath(os.path.join(c, target)) for c in seen.here]
             else:
-                seen.folder = None
+                seen.folder, seen.here = None, []
                 target = re.sub(r"^\$\{?HOME\}?", lambda m: home, target)
                 target = home + target[1:] if target == "~" or target.startswith("~/") else target
                 target = _win_spelling(target) or target        # Windows: cd /d/…
@@ -1956,12 +2092,15 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                 if any(_SELF_PROTECT_TEXT.search(_squash(part)) for part in parts):
                     return True
                 continue
+            given = _shell_arguments(cmd)
             for part in parts:
-                if _paths_touch_protection(part, cwds, depth + 1, seen.inner()):
+                if _paths_touch_protection(part, cwds, depth + 1,
+                                           seen.nested(given, cwds) if given else seen.inner()):
                     return True
     # `P=<python>; echo $(rm $P)`: read again now that P is known to be the interpreter
-    return depth < 3 and bool(seen.held) and any(
-        _paths_touch_protection(piece, cwds, depth + 1, seen.inner()) for piece in inner)
+    return depth < 3 and any(
+        (seen.held or seen.variants([piece])) and _paths_touch_protection(piece, cwds, depth + 1, seen.inner())
+        for piece in inner)
 
 
 _SELF_PROTECT_TEXT = re.compile(
@@ -4125,6 +4264,17 @@ def _shell_operands(after):
     return out
 
 
+def _shell_arguments(tokens):
+    """`bash -c 'script' A B` → [A, B]: $0, $1, … of the script. [] for anything else."""
+    i = _program_index(tokens)
+    if i >= len(tokens) or _prog_name(tokens[i]) not in _SHELLS:
+        return []
+    after = list(tokens[i + 1:])
+    if not any(re.match(r"^-[A-Za-z]*c[A-Za-z]*$", word) for word in after):
+        return []
+    return _shell_operands(after)[1:]
+
+
 def _reads_stdin_as_shell(tokens, there=None):
     """`… | sh`, `… | sudo bash -s`, `bash -euo pipefail <<EOF`: a shell with
     no script file runs its input. A named script that is not there (seen
@@ -6057,9 +6207,27 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
         if verdict in ("blocked", "needs_approval"):
             details.append((explanation, top_evidence(evidence)))
 
-    no_name = [_ev("blocklist", "not_checked", "blocklist_not_checked", why="no_name")]
+    def hold_again(first, text, evidence, pkg):
+        """BUG-83/84/85: another reason to hold a package that already has its
+        decision record (`first`): one package, one record, counted once, in its
+        worst state. The question still gives every reason (details)."""
+        if first["verdict"] != "needs_approval":
+            if first["verdict"] == "no_known_threat":
+                stats["ok"] -= 1
+            stats["unverified"] += 1
+            first.update(verdict="needs_approval", explanation=text)
+        elif first["explanation"]:
+            first["explanation"] += " " + text
+        else:
+            first["explanation"] = text
+        first.update(subject=_label(pkg), version=pkg.get("version"))
+        details.append((text, top_evidence(evidence)))
+
+    no_name =[_ev("blocklist", "not_checked", "blocklist_not_checked", why="no_name")]
     protect = touches_protection(command or "", cwd)
     hold = protect          # True → the unverified opt-out must not wave this through
+    held = 0                # how many of stats["unverified"] are held for a finding, not a failed check
+    unchecked = False       # True → a check did not run (or had nothing it could look up)
     if protect:
         lines.append(status_line("unverified", "protection change",
                                  "approval needed", color=color))
@@ -6067,6 +6235,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                explain("self_protect"))
         escalate("ask")
         stats["unverified"] += 1
+        held += 1
 
     parsed = parse_install_commands(command, cwd=cwd, env=env if env is not None else os.environ)
     packages = parsed["packages"]
@@ -6077,7 +6246,6 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
         shadow = shadow[:_SHADOW_CAP]
     results, shadow_results, cve_results = {}, {}, {}
     run_cve = bool(packages) and cve_check_enabled() and (cve_fn is not None or lookup_fn is None)
-    cve_texts = []
     if packages or shadow:
         from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
         fn = lookup_fn or (lambda pkg: lookup(pkg, token=_token()))
@@ -6200,7 +6368,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
             if outcome.get(key) is not None:
                 stats[key] = outcome[key]
         first_record = len(records)
-        unverified_before = stats["unverified"]
+        finding = bool(held_twin)          # held for something a check found
         ok_at = ok_ms = ok_detail = None   # this package's ✓ line, if it gets one (QA X2-4)
         if held_twin and (index in served or status == "ok"):
             lines.append(status_line("unverified", _label(pkg),
@@ -6274,7 +6442,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
             record("needs_approval", _label(pkg), evidence,
                    explain("override_blocked", name=name), pkg, ms)
             stats["unverified"] += 1
-            hold = True
+            hold = finding = True
             escalate("ask")
         elif status == "unverified" and outcome.get("why") in NEEDS_PERSON_WHY:
             lines.append(status_line("unverified", _label(pkg),
@@ -6286,7 +6454,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                     else explain("check_failed", name=name, why="version"))
             record("needs_approval", _label(pkg), evidence, text, pkg, ms)
             stats["unverified"] += 1
-            hold = True
+            hold = finding = True
             escalate("ask")
         elif status == "not_found":
             lines.append(status_line("unverified", _label(pkg),
@@ -6296,7 +6464,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                     if twin else explain("not_found", name=name, registry=eco))
             record("needs_approval", _label(pkg), evidence, text, pkg, ms)
             stats["unverified"] += 1
-            hold = True             # BUG-51: the registry answered "no such package" — a finding
+            hold = finding = True   # BUG-51: the registry answered "no such package" — a finding
             escalate("ask")
         else:
             lines.append(status_line("unverified", _label(pkg),
@@ -6305,6 +6473,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
             record("needs_approval", _label(pkg), evidence,
                    explain("check_failed", name=name, why=outcome.get("why", "server")), pkg, ms)
             stats["unverified"] += 1
+            unchecked = True
             if outcome.get("why") == "override_unchecked":
                 hold = True         # an override is in play: the opt-out does not apply
             escalate("ask")
@@ -6313,8 +6482,8 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                 lines.append(status_line("unverified", _label(pkg),
                                          f"one letter off the popular `{held_twin}` — approval needed",
                                          None, color))
-                record("needs_approval", _label(pkg), [],
-                       explain("lookalike", name=name, lookalike=held_twin), pkg)
+                hold_again(records[first_record],
+                           explain("lookalike", name=name, lookalike=held_twin), [], pkg)
             hold = True             # a look-alike: the unverified opt-out does not apply
             escalate("ask")
         cve = cve_results.get(index) if status not in ("blocked", "suspicious") else None
@@ -6323,8 +6492,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                             or None)
             label = _label(vuln_pkg)
             kind, cve_ev = _cve_report(cve, vuln_pkg)
-            if len(records) > first_record:
-                records[first_record]["evidence"].append(cve_ev)
+            records[first_record]["evidence"].append(cve_ev)
             if kind == "critical":
                 top = cve["top"]
                 text = (explain("cve_critical_fixed", name=name, version=vuln_pkg["version"],
@@ -6333,9 +6501,8 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                                 advisory=top["id"]))
                 _held_line(lines, ok_at, ok_ms, ok_detail, label, "critical known vulnerability · "
                            + _safe_adv(top["id"]) + " — approval needed", color)
-                record("needs_approval", label, [cve_ev], text, vuln_pkg)
-                cve_texts.append(text)
-                hold = True         # checked and found: the unverified opt-out does not apply
+                hold_again(records[first_record], text, [cve_ev], vuln_pkg)
+                hold = finding = True   # checked and found: the unverified opt-out does not apply
                 escalate("ask")
             elif kind == "unknown_severity":
                 top = cve["top"]
@@ -6345,9 +6512,8 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                                 advisory=top["id"]))
                 _held_line(lines, ok_at, ok_ms, ok_detail, label, "known vulnerability of unknown "
                            "severity · " + _safe_adv(top["id"]) + " — approval needed", color)
-                record("needs_approval", label, [cve_ev], text, vuln_pkg)
-                cve_texts.append(text)
-                hold = True         # checked and found: the unverified opt-out does not apply
+                hold_again(records[first_record], text, [cve_ev], vuln_pkg)
+                hold = finding = True   # checked and found: the unverified opt-out does not apply
                 escalate("ask")
             elif kind == "failed" and (cve.get("some") or {}).get("id"):
                 some = cve["some"]
@@ -6359,17 +6525,15 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                     if some.get("severity") == "CRITICAL" else
                     "known vulnerability in versions it could install") + " · "
                     + _safe_adv(some["id"]) + " — approval needed", color)
-                record("needs_approval", label, [cve_ev], text, vuln_pkg)
-                cve_texts.append(text)
-                hold = True         # a known vulnerability is in reach: no opt-out
+                hold_again(records[first_record], text, [cve_ev], vuln_pkg)
+                hold = finding = True   # a known vulnerability is in reach: no opt-out
                 escalate("ask")
             elif kind == "failed" and index not in served:
                 text = explain("cve_unchecked", name=name, cve_why=cve.get("why"))
                 _held_line(lines, ok_at, ok_ms, ok_detail, label,
                            "vulnerability check could not run — approval needed", color)
-                record("needs_approval", label, [cve_ev], text, vuln_pkg)
-                if stats["unverified"] == unverified_before:
-                    stats["unverified"] += 1    # one package counts once, whichever checks failed
+                hold_again(records[first_record], text, [cve_ev], vuln_pkg)
+                unchecked = True
                 escalate("ask")
             elif kind == "noncritical":
                 top = cve["top"]
@@ -6379,6 +6543,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                 lines.append(status_line("note", label, f"known vulnerability · "
                                          f"{_safe_adv(top['id'])} ({sev}){fix} — not held",
                                          None, color))
+        held += finding
 
     # A word the parser did not read as a package, but that IS on the blocklist:
     # blocked like any other. Every other answer for such a word is dropped.
@@ -6424,6 +6589,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                                  color=color))
         record("needs_approval", subject, no_name, explain(item["kind"]))
         stats["unverified"] += 1
+        unchecked = True
         escalate("ask")
     for note in parsed["notes"]:
         lines.append(status_line("note", "note", note, color=color))
@@ -6457,7 +6623,9 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                     item["evidence"] = list(item["evidence"]) + [{
                         "check": "remembered", "status": "info",
                         "text": "You chose not to be asked again for this exact command"}]
-            stats["unverified"] = 0
+            stats["unverified"] = held = 0
+    if held:
+        stats["held"] = held
     for item in records:
         item["cmd_id"], item["can_remember"] = cmd_id, can_remember
     user_lines = list(lines)
@@ -6473,9 +6641,10 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                   " Do not retry with another installer, flag or spelling; tell the user what "
                   "was blocked and why.")
     elif action == "ask":
-        lead = ("stillrunning is holding this install for your approval. "
-                if explanations and all(t in cve_texts for t in explanations)
-                else "stillrunning could not verify this command. ")
+        # BUG-55: "could not verify" only when a check did not run; otherwise it is a finding
+        lead = ("stillrunning could not verify this command. " if unchecked else
+                "stillrunning is holding this " + ("install" if packages else "command")
+                + " for your approval. ")
         reason = lead + " ".join(explanations)
     return {"action": action, "lines": user_lines, "reason": reason, "stats": stats,
             "records": records, "protect": bool(hold), "cmd_id": cmd_id,
@@ -6557,9 +6726,11 @@ def record_stats(stats, now=None):
         _warn(f"hook_stats.json unreadable ({type(exc).__name__}) — counters restarted")
         data = {}
     if data.get("date") != today:
-        data.update({"date": today, "checked": 0, "blocked": 0, "unverified": 0, "ok": 0})
+        data.update({"date": today, "checked": 0, "blocked": 0, "unverified": 0, "ok": 0, "held": 0})
     days = data.get("days") if isinstance(data.get("days"), dict) else {}
     day = days.get(today) if isinstance(days.get(today), dict) else {}
+    # today's part of "unverified" that was held for a finding, not because a check failed
+    data["held"] = int(data.get("held", 0)) + int(stats.get("held", 0))
     for key in ("checked", "blocked", "unverified", "ok"):
         add = int(stats.get(key, 0))
         data[key] = int(data.get(key, 0)) + add
@@ -6634,8 +6805,10 @@ def _emit(decision):
                 return 2
     _ANSWERED.append(0)
     if _NOTICE and out:
+        registration = any(OLD_REGISTRATION_ADVICE in notice for notice in _NOTICE)
         del _NOTICE[:]
-        _old_registration_notice_shown()
+        if registration:            # BUG-90: another notice says nothing about this one
+            _old_registration_notice_shown()
     return 0
 
 
@@ -6740,7 +6913,8 @@ def _run_file_tool(tool_input, cwd):
     action = ("deny" if os.environ.get("STILLRUNNING_HOOK_STRICT", "") in ("1", "true", "yes")
               else "ask")
     decision = {
-        "action": action, "reason": "stillrunning: " + text, "stats": {"unverified": 1},
+        "action": action, "reason": "stillrunning: " + text,
+        "stats": {"unverified": 1, "held": int(kind == "self_protect_file")},
         "lines": [status_line("unverified", "protection change" if kind == "self_protect_file"
                               else "package source change", "approval needed",
                               color=_color_enabled()), "   " + text],
@@ -7341,6 +7515,25 @@ def verify_install():
         if problem:
             return "off", f"registered, but the hook script ({script}) {problem}"
     return "on", "registered in ~/.claude/settings.json; hook script found"
+
+
+def hook_files_gone():
+    """True when settings.json still runs our hook, but the Python or a script it
+    names no longer exists (its virtualenv was deleted, BUG-92). A file that is
+    there and unreadable or changed is not "gone": the person decides. Read-only."""
+    import shlex
+    try:
+        data, _ = _load_settings(_settings_path())
+        ours = [h.get("command", "") for group in data.get("hooks", {}).get("PreToolUse", [])
+                if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+                for h in group["hooks"] if isinstance(h, dict) and _is_ours(h.get("command", ""))]
+        if not ours or ours[0].strip() == "stillrunning hook":
+            return False
+        parts = shlex.split(ours[0])
+    except (InstallError, OSError, ValueError):  # lint: allowed-silent(verify_install reports these)
+        return False
+    names = parts[:1] + [p for p in parts if p.endswith(("claude_hook.py", LAUNCHER_NAME))]
+    return not all(os.path.exists(name) for name in names)
 
 
 def _script_problem(script):

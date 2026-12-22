@@ -267,6 +267,16 @@ keeps stillrunning's import-time checks on inside virtualenvs too. It only impor
 in the file is yours and stays. Remove it with `stillrunning venv-uninstall`
 (`stillrunning uninstall` removes it too).
 
+**Old settings from 2.16 (`stillrunning.yaml`).** The first 2.17 run takes the
+secrets it recognises out of stillrunning's own old config files and keeps the
+rest; what was in the package folder goes to
+`~/.stillrunning/backup/stillrunning-2.16.yaml` (readable only by you). It goes by
+the name of a setting (`token`, `password`, `…_key`) and by the value (a password,
+Telegram bot token or `?token=` in a web address). **A secret that is only part of
+the path of a web address is not recognised**, for example
+`https://hooks.example.com/services/T00/B00/SECRET`: check the kept files for
+those and remove them yourself.
+
 ## Privacy: what leaves your machine
 
 - **Lookups** send the package name, ecosystem and (when given) version to
@@ -832,7 +842,7 @@ stillrunning remember / forget      # "don't ask again" — switched off in this
 | Code | Meaning |
 |---|---|
 | 0 | At least one layer checks installs: the Claude Code hook is ON, or the pip/npm wrappers are in your bash/zsh startup files (they work in new terminals). |
-| 1 | A step failed (for example the home directory is not writable). Never reported as protected. |
+| 1 | A step failed (for example the home directory is not writable), or an old 2.16 config file still holds secrets that could not be taken out (the output names it). Never reported as protected. |
 | 4 | **Nothing checks the packages you install**: Claude Code was not found and the wrappers could not be added (Windows, no bash or zsh), or you removed them with `stillrunning uninstall`. The output says which. |
 
 Setup asks no questions, so it behaves the same with or without a terminal,
