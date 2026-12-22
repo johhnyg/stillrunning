@@ -182,6 +182,12 @@ def test_naming_the_interpreter_does_not_ask(linked, command):
     assert not ch.touches_protection(line, project), line
 
 
+def test_a_folder_only_known_as_a_variable_is_not_taken_for_the_venv(linked, monkeypatch):
+    names, _ = linked
+    monkeypatch.chdir(names["T"])           # one level above the venv, which is named by one letter
+    assert not ch.touches_protection("cd $PROJ && rm -rf bin/*", str(names["T"]))
+
+
 @pytest.mark.parametrize("last", ["/bin/ls", "/usr/bin/python3"])
 def test_eval_is_judged_whatever_its_string_ends_with(linked, last):
     """The program was taken from the end of the quoted string, so a string

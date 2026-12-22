@@ -709,7 +709,8 @@ class _InterpreterNames:
         text = os.path.expanduser(text)
         if os.path.isabs(text):
             return [os.path.normpath(text)]
-        return [os.path.normpath(os.path.join("?" if c == _UNKNOWN_CWD else c, text)) for c in cwds]
+        return [os.path.normpath(os.path.join("/.unknown-folder" if c == _UNKNOWN_CWD else c, text))
+                for c in cwds]
 
     def names(self, word, cwds, through=True):
         """Does `word` name one of the interpreter's files? `through`: also as a
