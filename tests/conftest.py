@@ -167,6 +167,8 @@ def _isolated(monkeypatch, tmp_path, request):
     # The 2.17 upgrade deletes the package folder's stillrunning.yaml: never the real one.
     from stillrunning import cli
     monkeypatch.setattr(cli, "PACKAGE_CONFIG_FILE", tmp_path / "_package" / "stillrunning.yaml")
+    # ... and rewrites an old block in the user site's sitecustomize.py: never the real one either.
+    monkeypatch.setattr(cli, "_get_user_site_packages", lambda: tmp_path / "_user_site")
     yield
     # never leave a stillrunning finder installed between tests
     sys.meta_path[:] = [f for f in sys.meta_path if "stillrunning" not in type(f).__module__]

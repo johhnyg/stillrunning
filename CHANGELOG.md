@@ -118,6 +118,24 @@
   `STILLRUNNING_NO_AUTO_SETUP=1`, or if you only use Claude Code and run no stillrunning
   command, it stays; run `stillrunning --hook-claude-code` then.
 
+### Polish after the QA rounds (BUG-83 to BUG-85, BUG-87 to BUG-90, BUG-55, BUG-69, BUG-81)
+
+- **An install that waits for you is never counted as "no known threat".** The status line
+  counts each package once, with its worst state: "1 held for approval" when a check found
+  something (a known vulnerability, a look-alike, a name not on the registry, a change to
+  stillrunning itself), "1 couldn't check" when a check did not run. `shield` and the
+  decision log have one entry per held package, with the evidence of both checks.
+- **The question says "could not verify this command" only when a check did not run.**
+  Otherwise it opens with "stillrunning is holding this install for your approval".
+- `status` gives the Claude Code advice only when Claude Code is on the machine. "Partly
+  protected" is three short lines: what is on, what is not and why, and the next step.
+- The upgrade notice says a token move once and no longer tells you to rotate a chat id or
+  an e-mail address. Sections emptied by the clean-up and `alert_channel: telegram` are not
+  kept. The README says which secrets the clean-up cannot recognise (BUG-67).
+- An unedited `# Added by stillrunning v2.5.0` block in `sitecustomize.py` is rewritten to
+  the current one, which says how to remove it.
+- Showing another notice no longer marks the "registered by an older version" notice as shown.
+
 ### Look-alikes and names the registry does not have need a person (BUG-51, BUG-3, BREAKING, 2026-12-13)
 
 - **BREAKING: `scan` exits 14, not 3, for a name that is not on the registry.** "Not on

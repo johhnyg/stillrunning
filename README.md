@@ -267,6 +267,16 @@ keeps stillrunning's import-time checks on inside virtualenvs too. It only impor
 in the file is yours and stays. Remove it with `stillrunning venv-uninstall`
 (`stillrunning uninstall` removes it too).
 
+**Old settings from 2.16 (`stillrunning.yaml`).** The first 2.17 run takes the
+secrets it recognises out of stillrunning's own old config files and keeps the
+rest; what was in the package folder goes to
+`~/.stillrunning/backup/stillrunning-2.16.yaml` (readable only by you). It goes by
+the name of a setting (`token`, `password`, `…_key`) and by the value (a password,
+Telegram bot token or `?token=` in a web address). **A secret that is only part of
+the path of a web address is not recognised**, for example
+`https://hooks.example.com/services/T00/B00/SECRET`: check the kept files for
+those and remove them yourself.
+
 ## Privacy: what leaves your machine
 
 - **Lookups** send the package name, ecosystem and (when given) version to

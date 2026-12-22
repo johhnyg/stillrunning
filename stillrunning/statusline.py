@@ -9,6 +9,7 @@ Labels are the same ones the side panel uses, and the scope is always
 "today" (the machine's local calendar day):
     no known threat   looked up, not on the blocklist           green
     couldn't check    could not be verified; a person decided   amber
+    held for approval a check found something; a person decided amber
     blocked           on the blocklist                          red
 When the list was updated is the proof the shield is live, so it comes
 right after the name and is never dropped when space is short. The hook
@@ -211,6 +212,8 @@ def render(path=None, now=None, color=None, width=None, cve_path=None, cwd=None)
         checked = int(data.get("checked", 0)) if today else 0
         blocked = int(data.get("blocked", 0)) if today else 0
         unverified = int(data.get("unverified", 0)) if today else 0
+        # part of `unverified`; files written before 2.17.0 do not have it
+        held = min(int(data.get("held", 0)), unverified) if today else 0
         # written by newer hooks only; None = this file predates the counter
         ok = (int(data["ok"]) if today else 0) if "ok" in data else None
         feed_age = data.get("feed_age_h")
@@ -247,8 +250,10 @@ def render(path=None, now=None, color=None, width=None, cve_path=None, cwd=None)
         counts.append(piece(f"{ok} no known threat", "32"))
     elif ok is None and checked:
         counts.append(piece(f"{checked} checked"))
-    if unverified:
-        counts.append(piece(f"{unverified} couldn't check", "33"))
+    if unverified > held:
+        counts.append(piece(f"{unverified - held} couldn't check", "33"))
+    if held:
+        counts.append(piece(f"{held} held for approval", "33"))
     if blocked:
         counts.append(piece(f"{blocked} blocked", "1;31"))
     if not counts:

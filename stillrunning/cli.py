@@ -1009,6 +1009,46 @@ except ImportError:
 '''
 
 
+# What 2.5.0 to 2.16 wrote, character for character: only this is rewritten (BUG-69).
+_SITECUSTOMIZE_OLD_BLOCK = '''# Added by stillrunning v2.5.0
+try:
+    import stillrunning.venv_hook
+except ImportError:
+    pass
+# End stillrunning block
+'''
+
+
+def _old_sitecustomize():
+    """→ (path, text) of a sitecustomize.py that still holds the block 2.5.0 to
+    2.16 wrote, unedited; None otherwise. Read-only."""
+    try:
+        path = _get_user_site_packages() / "sitecustomize.py"
+        if path.is_symlink() or not path.is_file():
+            return None
+        text = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):  # lint: allowed-silent(cannot be read → left as it is)
+        return None
+    return (path, text) if text.count(_SITECUSTOMIZE_OLD_BLOCK) == 1 else None
+
+
+def _refresh_sitecustomize() -> list:
+    """After an upgrade: our old block becomes the current one, which says how to
+    remove it. Everything else in the file stays. → lines to show."""
+    old = _old_sitecustomize()
+    if not old:
+        return []
+    path, text = old
+    try:
+        tmp_path = path.with_suffix(".tmp")
+        tmp_path.write_text(text.replace(_SITECUSTOMIZE_OLD_BLOCK, _SITECUSTOMIZE_BLOCK),
+                            encoding="utf-8")
+        tmp_path.replace(path)
+    except OSError:  # lint: allowed-silent(the old block does the same job; tried again next time)
+        return []
+    return ["stillrunning: updated its own block in", f"  {path} (nothing else in it changed)."]
+
+
 def _get_user_site_packages() -> Path:
     """Get the user site-packages directory."""
     import site

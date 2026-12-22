@@ -284,15 +284,20 @@ def _secret_value(value):
 
 def _without_secrets(value, where, removed):
     """A copy of value without the secrets stillrunning recognises; the paths
-    of what was left out (never the values) go in removed."""
+    of what was left out (never the values) go in removed. A section this
+    empties goes too (BUG-89), and so does `alert_channel: telegram` (BUG-81)."""
     if isinstance(value, dict):
         kept = {}
         for key, item in value.items():
             path = f"{where}.{key}" if where else str(key)
             if key in _DROPPED_KEYS or _secret_name(key) or _secret_value(item):
                 removed.append(path)
+            elif not where and key == "alert_channel" and item == "telegram":
+                continue
             else:
-                kept[key] = _without_secrets(item, path, removed)
+                rest = _without_secrets(item, path, removed)
+                if not _emptied(item, rest):
+                    kept[key] = rest
         return kept
     if isinstance(value, list):
         kept = []
@@ -300,9 +305,15 @@ def _without_secrets(value, where, removed):
             if _secret_value(item):
                 removed.append(f"{where}[{i}]")
             else:
-                kept.append(_without_secrets(item, f"{where}[{i}]", removed))
+                rest = _without_secrets(item, f"{where}[{i}]", removed)
+                if not _emptied(item, rest):
+                    kept.append(rest)
         return kept
     return value
+
+
+def _emptied(before, after):
+    return isinstance(before, (dict, list)) and bool(before) and not after
 
 
 _TOKEN_KEYS = ("api_token", "token")
@@ -315,12 +326,17 @@ def _rotate_lines(removed, data, saved, where):
     moved = [k for k in _TOKEN_KEYS if k in removed and saved
              and str(data.get(k) or "").strip() == saved]
     rest = [k for k in removed if k not in moved]
+    # BUG-89: a chat id or an e-mail address is no secret to rotate
+    plain = [k for k in rest if k.rpartition(".")[2] in ("telegram_chat_id", "email")]
+    rest = [k for k in rest if k not in plain]
     lines = []
     if moved:
         lines.append("  " + ", ".join(f"{k} (moved to {CANONICAL})" for k in moved) + ".")
     if rest:
         lines.append(f"  Left out of {where}: " + ", ".join(rest)
                      + "; rotate these if you no longer use them.")
+    if plain:
+        lines.append(f"  Also left out of {where} (nothing to rotate): " + ", ".join(plain) + ".")
     return lines
 
 
@@ -379,9 +395,7 @@ def _keep_token(token, source, notes):
             raise ValueError("config.json is not a JSON object")
         if not data.get("token"):
             data["token"] = token
-            _write_private(canonical, json.dumps(data, indent=2))
-            notes.append(f"  Token moved from {source}")
-            notes.append(f"  to {CANONICAL}.")
+            _write_private(canonical, json.dumps(data, indent=2))      # _rotate_lines says it
         with open(canonical, encoding="utf-8") as handle:
             saved = str(json.load(handle).get("token") or "").strip() or None
         if saved and saved != token:
@@ -423,8 +437,6 @@ def _migrate():
                     if key in data:
                         kept[key] = data[key]
                         removed.remove(key)
-            if kept.get("alert_channel") == "telegram":
-                kept.pop("alert_channel")
             _write_private(home_yaml, yaml.safe_dump(kept, sort_keys=False))
             notes += _rotate_lines(removed, data, saved, home_yaml)
             if has_bot:
@@ -508,6 +520,17 @@ def _refresh_launcher(explicit=False):
     return []
 
 
+def _refresh_own_files(explicit=False):
+    """After an upgrade: what an older version wrote and this one writes better."""
+    from . import cli
+    return _refresh_launcher(explicit) + cli._refresh_sitecustomize()
+
+
+def _own_files_outdated():
+    from . import cli
+    return claude_hook._launcher_outdated() or bool(cli._old_sitecustomize())
+
+
 def run(explicit=False):
     """Set up what can be set up. → (exit code, lines to show).
     exit code: 0 protected, 4 not protected, 1 something failed."""
@@ -518,7 +541,7 @@ def run(explicit=False):
                             "does not exist. Set HOME to a writable folder and run "
                             "`stillrunning setup` again."]
     with _locked():
-        upgrade = _migrate() + _refresh_launcher(explicit)
+        upgrade = _migrate() + _refresh_own_files(explicit)
         marker = load_marker()
         if not explicit and marker.get("outcome") == PROTECTED:
             return 0, upgrade               # another run finished first
@@ -526,6 +549,7 @@ def run(explicit=False):
         agents = detect_agents()
         keys = {key for key, _ in agents}
         problems, notes = [], []
+        hook_problem = "its hook is off"
         claude_new = False
         _copy_legacy_token(notes)
 
@@ -536,6 +560,8 @@ def run(explicit=False):
                     claude_new = True
                 except (claude_hook.InstallError, OSError) as exc:
                     problems.append(f"the Claude Code hook could not be installed ({exc})")
+                    # BUG-88: the reason alone; the headline below gives the one next step
+                    hook_problem = str(exc).split(". stillrunning did not touch it")[0].rstrip(".")
 
         posix = os.name != "nt"
         wrappers_new = False
@@ -567,11 +593,11 @@ def run(explicit=False):
 
         if covered and hook_failed:
             outcome, code = PARTIAL, EXIT_ERROR
-            # still one line: what it did and how to undo it (BUG-14)
-            head = ("stillrunning: partly protected: " + " + ".join(covered) + ". NOT protected: "
-                    "Claude Code (" + "; ".join(problems or ["its hook is off"]) + "). Fix that, "
-                    "then run any stillrunning command (or: stillrunning setup). "
-                    "Undo: stillrunning uninstall")
+            # BUG-88: what is on; what is not and why; the one next step
+            head = "stillrunning: partly protected: " + " + ".join(covered) + "."
+            notes[:0] = ["  NOT protected: Claude Code (" + hook_problem + ").",
+                         "  Fix that, then run any stillrunning command. "
+                         "Undo: stillrunning uninstall"]
             problems = []
         elif covered:
             outcome, code = PROTECTED, 0
@@ -624,9 +650,9 @@ def run_automatic(argv):
     try:
         if wanted(argv):
             _code, lines = run(explicit=False)          # migrates first
-        elif load_marker().get("migrated") != MIGRATION or claude_hook._launcher_outdated():
+        elif load_marker().get("migrated") != MIGRATION or _own_files_outdated():
             with _locked():
-                lines = _migrate() + _refresh_launcher()
+                lines = _migrate() + _refresh_own_files()
         else:
             return
     except Exception as exc:  # setup must never stop the command the user ran

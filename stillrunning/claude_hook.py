@@ -6057,9 +6057,27 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
         if verdict in ("blocked", "needs_approval"):
             details.append((explanation, top_evidence(evidence)))
 
-    no_name = [_ev("blocklist", "not_checked", "blocklist_not_checked", why="no_name")]
+    def hold_again(first, text, evidence, pkg):
+        """BUG-83/84/85: another reason to hold a package that already has its
+        decision record (`first`): one package, one record, counted once, in its
+        worst state. The question still gives every reason (details)."""
+        if first["verdict"] != "needs_approval":
+            if first["verdict"] == "no_known_threat":
+                stats["ok"] -= 1
+            stats["unverified"] += 1
+            first.update(verdict="needs_approval", explanation=text)
+        elif first["explanation"]:
+            first["explanation"] += " " + text
+        else:
+            first["explanation"] = text
+        first.update(subject=_label(pkg), version=pkg.get("version"))
+        details.append((text, top_evidence(evidence)))
+
+    no_name =[_ev("blocklist", "not_checked", "blocklist_not_checked", why="no_name")]
     protect = touches_protection(command or "", cwd)
     hold = protect          # True → the unverified opt-out must not wave this through
+    held = 0                # how many of stats["unverified"] are held for a finding, not a failed check
+    unchecked = False       # True → a check did not run (or had nothing it could look up)
     if protect:
         lines.append(status_line("unverified", "protection change",
                                  "approval needed", color=color))
@@ -6067,6 +6085,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                explain("self_protect"))
         escalate("ask")
         stats["unverified"] += 1
+        held += 1
 
     parsed = parse_install_commands(command, cwd=cwd, env=env if env is not None else os.environ)
     packages = parsed["packages"]
@@ -6077,7 +6096,6 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
         shadow = shadow[:_SHADOW_CAP]
     results, shadow_results, cve_results = {}, {}, {}
     run_cve = bool(packages) and cve_check_enabled() and (cve_fn is not None or lookup_fn is None)
-    cve_texts = []
     if packages or shadow:
         from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
         fn = lookup_fn or (lambda pkg: lookup(pkg, token=_token()))
@@ -6200,7 +6218,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
             if outcome.get(key) is not None:
                 stats[key] = outcome[key]
         first_record = len(records)
-        unverified_before = stats["unverified"]
+        finding = bool(held_twin)          # held for something a check found
         ok_at = ok_ms = ok_detail = None   # this package's ✓ line, if it gets one (QA X2-4)
         if held_twin and (index in served or status == "ok"):
             lines.append(status_line("unverified", _label(pkg),
@@ -6274,7 +6292,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
             record("needs_approval", _label(pkg), evidence,
                    explain("override_blocked", name=name), pkg, ms)
             stats["unverified"] += 1
-            hold = True
+            hold = finding = True
             escalate("ask")
         elif status == "unverified" and outcome.get("why") in NEEDS_PERSON_WHY:
             lines.append(status_line("unverified", _label(pkg),
@@ -6286,7 +6304,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                     else explain("check_failed", name=name, why="version"))
             record("needs_approval", _label(pkg), evidence, text, pkg, ms)
             stats["unverified"] += 1
-            hold = True
+            hold = finding = True
             escalate("ask")
         elif status == "not_found":
             lines.append(status_line("unverified", _label(pkg),
@@ -6296,7 +6314,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                     if twin else explain("not_found", name=name, registry=eco))
             record("needs_approval", _label(pkg), evidence, text, pkg, ms)
             stats["unverified"] += 1
-            hold = True             # BUG-51: the registry answered "no such package" — a finding
+            hold = finding = True   # BUG-51: the registry answered "no such package" — a finding
             escalate("ask")
         else:
             lines.append(status_line("unverified", _label(pkg),
@@ -6305,6 +6323,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
             record("needs_approval", _label(pkg), evidence,
                    explain("check_failed", name=name, why=outcome.get("why", "server")), pkg, ms)
             stats["unverified"] += 1
+            unchecked = True
             if outcome.get("why") == "override_unchecked":
                 hold = True         # an override is in play: the opt-out does not apply
             escalate("ask")
@@ -6313,8 +6332,8 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                 lines.append(status_line("unverified", _label(pkg),
                                          f"one letter off the popular `{held_twin}` — approval needed",
                                          None, color))
-                record("needs_approval", _label(pkg), [],
-                       explain("lookalike", name=name, lookalike=held_twin), pkg)
+                hold_again(records[first_record],
+                           explain("lookalike", name=name, lookalike=held_twin), [], pkg)
             hold = True             # a look-alike: the unverified opt-out does not apply
             escalate("ask")
         cve = cve_results.get(index) if status not in ("blocked", "suspicious") else None
@@ -6323,8 +6342,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                             or None)
             label = _label(vuln_pkg)
             kind, cve_ev = _cve_report(cve, vuln_pkg)
-            if len(records) > first_record:
-                records[first_record]["evidence"].append(cve_ev)
+            records[first_record]["evidence"].append(cve_ev)
             if kind == "critical":
                 top = cve["top"]
                 text = (explain("cve_critical_fixed", name=name, version=vuln_pkg["version"],
@@ -6333,9 +6351,8 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                                 advisory=top["id"]))
                 _held_line(lines, ok_at, ok_ms, ok_detail, label, "critical known vulnerability · "
                            + _safe_adv(top["id"]) + " — approval needed", color)
-                record("needs_approval", label, [cve_ev], text, vuln_pkg)
-                cve_texts.append(text)
-                hold = True         # checked and found: the unverified opt-out does not apply
+                hold_again(records[first_record], text, [cve_ev], vuln_pkg)
+                hold = finding = True   # checked and found: the unverified opt-out does not apply
                 escalate("ask")
             elif kind == "unknown_severity":
                 top = cve["top"]
@@ -6345,9 +6362,8 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                                 advisory=top["id"]))
                 _held_line(lines, ok_at, ok_ms, ok_detail, label, "known vulnerability of unknown "
                            "severity · " + _safe_adv(top["id"]) + " — approval needed", color)
-                record("needs_approval", label, [cve_ev], text, vuln_pkg)
-                cve_texts.append(text)
-                hold = True         # checked and found: the unverified opt-out does not apply
+                hold_again(records[first_record], text, [cve_ev], vuln_pkg)
+                hold = finding = True   # checked and found: the unverified opt-out does not apply
                 escalate("ask")
             elif kind == "failed" and (cve.get("some") or {}).get("id"):
                 some = cve["some"]
@@ -6359,17 +6375,15 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                     if some.get("severity") == "CRITICAL" else
                     "known vulnerability in versions it could install") + " · "
                     + _safe_adv(some["id"]) + " — approval needed", color)
-                record("needs_approval", label, [cve_ev], text, vuln_pkg)
-                cve_texts.append(text)
-                hold = True         # a known vulnerability is in reach: no opt-out
+                hold_again(records[first_record], text, [cve_ev], vuln_pkg)
+                hold = finding = True   # a known vulnerability is in reach: no opt-out
                 escalate("ask")
             elif kind == "failed" and index not in served:
                 text = explain("cve_unchecked", name=name, cve_why=cve.get("why"))
                 _held_line(lines, ok_at, ok_ms, ok_detail, label,
                            "vulnerability check could not run — approval needed", color)
-                record("needs_approval", label, [cve_ev], text, vuln_pkg)
-                if stats["unverified"] == unverified_before:
-                    stats["unverified"] += 1    # one package counts once, whichever checks failed
+                hold_again(records[first_record], text, [cve_ev], vuln_pkg)
+                unchecked = True
                 escalate("ask")
             elif kind == "noncritical":
                 top = cve["top"]
@@ -6379,6 +6393,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                 lines.append(status_line("note", label, f"known vulnerability · "
                                          f"{_safe_adv(top['id'])} ({sev}){fix} — not held",
                                          None, color))
+        held += finding
 
     # A word the parser did not read as a package, but that IS on the blocklist:
     # blocked like any other. Every other answer for such a word is dropped.
@@ -6424,6 +6439,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                                  color=color))
         record("needs_approval", subject, no_name, explain(item["kind"]))
         stats["unverified"] += 1
+        unchecked = True
         escalate("ask")
     for note in parsed["notes"]:
         lines.append(status_line("note", "note", note, color=color))
@@ -6457,7 +6473,9 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                     item["evidence"] = list(item["evidence"]) + [{
                         "check": "remembered", "status": "info",
                         "text": "You chose not to be asked again for this exact command"}]
-            stats["unverified"] = 0
+            stats["unverified"] = held = 0
+    if held:
+        stats["held"] = held
     for item in records:
         item["cmd_id"], item["can_remember"] = cmd_id, can_remember
     user_lines = list(lines)
@@ -6473,9 +6491,10 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                   " Do not retry with another installer, flag or spelling; tell the user what "
                   "was blocked and why.")
     elif action == "ask":
-        lead = ("stillrunning is holding this install for your approval. "
-                if explanations and all(t in cve_texts for t in explanations)
-                else "stillrunning could not verify this command. ")
+        # BUG-55: "could not verify" only when a check did not run; otherwise it is a finding
+        lead = ("stillrunning could not verify this command. " if unchecked else
+                "stillrunning is holding this " + ("install" if packages else "command")
+                + " for your approval. ")
         reason = lead + " ".join(explanations)
     return {"action": action, "lines": user_lines, "reason": reason, "stats": stats,
             "records": records, "protect": bool(hold), "cmd_id": cmd_id,
@@ -6557,9 +6576,11 @@ def record_stats(stats, now=None):
         _warn(f"hook_stats.json unreadable ({type(exc).__name__}) — counters restarted")
         data = {}
     if data.get("date") != today:
-        data.update({"date": today, "checked": 0, "blocked": 0, "unverified": 0, "ok": 0})
+        data.update({"date": today, "checked": 0, "blocked": 0, "unverified": 0, "ok": 0, "held": 0})
     days = data.get("days") if isinstance(data.get("days"), dict) else {}
     day = days.get(today) if isinstance(days.get(today), dict) else {}
+    # today's part of "unverified" that was held for a finding, not because a check failed
+    data["held"] = int(data.get("held", 0)) + int(stats.get("held", 0))
     for key in ("checked", "blocked", "unverified", "ok"):
         add = int(stats.get(key, 0))
         data[key] = int(data.get(key, 0)) + add
@@ -6634,8 +6655,10 @@ def _emit(decision):
                 return 2
     _ANSWERED.append(0)
     if _NOTICE and out:
+        registration = any(OLD_REGISTRATION_ADVICE in notice for notice in _NOTICE)
         del _NOTICE[:]
-        _old_registration_notice_shown()
+        if registration:            # BUG-90: another notice says nothing about this one
+            _old_registration_notice_shown()
     return 0
 
 
@@ -6740,7 +6763,8 @@ def _run_file_tool(tool_input, cwd):
     action = ("deny" if os.environ.get("STILLRUNNING_HOOK_STRICT", "") in ("1", "true", "yes")
               else "ask")
     decision = {
-        "action": action, "reason": "stillrunning: " + text, "stats": {"unverified": 1},
+        "action": action, "reason": "stillrunning: " + text,
+        "stats": {"unverified": 1, "held": int(kind == "self_protect_file")},
         "lines": [status_line("unverified", "protection change" if kind == "self_protect_file"
                               else "package source change", "approval needed",
                               color=_color_enabled()), "   " + text],
