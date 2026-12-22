@@ -130,6 +130,14 @@
   included.
 - A second backup never overwrites the first (`stillrunning-2.16-2.yaml`, …).
 
+### More ways to swap the hook's Python ask first (rest of BUG-99, security)
+
+- `B=<venv>/bin; ln -sf x $B/python3`, `${P}3`, `"${P:-x}"`, a link to the folder made in the
+  same command, `bash -c '… $0' <python>`, and `cd $V/bin && python3 -c "os.remove('python3')"`
+  passed without a question.
+- `tar -x -C /usr/local bin/python3` (or `bin`) asks too. Archives unpacked there without
+  naming Python, such as Go or Node, do not.
+
 ### Reinstalling, Python 3.8/3.9 and linked settings (BUG-92, BUG-93, BUG-94)
 
 - **A Claude Code hook whose Python is gone repairs itself.** After deleting the virtualenv

@@ -668,35 +668,110 @@ def _interpreter_text(text):
     return bool(re.search(r"(?:^|[/\\])pyvenv\.cfg$", text, re.I))
 
 
-def _is_interpreter_folder(dest, cwds):
+def _is_interpreter_folder(dest, cwds, seen):
     """Is `dest` a folder holding the interpreter (or its venv folder)?"""
     if "$" in dest or "`" in dest:
         return bool(re.search(r"[/\\](?:bin|Scripts)[/\\]?$", dest, re.I))
     dest = os.path.expanduser(dest)
     spots = [dest] if os.path.isabs(dest) else [
-        os.path.join(c, dest) for c in cwds if c != _UNKNOWN_CWD]
+        os.path.join(c, dest) for c in list(cwds) + seen.here if c != _UNKNOWN_CWD]
     _, folders = _interpreter_spots()
-    return any(_relation(_path_comps(_realpath(os.path.normpath(s))), f) == "equal"
-               for s in spots for f in folders)
+    return any(_relation(_path_comps(_realpath(s)), f) == "equal"
+               for s in seen.through_links([os.path.normpath(s) for s in spots]) for f in folders)
 
 
-_VAR_WORD = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+_ONE_VAR = re.compile(r"\$(?:\{(\w+|[@*])\}|(\w+|[@*]))")
+# `$B`, `${B}`, `${B:-x}`: (name, operator, its word, name)
+_VAR_USE = re.compile(r"\$(?:\{(\w+|[@*])(?::?([-=?+])([^{}]*))?\}|(\w+|[@*]))")
 _NAME_REPLACERS = {"rm", "unlink", "rmdir", "mv", "ln"}     # act on a link itself, not on what it leads to
 
 
 class _InterpreterNames:
     """What one command line has called the hook's interpreter so far (BUG-98,
     BUG-99): variables set to it, links made to it, and the folder of a
-    `cd $V/bin`. Naming it asks nothing; writing through one of the names does."""
+    `cd $V/bin`. Naming it asks nothing; writing through one of the names does.
+    Also the values of the variables it sets, the links it makes to a folder
+    above the interpreter, and where `cd $B` leads when B is one of them."""
 
-    def __init__(self, held=None, links=None, folder=None):
+    def __init__(self, held=None, links=None, folder=None, values=None, folders=None, here=()):
         self.held = set() if held is None else held
         self.links = set() if links is None else links
         self.folder = folder
+        self.values = {} if values is None else values          # name → its last few values
+        self.folders = {} if folders is None else folders       # link → the folder it leads to
+        self.here = list(here)
 
     def inner(self):
         """For a command inside this one (`eval "…"`): its own `cd` stays there."""
-        return _InterpreterNames(self.held, self.links, self.folder)
+        return _InterpreterNames(self.held, self.links, self.folder, self.values, self.folders, self.here)
+
+    def nested(self, given, cwds):
+        """For `bash -c '…' A B`: there $0 is A, $1 is B and "$@" is B. What that
+        shell sets stays in it."""
+        def own(name):              # not the numbers of the shell around it
+            return not (name.isdigit() or name in "@*")
+        new = _InterpreterNames({n for n in self.held if own(n)}, self.links, self.folder,
+                                {n: list(v) for n, v in self.values.items() if own(n)},
+                                self.folders, self.here)
+        for at, word in enumerate(given):
+            new.set(str(at), word, cwds)
+            if at and str(at) in new.held:
+                new.held.update("@*")
+        return new
+
+    def set(self, name, value, cwds):
+        for text in [value] + [v[0] for v in self.variants([value])]:
+            if self.names(text, cwds):
+                self.held.add(name)
+            if "$" not in text and "`" not in text and len(text) <= 4096:
+                self.values[name] = (self.values.get(name, []) + [text])[-4:]
+
+    def variants(self, words):
+        """`words` with the variables this command line has set filled in, once
+        for each value they may have (at most 4); [] when that changes nothing."""
+        if not any("$" in w for w in words) or not (self.values or any("${" in w for w in words)):
+            return []
+        out = []
+        for turn in range(4):
+            more = False
+
+            def fill(match):
+                nonlocal more
+                name, use, other = match.group(1) or match.group(4), match.group(2), match.group(3)
+                known = self.values.get(name)
+                if use == "+" and known:
+                    return other
+                if known:
+                    more = more or turn + 1 < len(known)
+                    return known[min(turn, len(known) - 1)]
+                return other if use in ("-", "=") else match.group(0)
+
+            filled = [_VAR_USE.sub(fill, w) if "$" in w else w for w in words]
+            if filled != words and filled not in out:
+                out.append(filled)
+            if not more:
+                break
+        return out
+
+    def through_links(self, spots):
+        """`spots`, and where each leads through a link this command line made."""
+        found = list(spots)
+        for link, folder in self.folders.items():
+            found += [folder + spot[len(link):] for spot in spots
+                      if spot == link or spot.startswith(link + os.sep)]
+        return found
+
+    def made_link(self, sources, dest, cwds):
+        """`ln -s <venv>/bin d`: `d/python3` is the interpreter from here on."""
+        for source in sources:
+            for real in self.spots(source, cwds):
+                if "$" in real or "`" in real or not (
+                        _interpreter_kinds(real) or _interpreter_kinds(_realpath(real))):
+                    continue
+                for link in self.spots(dest, cwds):
+                    for made in (link, os.path.join(link, os.path.basename(real))):
+                        if made != real and len(self.folders) < 32:
+                            self.folders[made] = real
 
     def at(self, path):
         """A relative path below the folder of `cd $V/bin`."""
@@ -708,9 +783,10 @@ class _InterpreterNames:
         text = re.sub(r"^\$\{?HOME\}?(?=/|$)", lambda m: _home(), word)
         text = os.path.expanduser(text)
         if os.path.isabs(text):
-            return [os.path.normpath(text)]
-        return [os.path.normpath(os.path.join("/.unknown-folder" if c == _UNKNOWN_CWD else c, text))
-                for c in cwds]
+            return self.through_links([os.path.normpath(text)])
+        return self.through_links([
+            os.path.normpath(os.path.join("/.unknown-folder" if c == _UNKNOWN_CWD else c, text))
+            for c in list(cwds) + self.here])
 
     def names(self, word, cwds, through=True):
         """Does `word` name one of the interpreter's files? `through`: also as a
@@ -718,7 +794,7 @@ class _InterpreterNames:
         word = word.strip()
         if not word or len(word) > 4096 or any(ch.isspace() for ch in word):
             return False
-        variable = _VAR_WORD.fullmatch(word)
+        variable = _ONE_VAR.fullmatch(word)
         if variable:
             return (variable.group(1) or variable.group(2)) in self.held
         if os.name == "nt":
@@ -746,8 +822,7 @@ class _InterpreterNames:
         if program in _ENV_WORDS:
             assigned += [a for a in args if _ASSIGN.match(a)]
         for name, _, value in (t.partition("=") for t in assigned):
-            if self.names(value, cwds):
-                self.held.add(name)
+            self.set(name, value, cwds)
         if program == "for" and args[1:2] == ["in"] and any(self.names(a, cwds) for a in args[2:]):
             self.held.add(args[0])
 
@@ -786,6 +861,11 @@ def _writes_interpreter(program, args, cwds, seen):
     if symlink and len(plain) > 1 and any(seen.names(a, cwds) for a in plain[:-1]):
         for spot in seen.spots(plain[-1], cwds):        # `ln -s <python> py && cp x py`
             seen.links.update([spot] + [os.path.join(spot, os.path.basename(a)) for a in plain[:-1]])
+    if symlink and plain:
+        if targets:
+            seen.made_link([a for a in plain if a not in targets], targets[-1], cwds)
+        else:
+            seen.made_link(plain[:-1] or plain, plain[-1] if len(plain) > 1 else ".", cwds)
     return False
 
 
@@ -821,7 +901,7 @@ def _find_reaches_interpreter(args, cwds, seen):
         if seen.names(root, cwds):
             return True
         if "$" in root or "`" in root:
-            if named or _is_interpreter_folder(root, cwds):
+            if named or _is_interpreter_folder(root, cwds, seen):
                 return True
         elif any(_interpreter_kinds(spot) or _interpreter_kinds(_realpath(spot))
                  for spot in seen.spots(root, cwds)):
@@ -917,7 +997,7 @@ def _writes_into_interpreter_folder(program, args, targets, cwds, seen):
     else:
         return False
     dests = [seen.at(d) for d in dests]
-    if not any(_is_interpreter_folder(d, cwds) for d in dests):
+    if not any(_is_interpreter_folder(d, cwds, seen) for d in dests):
         return False
     if any(re.match(r"^-[A-Za-z]*T|^--no-target-directory$", a) for a in args) or \
             any(_copies_contents(program, args, s) for s in sources):
@@ -1004,6 +1084,22 @@ def _tar_leaves_interpreter(args, target, cwds, seen):
     return True
 
 
+def _tar_names_interpreter(args, folders, cwds, seen):
+    """`tar -x -C /usr/local bin/python3`, `-C /usr/local bin`: does a file or folder
+    it names land on the interpreter or its folder? An archive unpacked there
+    without names (Go, Node) does not ask."""
+    _, members, strip, _ = _tar_words(args)
+    for member in members:
+        landing = os.path.normpath("/".join(member.split("/")[strip:]) or ".")
+        if landing == "." or os.path.isabs(landing):
+            continue
+        for folder in folders:
+            there = os.path.join(folder, landing)
+            if seen.names(there, cwds) or ("$" not in there and _is_interpreter_folder(there, cwds, seen)):
+                return True
+    return False
+
+
 def _unpacks_into_interpreter_folder(program, args, cwds, seen, fed=False):
     """`tar -xf x.tar -C <venv>/bin`, `unzip x.zip -d <venv>/bin`: what lands
     there is unknown, unless tar names its files (BUG-98). `fed`: xargs adds names."""
@@ -1011,10 +1107,10 @@ def _unpacks_into_interpreter_folder(program, args, cwds, seen, fed=False):
     if target is None:
         return False
     tar = program in ("tar", "bsdtar", "gtar")
-    target = next((t for t in map(seen.at, _tar_words(args)[0] if tar else [target])
-                   if _is_interpreter_folder(t, cwds)), None)
+    folders = [seen.at(t) for t in (_tar_words(args)[0] if tar else [target])]
+    target = next((t for t in folders if _is_interpreter_folder(t, cwds, seen)), None)
     if target is None:
-        return False
+        return tar and _tar_names_interpreter(args, folders, cwds, seen)
     return fed or not tar or not _tar_leaves_interpreter(args, target, cwds, seen)
 
 
@@ -1094,7 +1190,8 @@ def _code_touches(code, cwds, seen):
         kinds = _path_kinds(literal, list(cwds) + [_UNKNOWN_CWD])
         if kinds & {"state", "settings", "claude_dir", "pkg"}:
             return True
-        named = "interp" in kinds or ("$" in literal and seen.names(literal, cwds))
+        named = "interp" in kinds or (("$" in literal or seen.folder is not None or seen.here or seen.folders)
+                                      and seen.names(literal, cwds))
         if named and (_CODE_FILE_WRITES.search(code) or _WRITER_WORD.search(code)):
             return True         # not code that only runs or prints the interpreter (BUG-98)
     return False
@@ -1792,13 +1889,18 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
             return True
         if _unpacks_into_package(program, args, cwds):
             return True
-        # the hook's interpreter, or a file beside it (BUG-58)
-        if _unpacks_into_interpreter_folder(program, args, cwds, seen,
-                                            any(_prog_name(w) in _ARG_FEEDERS for w in cmd[:start])) or \
-                _writes_into_interpreter_folder(program, args, _target_dirs(program, args), cwds, seen) or \
-                _writes_interpreter(program, args, cwds, seen) or \
-                any(seen.names(target, cwds) for target in cmd.writes):
-            return True
+        # the hook's interpreter, or a file beside it (BUG-58); also with the
+        # variables this command line has set filled in (`B=<venv>/bin; rm $B/python3`)
+        feeder = any(_prog_name(w) in _ARG_FEEDERS for w in cmd[:start])
+        for spelled in [args] + seen.variants(args):
+            if _unpacks_into_interpreter_folder(program, spelled, cwds, seen, feeder) or \
+                    _writes_into_interpreter_folder(program, spelled, _target_dirs(program, spelled),
+                                                    cwds, seen) or \
+                    _writes_interpreter(program, spelled, cwds, seen):
+                return True
+        for spelled in [cmd.writes] + seen.variants(list(cmd.writes)):
+            if any(seen.names(target, cwds) for target in spelled):
+                return True
         if body and depth < 3 and (fed[number] or _reads_stdin_as_shell(cmd)) and \
                 _paths_touch_protection(body, cwds, depth + 1, seen.inner()):
             return True
@@ -1928,14 +2030,19 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                     target = _win_env(target)                    # Windows: cd $USERPROFILE/…
                 target = _win_spelling(target) or target         # cd /d/…, cd //localhost/d$/…
             if "$" in target and not re.match(r"^\$\{?HOME\}?(/|$)", target) or target == "-":
+                # `B=<venv>/bin; cd $B`: where that leads, for the interpreter only
+                known = [os.path.expanduser(v[0]) for v in seen.variants([target]) if "$" not in v[0]]
+                seen.here = [os.path.normpath(os.path.join(c, k)) for k in known
+                             for c in [c for c in cwds if c != _UNKNOWN_CWD][:1] or ["/.unknown-folder"]]
                 cwds = [_UNKNOWN_CWD]
                 seen.folder = target if "$" in target else None
             elif _UNKNOWN_CWD in cwds and not os.path.isabs(os.path.expanduser(target)) \
                     and not target.startswith("$"):
                 cwds = [_UNKNOWN_CWD]
                 seen.folder = seen.folder and seen.at(target)
+                seen.here = [os.path.normpath(os.path.join(c, target)) for c in seen.here]
             else:
-                seen.folder = None
+                seen.folder, seen.here = None, []
                 target = re.sub(r"^\$\{?HOME\}?", lambda m: home, target)
                 target = home + target[1:] if target == "~" or target.startswith("~/") else target
                 target = _win_spelling(target) or target        # Windows: cd /d/…
@@ -1956,12 +2063,15 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                 if any(_SELF_PROTECT_TEXT.search(_squash(part)) for part in parts):
                     return True
                 continue
+            given = _shell_arguments(cmd)
             for part in parts:
-                if _paths_touch_protection(part, cwds, depth + 1, seen.inner()):
+                if _paths_touch_protection(part, cwds, depth + 1,
+                                           seen.nested(given, cwds) if given else seen.inner()):
                     return True
     # `P=<python>; echo $(rm $P)`: read again now that P is known to be the interpreter
-    return depth < 3 and bool(seen.held) and any(
-        _paths_touch_protection(piece, cwds, depth + 1, seen.inner()) for piece in inner)
+    return depth < 3 and any(
+        (seen.held or seen.variants([piece])) and _paths_touch_protection(piece, cwds, depth + 1, seen.inner())
+        for piece in inner)
 
 
 _SELF_PROTECT_TEXT = re.compile(
@@ -4123,6 +4233,17 @@ def _shell_operands(after):
         else:
             out.append(arg)
     return out
+
+
+def _shell_arguments(tokens):
+    """`bash -c 'script' A B` → [A, B]: $0, $1, … of the script. [] for anything else."""
+    i = _program_index(tokens)
+    if i >= len(tokens) or _prog_name(tokens[i]) not in _SHELLS:
+        return []
+    after = list(tokens[i + 1:])
+    if not any(re.match(r"^-[A-Za-z]*c[A-Za-z]*$", word) for word in after):
+        return []
+    return _shell_operands(after)[1:]
 
 
 def _reads_stdin_as_shell(tokens, there=None):
