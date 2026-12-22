@@ -42,8 +42,9 @@ def _old_registration():
 
 
 def _older_launcher():
+    from test_bug2_round3 import _r1_launcher       # the exact text, pinned by its hash
     with open(ch.launcher_path(), "w", encoding="utf-8") as handle:
-        handle.write(ch.LAUNCHER_SOURCE.replace('sys.argv = [hook, "--via-launcher"]', "sys.argv = [hook]"))
+        handle.write(_r1_launcher(ch))
 
 
 def _without_on_failure():

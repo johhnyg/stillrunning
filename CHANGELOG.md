@@ -91,6 +91,33 @@
   as a detail, not ✓ and then ⚠), and a look-alike asks "Did you mean `requests`?"
   instead of offering `stillrunning allow` for the typo.
 
+### Protection can no longer be switched off without a word (BUG-58, security)
+
+- **The hook's interpreter is protected.** Replacing the Python the hook command runs
+  (`ln -sf /bin/true <venv>/bin/python3`, `cp`, `mv`, a stub script), another `python*`
+  beside it, the file it links to (pyenv, uv, conda), or the `pyvenv.cfg` it reads now
+  asks, like a change to the package folder. So does copying, moving or unpacking a file
+  under an interpreter's name into its folder, or a whole folder's contents over it. The
+  same change made through `eval`, `find -exec`, `xargs`, a `for` loop, a variable or
+  `cd $V/bin` asks too (BUG-99). Running, reading, naming or linking to the interpreter does
+  not (`PY=<venv>/bin/python3; $PY x.py`, `ln -s <venv>/bin/python3 ./py`), nor does copying
+  other files into the folder (BUG-98). If the virtualenv links to a system Python in
+  `/usr/local/bin`, that folder counts as well: unpacking an archive or copying `$TOOL` or
+  `dist/*` there asks, because it could overwrite Python. `tar` that names the files it
+  unpacks, none of them Python, does not ask.
+- **`eval "…"` is always read.** A string that ended in a path such as `/bin/ls` or
+  `…/python3` was not, so a change to stillrunning's settings inside it passed unasked.
+- **A hook that gives no answer is blocked.** If `claude_hook.py` was emptied or replaced
+  and hands control back without answering, the launcher blocks the call and says how to
+  repair it (`pip install --force-reinstall stillrunning`), instead of letting it through.
+  Every released hook (2.14.1 on) still works under the new launcher. The launcher text
+  changed; one written by 2.15.0 to 2.16.0 keeps working until it is refreshed.
+- **An older launcher is refreshed by itself.** The first stillrunning command after the
+  upgrade replaces it and says so. The refresh writes only that file, not `settings.json`,
+  and only over a launcher stillrunning itself once wrote. With
+  `STILLRUNNING_NO_AUTO_SETUP=1`, or if you only use Claude Code and run no stillrunning
+  command, it stays; run `stillrunning --hook-claude-code` then.
+
 ### Look-alikes and names the registry does not have need a person (BUG-51, BUG-3, BREAKING, 2026-12-13)
 
 - **BREAKING: `scan` exits 14, not 3, for a name that is not on the registry.** "Not on
