@@ -789,14 +789,16 @@ class _InterpreterNames:
         return found
 
     def made_link(self, sources, dest, cwds):
-        """`ln -s <venv>/bin d`: `d/python3` is the interpreter from here on."""
+        """`ln -s <venv>/bin d`: `d/python3` is the interpreter from here on.
+        (Not a link to the file itself: `rm` or `mv` of that link leaves it alone.)"""
+        inside = dest.endswith("/") or os.path.basename(dest) in (".", "..")    # surely a folder
         for source in sources:
             for real in self.spots(source, cwds):
-                if "$" in real or "`" in real or not (
-                        _interpreter_kinds(real) or _interpreter_kinds(_realpath(real))):
+                if "$" in real or "`" in real or \
+                        _interpreter_kinds(real) | _interpreter_kinds(_realpath(real)) != {"ancestor"}:
                     continue
                 for link in self.spots(dest, cwds):
-                    for made in (link, os.path.join(link, os.path.basename(real))):
+                    for made in [os.path.join(link, os.path.basename(real))] + ([] if inside else [link]):
                         if made != real and len(self.folders) < 32:
                             self.folders[made] = real
 
@@ -890,7 +892,7 @@ def _writes_interpreter(program, args, cwds, seen):
             seen.links.update([spot] + [os.path.join(spot, os.path.basename(a)) for a in plain[:-1]])
     if symlink and plain:
         if targets:
-            seen.made_link([a for a in plain if a not in targets], targets[-1], cwds)
+            seen.made_link([a for a in plain if a not in targets], targets[-1] + "/", cwds)
         else:
             seen.made_link(plain[:-1] or plain, plain[-1] if len(plain) > 1 else ".", cwds)
     return False

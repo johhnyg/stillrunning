@@ -46,6 +46,8 @@ ASKS = [
     "ln -s {V}/bin {T}/; ln -sf /bin/true {T}/bin/python3",
     "ln -sfn {V}/bin d; cp {T}/x/python3 d/",
     "ln -s {V}/bin d; echo x > ./d/python3",
+    "ln -s {V}/bin; rm -f bin/python3",
+    "ln -s -t {T}/x {V}/bin; rm -f {T}/x/bin/python3",
     "B={V}/bin; ln -s $B d; ln -sf /bin/true d/python3",
     # the words after `bash -c '…'`
     "bash -c 'ln -sf /bin/true $0' {V}/bin/python3",
@@ -84,6 +86,20 @@ PASSES = [
     "ln -s {V}/bin d; rm d",
     "ln -s {V} .venv; .venv/bin/python3 -m pip list > out.txt",
     "ln -s {T}/x d; rm -f d/python3",
+    # a link to the file itself: removing, moving or replacing the link leaves the interpreter alone
+    "ln -s {V}/bin/python3 py && ./py -V && rm py",
+    "ln -s {V}/bin/python3 py; ln -sfn {S}/node py",
+    "ln -s {V}/bin/python3 py; mv py py2",
+    "ln -s {V}/bin/python3; cp {T}/tool.sh .",
+    "ln -s {V}/bin/python3 {T}/x/; rm {T}/x/python3",
+    # the same for a link to the folder
+    "ln -s {V}/bin d; mv d e",
+    "ln -s {V}/bin d; ln -sfn {T}/x d",
+    "ln -s {V} env; rm env; ln -s {T}/x env",
+    # the link lands inside the folder named: the folder itself is not the interpreter's
+    "ln -s {V}/bin; rm -f python3",
+    "ln -s {V}/bin {T}/x/; rm -f {T}/x/python3",
+    "ln -s -t {T}/x {V}/bin; rm -f {T}/x/python3",
     "bash -c '$0 -V' {V}/bin/python3",
     "bash -c 'rm -f \"$1\"' _ build.log",
     "bash -c '\"$1\" x.py > \"$2\"' _ {V}/bin/python3 out.txt",
