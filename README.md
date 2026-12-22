@@ -275,7 +275,12 @@ the name of a setting (`token`, `password`, `…_key`) and by the value (a passw
 Telegram bot token or `?token=` in a web address). **A secret that is only part of
 the path of a web address is not recognised**, for example
 `https://hooks.example.com/services/T00/B00/SECRET`: check the kept files for
-those and remove them yourself.
+those and remove them yourself. If the package folder's `stillrunning.yaml` is a
+link, the file it leads to is cleaned and the link is deleted. Everything taken out
+of that file is saved first in `~/.stillrunning/removed-secrets-<date>.yaml`
+(readable only by you); move what you still need to your own secret store, then
+delete it. A hard link is not recognised: the file keeps its secrets under its
+other name.
 
 ## Privacy: what leaves your machine
 

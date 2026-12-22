@@ -130,6 +130,21 @@
   included.
 - A second backup never overwrites the first (`stillrunning-2.16-2.yaml`, …).
 
+### A package-folder config that is a link keeps no secrets (BUG-104, security)
+
+- **When `stillrunning.yaml` in the package folder is a link, the file it leads to is
+  cleaned, then the link is deleted.** Before, only the link was deleted: the real file kept
+  the tokens while the notice said they were gone and `setup` exited 0.
+- **Nothing is lost.** Every value taken out is saved first in a new file,
+  `~/.stillrunning/removed-secrets-<date>.yaml` (0600, never overwritten). The notice names
+  the real file, the keys taken out and where they are saved.
+- If the real file cannot be cleaned, or the values cannot be saved, nothing is taken out, the
+  link stays, and `setup` says "not finished" and exits 1. It is tried again next time.
+- The cleaned file loses its YAML comments and becomes readable only by you (0600). A file
+  with no secrets in it is not changed.
+- **Known limit:** a hard link (the same file under a second name) is not recognised. The
+  package folder's name for it is deleted, and the file keeps its secrets under the other.
+
 ### Faster on very long commands
 
 - `rm` with 2,000 names, 300 `cp` or 300 `find` in one line take about as long as before
