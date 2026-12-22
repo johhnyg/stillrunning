@@ -936,41 +936,59 @@ _TAR_PLAIN = {"--extract", "--get", "--gzip", "--gunzip", "--ungzip", "--bzip2",
               "--preserve-permissions", "--overwrite", "--keep-old-files", "--unlink-first", "--touch"}
 
 
-def _tar_leaves_interpreter(args, target, cwds, seen):
-    """Does this `tar -x` name the files it unpacks, and is none of them the
-    interpreter? Only for options known not to change which files or names come
-    out: with any other (-T, --wildcards, --transform, …) the names settle nothing."""
-    members, strip, i, folders = [], 0, 0, 0
+def _tar_words(args):
+    """→ (folders, members, strip, plain) of a `tar -x`: every folder it unpacks
+    into (each relative -C starts from the one before), the files it names, and
+    whether all its options are known not to change which files or names come out
+    (-T, --wildcards, --transform and any other option: not plain)."""
+    folders, members, strip, plain, i = [], [], 0, True, 0
+
+    def into(value):
+        folders.append(os.path.join(folders[-1], value)
+                       if folders and value[:1] not in ("~", "$", "`") else value)
+
     while i < len(args):
         arg = args[i]
         i += 1
         if arg.startswith("--"):
             name, eq, value = arg.partition("=")
-            if arg in _TAR_PLAIN:
+            folder = name == "--cd" or (len(name) > 3 and "--directory".startswith(name))
+            if not folder and name not in ("--file", "--strip-components"):
+                plain = plain and arg in _TAR_PLAIN
                 continue
-            if name not in ("--file", "--directory", "--strip-components"):
-                return False
             if not eq:
                 value = args[i] if i < len(args) else ""
                 i += 1
-            if name == "--strip-components":
-                if not re.fullmatch(r"\d{1,3}", value):
-                    return False
-                strip = int(value)
-            folders += name == "--directory"
+            if folder:
+                into(value)
+            elif name == "--strip-components":
+                plain = plain and bool(re.fullmatch(r"\d{1,3}", value))
+                strip = int(value) if plain else 0
         elif i == 1 or (arg.startswith("-") and len(arg) > 1):
             letters = arg.lstrip("-")
             for at, letter in enumerate(letters):
-                if letter in "fC":
-                    folders += letter == "C"
-                    if arg.startswith("-") and letters[at + 1:]:
-                        break                       # -C/dir, -fx.tar
-                    i += 1
-                elif letter not in "xzjJvpkmoU":
-                    return False
+                if letter in "fCTXIbKNgHVLF":           # its value: the rest of the word, or the next one
+                    value = letters[at + 1:] if arg.startswith("-") else ""
+                    attached = bool(value)
+                    if not attached:
+                        value = args[i] if i < len(args) else ""
+                        i += 1
+                    if letter == "C":
+                        into(value)
+                    plain = plain and letter in "fC"
+                    if attached:
+                        break
+                else:
+                    plain = plain and letter in "xzjJvpkmoU"
         else:
             members.append(arg)
-    if not members or folders > 1:
+    return folders or ["."], members, strip, plain
+
+
+def _tar_leaves_interpreter(args, target, cwds, seen):
+    """Does this `tar -x` name the files it unpacks, and is none of them the interpreter?"""
+    folders, members, strip, plain = _tar_words(args)
+    if not plain or not members or len(folders) > 1:
         return False
     for member in members:
         if re.search(r"[*?\[\]{}$`\\~]", member):
@@ -992,10 +1010,12 @@ def _unpacks_into_interpreter_folder(program, args, cwds, seen, fed=False):
     target = _unpack_target(program, args, any_archive=True)
     if target is None:
         return False
-    target = seen.at(target)
-    if not _is_interpreter_folder(target, cwds):
+    tar = program in ("tar", "bsdtar", "gtar")
+    target = next((t for t in map(seen.at, _tar_words(args)[0] if tar else [target])
+                   if _is_interpreter_folder(t, cwds)), None)
+    if target is None:
         return False
-    return fed or program not in ("tar", "bsdtar", "gtar") or not _tar_leaves_interpreter(args, target, cwds, seen)
+    return fed or not tar or not _tar_leaves_interpreter(args, target, cwds, seen)
 
 
 def _holds_settings(folder):
@@ -1060,7 +1080,7 @@ def _find_could_hit(args, names=None):
     return False
 
 
-def _code_touches(code, cwds):
+def _code_touches(code, cwds, seen):
     """Program text (python -c, a here-document read by an interpreter) that
     changes the protection: it loads stillrunning's own modules, or it writes
     and names a protected place in a string."""
@@ -1074,7 +1094,8 @@ def _code_touches(code, cwds):
         kinds = _path_kinds(literal, list(cwds) + [_UNKNOWN_CWD])
         if kinds & {"state", "settings", "claude_dir", "pkg"}:
             return True
-        if "interp" in kinds and (_CODE_FILE_WRITES.search(code) or _WRITER_WORD.search(code)):
+        named = "interp" in kinds or ("$" in literal and seen.names(literal, cwds))
+        if named and (_CODE_FILE_WRITES.search(code) or _WRITER_WORD.search(code)):
             return True         # not code that only runs or prints the interpreter (BUG-98)
     return False
 
@@ -1786,7 +1807,7 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                 _paths_touch_protection(cmd.here, cwds, depth + 1, seen.inner()):
             return True
         if body and _CODE_RUNNERS.match(program) and _runs_stdin_as_code(cmd) and \
-                _code_touches(body, cwds):
+                _code_touches(body, cwds, seen):
             return True         # `python3 - <<EOF` whose code rewrites the protection
         for target in cmd.writes:
             if _path_kinds(target, cwds) & {"state", "settings", "claude_dir", "pkg"}:
@@ -1812,7 +1833,7 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
         if _CODE_RUNNERS.match(program):
             for arg in args:
                 # inline code that can write: the file names it holds count as written
-                if (" " in arg or "(" in arg) and _code_touches(arg, cwds):
+                if (" " in arg or "(" in arg) and _code_touches(arg, cwds, seen):
                     return True
         plain = [a for a in args if not a.startswith("-")]
         targets = _target_dirs(program, args)            # BUG-43: written into, never a source
@@ -1938,7 +1959,9 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
             for part in parts:
                 if _paths_touch_protection(part, cwds, depth + 1, seen.inner()):
                     return True
-    return False
+    # `P=<python>; echo $(rm $P)`: read again now that P is known to be the interpreter
+    return depth < 3 and bool(seen.held) and any(
+        _paths_touch_protection(piece, cwds, depth + 1, seen.inner()) for piece in inner)
 
 
 _SELF_PROTECT_TEXT = re.compile(

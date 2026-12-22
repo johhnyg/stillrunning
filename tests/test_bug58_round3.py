@@ -115,6 +115,14 @@ ASKS = [
     "tar -xzf t.tgz -C {S} x/../python3",
     "tar -xzf t.tgz -C {V} bin",
     "echo python3 | xargs tar -xzf t.tgz -C {S} tool",
+    "tar -xzf t.tgz -C {S} python3 -C /tmp other",
+    "tar -xf x.tar -C {V} -C bin",
+    "tar xzfC t.tgz {S}",
+    "tar xzfC t.tgz {S} python3",
+    # a variable used inside a substitution or inline code
+    "P={V}/bin/python3; echo $(ln -sf /bin/true $P)",
+    "P={V}/bin/python3; echo `rm $P`",
+    "P={V}/bin/python3; python3 -c \"import os; os.remove('$P')\"",
 ]
 
 PASSES = [
@@ -165,6 +173,10 @@ PASSES = [
     "tar --extract --file=t.tgz --directory={S} --no-same-owner tool",
     "sudo tar -C {S} -xzvf t.tgz ./tool",
     "sudo tar -xzf t.tgz -C {S} --strip-components=1 tool-1.0/tool",
+    "sudo tar xzfC t.tgz {S} tool",
+    "tar -xzf t.tgz -C {T} -C x",
+    "P={V}/bin/python3; echo $($P -V)",
+    "P={V}/bin/python3; python3 -c \"import os; print('$P')\"",
 ]
 
 
