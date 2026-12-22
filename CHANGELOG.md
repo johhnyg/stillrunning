@@ -97,8 +97,16 @@
   (`ln -sf /bin/true <venv>/bin/python3`, `cp`, `mv`, a stub script), another `python*`
   beside it, the file it links to (pyenv, uv, conda), or the `pyvenv.cfg` it reads now
   asks, like a change to the package folder. So does copying, moving or unpacking a file
-  under an interpreter's name into its folder. Running or reading them does not, nor does
-  copying other files into the folder.
+  under an interpreter's name into its folder, or a whole folder's contents over it. The
+  same change made through `eval`, `find -exec`, `xargs`, a `for` loop, a variable or
+  `cd $V/bin` asks too (BUG-99). Running, reading, naming or linking to the interpreter does
+  not (`PY=<venv>/bin/python3; $PY x.py`, `ln -s <venv>/bin/python3 ./py`), nor does copying
+  other files into the folder (BUG-98). If the virtualenv links to a system Python in
+  `/usr/local/bin`, that folder counts as well: unpacking an archive or copying `$TOOL` or
+  `dist/*` there asks, because it could overwrite Python. `tar` that names the files it
+  unpacks, none of them Python, does not ask.
+- **`eval "…"` is always read.** A string that ended in a path such as `/bin/ls` or
+  `…/python3` was not, so a change to stillrunning's settings inside it passed unasked.
 - **A hook that gives no answer is blocked.** If `claude_hook.py` was emptied or replaced
   and hands control back without answering, the launcher blocks the call and says how to
   repair it (`pip install --force-reinstall stillrunning`), instead of letting it through.
