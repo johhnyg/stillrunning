@@ -262,7 +262,7 @@ def _old_config_lines() -> list:
         except OSError:  # lint: allowed-silent(gone since: nothing to name)
             continue
         others = os.name != "nt" and bool(mode & 0o077)
-        lines += [f"WARNING: {path}",
+        lines += [f"WARNING: {autosetup._shown(path)}",
                   f"  (mode {mode:04o}{', readable by other users' if others else ''}) still holds",
                   "  secrets stillrunning 2.16 kept there."]
     if lines and autosetup.disabled():

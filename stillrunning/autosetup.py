@@ -21,7 +21,9 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
+import tempfile
 import time
 from contextlib import contextmanager, redirect_stdout
 
@@ -292,20 +294,32 @@ def _secret_value(value):
     return isinstance(value, str) and bool(_SECRET_VALUE.search(value))
 
 
-def _without_secrets(value, where, removed):
+def _take(taken, path, value):
+    """Remember a value that is left out, under a name of its own."""
+    if taken is not None:
+        name, number = path, 1
+        while name in taken:            # `a.b:` and `a: {b: …}` in one file
+            number += 1
+            name = f"{path} ({number})"
+        taken[name] = value
+
+
+def _without_secrets(value, where, removed, taken=None):
     """A copy of value without the secrets stillrunning recognises; the paths
     of what was left out (never the values) go in removed. A section this
-    empties goes too (BUG-89), and so does `alert_channel: telegram` (BUG-81)."""
+    empties goes too (BUG-89), and so does `alert_channel: telegram` (BUG-81).
+    taken: a dict that gets everything left out, path → value (BUG-104)."""
     if isinstance(value, dict):
         kept = {}
         for key, item in value.items():
             path = f"{where}.{key}" if where else str(key)
             if key in _DROPPED_KEYS or _secret_name(key) or _secret_value(item):
                 removed.append(path)
+                _take(taken, path, item)
             elif not where and key == "alert_channel" and item == "telegram":
-                continue
+                _take(taken, path, item)
             else:
-                rest = _without_secrets(item, path, removed)
+                rest = _without_secrets(item, path, removed, taken)
                 if not _emptied(item, rest):
                     kept[key] = rest
         return kept
@@ -314,8 +328,9 @@ def _without_secrets(value, where, removed):
         for i, item in enumerate(value):
             if _secret_value(item):
                 removed.append(f"{where}[{i}]")
+                _take(taken, f"{where}[{i}]", item)
             else:
-                rest = _without_secrets(item, f"{where}[{i}]", removed)
+                rest = _without_secrets(item, f"{where}[{i}]", removed, taken)
                 if not _emptied(item, rest):
                     kept.append(rest)
         return kept
@@ -411,11 +426,15 @@ def _read_yaml(path):
 
 def _write_private(path, text):
     _make_folder(os.path.dirname(path))
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(text)
-    os.replace(tmp, path)
+    # a name of its own (0600), and gone after a failure: the folder may be the user's
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        _discard(tmp)
+        raise
 
 
 def _keep_token(token, source, notes):
@@ -451,6 +470,7 @@ class _Cleaned:
 
     def __init__(self):
         self.notes, self.failed, self.changed, self.had_bot = [], "", False, False
+        self.where = None       # the file the secrets were in, when the config is a link to it
 
     def fail(self, reason, note):
         self.failed = reason
@@ -501,10 +521,235 @@ def _clean_home_config(path):
     return done
 
 
+def _shown(path):
+    """The path for a message; a link with the file it leads to."""
+    return f"{path} (a link to {os.path.realpath(path)})" if os.path.islink(path) else path
+
+
+_SAVED_HEADER = ("# Values stillrunning took out of %s\n"
+                 "# Move what you still need to your own secret store, then delete this file.\n")
+
+
+def _save_removed(taken, source):
+    """Every value about to leave a file of the user's, in a file of ours. → its path."""
+    import yaml
+    text = _SAVED_HEADER % ascii(source) + yaml.safe_dump(taken, sort_keys=False)
+    if yaml.safe_load(text) != taken:
+        raise ValueError("the saved values read back different")
+    return _save_new("removed-secrets", text.encode("utf-8"))
+
+
+def _save_new(name, data):
+    """data (bytes) in a new 0600 file ~/.stillrunning/<name>-<date>.yaml, read
+    back. Never one that exists. → its path."""
+    folder = claude_hook._state_dir()
+    _make_folder(folder)
+    base = os.path.join(folder, name + time.strftime("-%Y-%m-%d"))
+    number = 1
+    while True:
+        path = f"{base}.yaml" if number == 1 else f"{base}-{number}.yaml"
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            break
+        except FileExistsError:
+            number += 1
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        with open(path, "rb") as handle:
+            if handle.read() != data:
+                raise ValueError(f"{path} reads back different")
+    except BaseException:
+        _discard(path)
+        raise
+    return path
+
+
+def _discard(path):
+    try:
+        os.unlink(path)
+    except OSError:  # lint: allowed-silent(already gone, or a 0600 file of ours stays: nothing is lost)
+        pass
+
+
+def _entry_end(node):
+    """Where the text of a YAML node ends, without the comments after it."""
+    if getattr(node, "flow_style", None) is False:      # a block of lines: where its last entry ends
+        inner = [n for item in node.value for n in (item if isinstance(item, tuple) else (item,))]
+        return max(map(_entry_end, inner), default=node.end_mark.index)
+    return node.end_mark.index
+
+
+def _texts(node):
+    """The (start, end) of every key and value in a YAML node: a # in there is no comment."""
+    if not isinstance(node.value, list):
+        return [(node.start_mark.index, node.end_mark.index)]
+    return [span for item in node.value for n in (item if isinstance(item, tuple) else (item,))
+            for span in _texts(n)]
+
+
+def _comment_lines(text, start, stop, nodes):
+    """The lines of text[start:stop] that are only a comment."""
+    spans, lines = [span for node in nodes for span in _texts(node)], ""
+    while start < stop:
+        end = text.find("\n", start, stop) + 1 or stop
+        line = text[start:end]
+        at = start + len(line) - len(line.lstrip())
+        if line.lstrip().startswith("#") and not any(a <= at < b for a, b in spans):
+            lines += line
+        start = end
+    return lines
+
+
+def _cut_entries(text, node, top=False):
+    """→ (the (start, end, comment lines inside) of every entry _without_secrets
+    leaves out, whole lines each, None for one that shares a line; was that
+    everything in this node?)"""
+    mapping = node.id == "mapping"
+    if not isinstance(node.value, list) or not node.value:
+        return [], False
+    cuts, left = [], 0
+    for entry in node.value:
+        key, item = entry if mapping else (None, entry)
+        out = isinstance(item.value, str) and _secret_value(item.value)
+        if mapping:
+            out = (out or key.value in _DROPPED_KEYS or _secret_name(key.value)
+                   or (top and key.value == "alert_channel" and item.value == "telegram"))
+        if not out:
+            inner, out = _cut_entries(text, item)
+        if not out:
+            left += 1
+            cuts += inner
+            continue
+        first = (key or item).start_mark.index
+        start = text.rfind("\n", 0, first) + 1
+        end = max(_entry_end(item), _entry_end(key) if key else 0)
+        end = len(text[:end].rstrip())
+        stop = text.find("\n", end) + 1 or len(text)
+        rest = text[end:stop].strip()
+        # another entry on the same line, before or after it
+        if text[start:first].strip() != ("" if mapping else "-") or (rest and not rest.startswith("#")):
+            cuts.append(None)
+        else:
+            cuts.append((start, stop, _comment_lines(text, start, stop, entry if mapping else (item,))))
+    return cuts, not left
+
+
+def _cut_by_line(text, kept, comments=True):
+    """text without the lines of the entries that hold secrets; the comment lines
+    inside those entries stay in place (comments=False: they go too), and every
+    other line. None when that does not give exactly the settings in kept."""
+    import yaml
+    try:
+        cuts, _all = _cut_entries(text, yaml.compose(text, Loader=yaml.SafeLoader), top=True)
+        if None in cuts:
+            return None
+        for start, stop, inside in sorted(set(cuts), reverse=True):
+            text = text[:start] + (inside if comments else "") + text[stop:]
+        return text if (yaml.safe_load(text) or {}) == kept else None
+    except (ValueError, yaml.YAMLError):  # lint: allowed-silent(the caller rewrites the file and says so)
+        return None
+
+
+def _copy_beside(path, data):
+    """data (bytes) in a temp file beside path, with path's mode and owner:
+    ready to take its place. → the temp file."""
+    was = os.stat(path)
+    # by its mode too: with sudo every file is writable
+    if not was.st_mode & stat.S_IWUSR or not os.access(path, os.W_OK):
+        raise PermissionError(13, "it is read-only")
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if hasattr(os, "chown"):        # with sudo, the file stays its owner's
+            os.chown(tmp, was.st_uid, was.st_gid)
+        os.chmod(tmp, stat.S_IMODE(was.st_mode))
+    except BaseException:
+        _discard(tmp)
+        raise
+    return tmp
+
+
+def _clean_linked_file(path, saved, done):
+    """The package folder's config is a link: take the secrets out of the user's
+    own file it leads to, and nothing else, after saving the values and the whole
+    file as it was (BUG-104)."""
+    import yaml
+    real = os.path.realpath(path)
+    with open(real, "rb") as handle:
+        before = handle.read()
+    text = before.decode("utf-8")
+    data = yaml.safe_load(text)
+    data = data if isinstance(data, dict) else {}
+    taken = {}
+    kept = _without_secrets(data, "", [], taken)
+    if not taken:
+        return
+    after = _cut_by_line(text, kept)
+    said = ["  The cleaned file's other settings and comment lines did not change;",
+            "  check its comments for old secrets yourself.",
+            "  A comment on the same line as a removed setting is only in that copy."]
+    if after is None:       # a comment left in place would become part of the text above it
+        after = _cut_by_line(text, kept, comments=False)
+        said = ["  The cleaned file's other settings did not change. Comments inside a removed block are only in that copy;",
+                "  check its comments for old secrets yourself."]
+    if after is None:
+        after = yaml.safe_dump(kept, sort_keys=False)
+        said = ["  It had to be rewritten: its comments are only in that copy."]
+    tmp, copies = _copy_beside(real, after.encode("utf-8")), []
+    try:
+        original = _save_new("original-config", before)
+        copies.append(original)
+        store = _save_removed(taken, real)
+        copies.append(store)
+        os.replace(tmp, real)
+    except BaseException:
+        if os.path.lexists(tmp):    # not swapped (Ctrl-C can come just after): the values are where they were
+            for each in copies + [tmp]:
+                _discard(each)
+        raise
+    done.changed, done.where = True, real
+    moved = [k for k in _TOKEN_KEYS if saved and str(data.get(k) or "").strip() == saved]
+    done.notes.append(f"  {path} was a link to {real}.")
+    done.notes.append("  Taken out of that file: " + ", ".join(
+        f"{k} (also moved to {CANONICAL})" if k in moved else k for k in taken) + ".")
+    done.notes.append(f"  Their values are saved, readable only by you, in {store}.")
+    done.notes.append(f"  The whole file as it was is saved, readable only by you, in {original}.")
+    done.notes += said
+    done.notes.append("  Move what you still need to your own secret store, then delete those two files.")
+    done.notes.append("  If the cleaned file is in git, its history still has the old values.")
+
+
+def _earlier_copies(notes):
+    """Notice lines for the saved copies the notes do not name yet: a run that was
+    interrupted after the swap never told anyone about its own (QA N2)."""
+    folder = claude_hook._state_dir()
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:  # lint: allowed-silent(a hint only: the link is gone and the file is clean)
+        return []
+    copies = [os.path.join(folder, name) for name in names
+              if re.fullmatch(r"(original-config|removed-secrets)-\d{4}-\d\d-\d\d(-\d+)?\.yaml", name)]
+    copies = [path for path in copies if not os.path.islink(path)       # a link is never ours
+              and not any(path in note for note in notes)]
+    if not copies:
+        return []
+    return ["  Also saved earlier, with old secrets in them (delete them once you have what you need):"] + [
+        f"    {path}" for path in copies]
+
+
 def _clean_package_config(path):
-    """stillrunning.yaml in the package folder: token out, then the file goes (BUG-34)."""
+    """stillrunning.yaml in the package folder: token out, then the file goes
+    (BUG-34). Of a link, the file it leads to is cleaned and the link goes."""
     import yaml
     done, home_yaml = _Cleaned(), _home_yaml()
+    link, clean = os.path.islink(path), False
+    shown = _shown(path)
     try:
         data = _read_yaml(path)
         done.had_bot = any(data.get(k) for k in _BOT_KEYS)
@@ -519,19 +764,33 @@ def _clean_package_config(path):
             _write_private(home_yaml, yaml.safe_dump(monitor, sort_keys=False))
             done.notes.append(f"  Your monitor settings (no secrets) were kept in {home_yaml}.")
         backup, removed = _back_up(data)
+        if link:
+            _clean_linked_file(path, saved, done)
+            clean = True
         os.remove(path)
         done.changed = True
-        done.notes.append(f"  Deleted {path} (it kept secrets in the package folder).")
+        done.notes.append(f"  Deleted the link {path}." if link else
+                          f"  Deleted {path} (it kept secrets in the package folder).")
         done.notes.append("  A copy without the secrets stillrunning recognises,")
         done.notes.append(f"  readable only by you: {backup}")
-        done.notes += _rotate_lines(removed, data, saved, "that copy")
+        if link:
+            done.notes += _earlier_copies(done.notes)
+        else:
+            done.notes += _rotate_lines(removed, data, saved, "that copy")
     except _BackupFailed as exc:
-        done.fail("backup", f"  Could not back up {path} ({exc}), so it was not deleted. "
+        done.fail("backup", f"  Could not back up {shown} ({exc}), so it was not deleted. "
                             "It is still there and may hold secrets.")
     except (OSError, ValueError, yaml.YAMLError) as exc:
         why = getattr(exc, "strerror", None) or str(exc)
-        done.fail(_reason(exc), f"  Could not delete {path} ({why}). It is still there and may "
-                                "hold secrets: delete it yourself.")
+        if clean:
+            done.fail(_reason(exc), f"  Could not delete the link {path} ({why}). "
+                                    "The file it leads to holds none of those secrets any more.")
+        elif link:
+            done.fail(_reason(exc), f"  Could not clean {shown} ({why}). Nothing was taken out of "
+                                    "that file, and it may hold secrets.")
+        else:
+            done.fail(_reason(exc), f"  Could not delete {path} ({why}). It is still there and may "
+                                    "hold secrets: delete it yourself.")
     return done
 
 
@@ -594,7 +853,7 @@ def _migrate(explicit=False):
                 continue                        # said before; `status` keeps naming the file
         notes += done.notes
         if done.had_bot:
-            (bot_gone if done.changed else bot_left).append(path)
+            (bot_gone if done.changed else bot_left).append(done.where or path)
 
     if bot_gone or bot_left:
         said = ["stillrunning: Telegram alerts were removed in 2.17.0."]
@@ -723,8 +982,10 @@ def run(explicit=False):
                 # BUG-91: the layers are on, but setup has not done its job: never "protected"
                 code = EXIT_ERROR
                 head = "stillrunning: setup is not finished: secrets from an older version are still in"
-                notes[:0] = [f"  {path}" for path in left] + [
-                    "  The reason is above. Fix that (or delete the file), then run: stillrunning setup",
+                notes[:0] = [f"  {_shown(path)}" for path in left] + [
+                    "  The reason is above. Fix that (or delete the file"
+                    + (" itself, not only the link" if any(map(os.path.islink, left)) else "")
+                    + "), then run: stillrunning setup",
                     "  Installs are checked by: " + " + ".join(covered)
                     + ". Undo: stillrunning uninstall"]
         elif problems:

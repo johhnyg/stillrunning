@@ -130,6 +130,32 @@
   included.
 - A second backup never overwrites the first (`stillrunning-2.16-2.yaml`, …).
 
+### A package-folder config that is a link keeps no secrets (BUG-104, security)
+
+- **When `stillrunning.yaml` in the package folder is a link, the file it leads to is
+  cleaned, then the link is deleted.** Before, only the link was deleted: the real file kept
+  the tokens while the notice said they were gone and `setup` exited 0.
+- **Nothing is lost.** Before the file changes, two new files are saved in `~/.stillrunning/`
+  (0600, never overwritten): `original-config-<date>.yaml`, the whole file byte for byte, and
+  `removed-secrets-<date>.yaml`, the values taken out. The notice names the real file, the
+  keys taken out and both saved files.
+- **Only the entries that hold secrets leave.** The other settings and the comment lines stay
+  byte for byte, also the comment lines inside a block that is removed whole. So a secret in a
+  comment stays: check for those yourself. Only in the saved copy, and the notice says so:
+  - a comment on the same line as a removed setting;
+  - comments inside a removed block that cannot stay there safely (they would become part of
+    the text above them);
+  - all comments, when a secret shares its line with something else: the file is then rewritten.
+- If a run is interrupted before it can say where the copies are, the next one that deletes the
+  link names them.
+- The file keeps its mode and owner. If they cannot be kept, or the file is read-only, it is
+  left alone. The Claude Code hook no longer changes the mode of a config that is a link.
+- If the real file cannot be cleaned, or the values cannot be saved, nothing is taken out, the
+  link stays, and `setup` says "not finished" and exits 1. It is tried again next time.
+- A file with no secrets in it is not changed.
+- **Known limit:** a hard link (the same file under a second name) is not recognised. The
+  package folder's name for it is deleted, and the file keeps its secrets under the other.
+
 ### Faster on very long commands
 
 - `rm` with 2,000 names, 300 `cp` or 300 `find` in one line take about as long as before
