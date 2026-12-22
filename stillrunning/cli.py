@@ -209,7 +209,7 @@ def _monitor_configs():
     2.16.0 wrote it, and the backup the 2.17 upgrade made of the package copy."""
     from . import autosetup
     for path in (PACKAGE_CONFIG_FILE, Path.home() / ".stillrunning" / "stillrunning.yaml",
-                 Path(autosetup.backup_path())):
+                 *map(Path, autosetup.backup_paths())):
         try:
             with open(path, encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
@@ -238,30 +238,35 @@ def _monitor_removed(path: Path) -> int:
     print("  Stop the service that ran `stillrunning`. To keep monitoring, pin stillrunning<2.17 "
           "and restore your full config where 2.16 reads it.", file=sys.stderr)
     from . import autosetup
-    if os.path.exists(autosetup.backup_path()):
+    backups = autosetup.backup_paths()
+    if backups:
         print(f"  The package folder's config was saved, without its secrets, to "
-              f"{autosetup.backup_path()}.", file=sys.stderr)
+              f"{', '.join(backups)}.", file=sys.stderr)
     print("  Package protection: stillrunning status", file=sys.stderr)
     return EXIT_ERROR
 
 
 def _old_config_lines() -> list:
-    """QA X3-1b: the package folder's stillrunning.yaml from 2.16 (bot token,
-    api_token, Anthropic key, e-mail). Setup moves the secrets out and deletes
-    it; while it is there (STILLRUNNING_NO_AUTO_SETUP set, or the delete
-    failed), status and --doctor name it. Reads only the file's mode."""
+    """QA X3-1b: 2.16's stillrunning.yaml (bot token, api_token, Anthropic key,
+    e-mail) in the package folder, and the one in ~/.stillrunning (BUG-91).
+    Setup takes the secrets out; while one still holds any
+    (STILLRUNNING_NO_AUTO_SETUP set, or the clean-up failed), status and
+    --doctor name it. Changes nothing."""
     from . import autosetup
-    try:
-        mode = os.stat(PACKAGE_CONFIG_FILE).st_mode & 0o777
-    except OSError:
-        return []
-    others = os.name != "nt" and bool(mode & 0o077)
-    lines = [f"WARNING: {PACKAGE_CONFIG_FILE}",
-             f"  (mode {mode:04o}{', readable by other users' if others else ''}) still holds",
-             "  secrets stillrunning 2.16 kept there."]
-    if autosetup.disabled():
+    lines = []
+    for path in autosetup.files_with_secrets():
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:  # lint: allowed-silent(gone since: nothing to name)
+            continue
+        others = os.name != "nt" and bool(mode & 0o077)
+        lines += [f"WARNING: {path}",
+                  f"  (mode {mode:04o}{', readable by other users' if others else ''}) still holds",
+                  "  secrets stillrunning 2.16 kept there."]
+    if lines and autosetup.disabled():
         lines.append("  Nothing was changed: STILLRUNNING_NO_AUTO_SETUP is set.")
-    lines.append("  To move them out and delete it: stillrunning setup")
+    if lines:
+        lines.append("  To take them out: stillrunning setup (it says why if it cannot)")
     return lines
 
 
@@ -341,9 +346,10 @@ def run_doctor() -> int:
     if old_config:
         for line in old_config:
             print("  " + line)
-        warnings.append(f"Old config with secrets: {PACKAGE_CONFIG_FILE}")
+        warnings.append("Old config with secrets: " + ", ".join(
+            line[len("WARNING: "):] for line in old_config if line.startswith("WARNING: ")))
     else:
-        print("  [OK] None in the package folder")
+        print("  [OK] None with secrets")
 
     print("\n" + "=" * 50)
     if issues:

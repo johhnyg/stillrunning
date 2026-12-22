@@ -842,7 +842,7 @@ stillrunning remember / forget      # "don't ask again" — switched off in this
 | Code | Meaning |
 |---|---|
 | 0 | At least one layer checks installs: the Claude Code hook is ON, or the pip/npm wrappers are in your bash/zsh startup files (they work in new terminals). |
-| 1 | A step failed (for example the home directory is not writable). Never reported as protected. |
+| 1 | A step failed (for example the home directory is not writable), or an old 2.16 config file still holds secrets that could not be taken out (the output names it). Never reported as protected. |
 | 4 | **Nothing checks the packages you install**: Claude Code was not found and the wrappers could not be added (Windows, no bash or zsh), or you removed them with `stillrunning uninstall`. The output says which. |
 
 Setup asks no questions, so it behaves the same with or without a terminal,

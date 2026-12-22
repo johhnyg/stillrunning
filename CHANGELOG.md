@@ -27,7 +27,7 @@
   `stillrunning-scan` and `stillrunning-intercept` are gone, and nothing reads
   `TELEGRAM_*` from `.env` files. `stillrunning-intercept` itself stays (it is an install
   check, not a monitor) and now reads the token the same way every command does.
-- **Upgrade, once, on the first 2.17 run** (skipped with `STILLRUNNING_NO_AUTO_SETUP=1`):
+- **Upgrade, on the first 2.17 run in each virtualenv** (skipped with `STILLRUNNING_NO_AUTO_SETUP=1`):
   `telegram_bot_token`, `telegram_chat_id` and `email` are taken out of
   `~/.stillrunning/stillrunning.yaml`. A token in the package folder's `stillrunning.yaml`
   is copied to `~/.stillrunning/config.json` (0600) and read back, the file is copied to
@@ -117,6 +117,18 @@
   and only over a launcher stillrunning itself once wrote. With
   `STILLRUNNING_NO_AUTO_SETUP=1`, or if you only use Claude Code and run no stillrunning
   command, it stays; run `stillrunning --hook-claude-code` then.
+
+### Old secrets are cleaned per file, not once per home folder (BUG-91, security)
+
+- **Every old config file is cleaned, whenever it turns up.** The clean-up ran once and then
+  marked the whole home folder as done, so a second virtualenv, a first try that failed, or a
+  downgrade and second upgrade kept their bot token, API token and keys. Now the files
+  decide: any command (and `stillrunning setup`) cleans what still holds a secret.
+- **`stillrunning setup` does not say "protected" and exits 1 while a secret remains.** It
+  names the file and the reason. A clean-up that fails is explained once, not on every
+  command; `status` and `--doctor` keep naming the file, `~/.stillrunning/stillrunning.yaml`
+  included.
+- A second backup never overwrites the first (`stillrunning-2.16-2.yaml`, …).
 
 ### Polish after the QA rounds (BUG-83 to BUG-85, BUG-87 to BUG-90, BUG-55, BUG-69, BUG-81)
 

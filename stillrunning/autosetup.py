@@ -246,7 +246,6 @@ def _copy_legacy_token(notes):
 
 # ── the 2.17.0 upgrade: Telegram and the monitor are gone (D2) ──
 
-MIGRATION = "2.17.0"
 _BOT_KEYS = ("telegram_bot_token", "telegram_chat_id")
 # Keys only the removed monitor used that hold secrets or an address.
 _DROPPED_KEYS = _BOT_KEYS + ("email",)
@@ -341,8 +340,35 @@ def _rotate_lines(removed, data, saved, where):
 
 
 def backup_path():
-    """Where the package folder's config is copied before it is deleted."""
+    """Where the package folder's config is copied before it is deleted. A second
+    virtualenv's goes beside it: stillrunning-2.16-2.yaml, … (BUG-91)."""
     return os.path.join(claude_hook._state_dir(), "backup", "stillrunning-2.16.yaml")
+
+
+def backup_paths():
+    """The backups that exist, oldest name first."""
+    found, base = [], backup_path()
+    number = 1
+    path = base
+    while os.path.exists(path):
+        found.append(path)
+        number += 1
+        path = f"{base[:-len('.yaml')]}-{number}.yaml"
+    return found
+
+
+def _free_backup_path(kept):
+    """A backup that already says the same, or the first name not in use: one
+    virtualenv's settings never overwrite another's."""
+    import yaml
+    taken = backup_paths()
+    for path in taken:
+        try:
+            if _read_yaml(path) == kept:
+                return path
+        except (OSError, ValueError, yaml.YAMLError):  # lint: allowed-silent(not ours to overwrite → the next name)
+            continue
+    return f"{backup_path()[:-len('.yaml')]}-{len(taken) + 1}.yaml" if taken else backup_path()
 
 
 class _BackupFailed(Exception):
@@ -353,9 +379,9 @@ def _back_up(data):
     """Save a copy of the package folder's config (0600) without its secrets
     and read it back. → (its path, the key paths left out; never values)."""
     import yaml
-    path = backup_path()
     removed = []
     kept = _without_secrets(data, "", removed)
+    path = _free_backup_path(kept)
     try:
         _write_private(path, yaml.safe_dump(kept, sort_keys=False))
         if _read_yaml(path) != kept:
@@ -404,85 +430,154 @@ def _keep_token(token, source, notes):
         return saved
     except (OSError, ValueError) as exc:
         notes.append(f"  Could not copy the token from {source} to {CANONICAL} "
-                     f"({exc}); {source} was left as it is.")
+                     f"({exc}); it stays in {source}.")
         return None
 
 
-def _migrate():
-    """Once, on the first 2.17 run: take the Telegram keys and the e-mail
-    address out of stillrunning's own config files, move a token out of the
-    package folder (BUG-34) and delete the package folder's copy. `.env` files
-    are never opened for writing. Call with the lock held. → lines to show."""
-    import yaml
-    from . import cli
-    marker = load_marker()
-    if marker.get("migrated") == MIGRATION:
-        return []
-    notes, bot_gone, bot_left = [], [], []      # files the bot token left / is still in
-    home_yaml = os.path.join(claude_hook._state_dir(), "stillrunning.yaml")
+class _Cleaned:
+    """What one clean-up of one file did. `failed` names the reason in a way
+    that stays the same from run to run ("" = nothing failed)."""
 
-    # ~/.stillrunning/stillrunning.yaml: a token goes to config.json, the
-    # secrets 2.17 never reads leave (QA X3-6), the rest stays.
-    has_bot = False
+    def __init__(self):
+        self.notes, self.failed, self.changed, self.had_bot = [], "", False, False
+
+    def fail(self, reason, note):
+        self.failed = reason
+        self.notes.append(note)
+
+
+def _home_yaml():
+    return os.path.join(claude_hook._state_dir(), "stillrunning.yaml")
+
+
+def _reason(exc):
+    return f"{type(exc).__name__} {getattr(exc, 'errno', None) or ''}".strip()
+
+
+def _clean_home_config(path):
+    """~/.stillrunning/stillrunning.yaml: a token goes to config.json, the
+    secrets 2.17 never reads leave (QA X3-6), the rest stays."""
+    import yaml
+    done = _Cleaned()
     try:
-        data = _read_yaml(home_yaml) if os.path.exists(home_yaml) else {}
-        has_bot = any(data.get(k) for k in _BOT_KEYS)
+        data = _read_yaml(path)
+        done.had_bot = any(data.get(k) for k in _BOT_KEYS)
         removed = []
         kept = _without_secrets(data, "", removed)
-        if removed or data.get("alert_channel") == "telegram":
-            token = str(data.get("api_token") or data.get("token") or "").strip()
-            saved = _keep_token(token, home_yaml, notes) if token else None
-            if token and saved is None:     # the token could not go elsewhere: it stays
-                for key in _TOKEN_KEYS:
-                    if key in data:
-                        kept[key] = data[key]
-                        removed.remove(key)
-            _write_private(home_yaml, yaml.safe_dump(kept, sort_keys=False))
-            notes += _rotate_lines(removed, data, saved, home_yaml)
-            if has_bot:
-                bot_gone.append(home_yaml)
+        if kept == data:
+            return done
+        token = str(data.get("api_token") or data.get("token") or "").strip()
+        saved = _keep_token(token, path, done.notes) if token else None
+        if token and saved is None:     # the token could not go elsewhere: it stays
+            done.failed = "token"
+            for key in _TOKEN_KEYS:
+                if key in data:
+                    kept[key] = data[key]
+                    removed.remove(key)
+        if kept != data:
+            _write_private(path, yaml.safe_dump(kept, sort_keys=False))
+            done.changed = True
+            done.notes += _rotate_lines(removed, data, saved, path)
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        notes.append(f"  Could not clean {home_yaml} ({type(exc).__name__}: {exc}).")
-        if has_bot:
-            bot_left.append(home_yaml)
+        done.fail(_reason(exc), f"  Could not clean {path} ({type(exc).__name__}: {exc}). "
+                                "It may still hold secrets.")
+    return done
 
-    # stillrunning.yaml in the package folder: token out, then the file goes.
-    package_yaml = str(cli.PACKAGE_CONFIG_FILE)
-    if os.path.exists(package_yaml):
-        has_bot = False
+
+def _clean_package_config(path):
+    """stillrunning.yaml in the package folder: token out, then the file goes (BUG-34)."""
+    import yaml
+    done, home_yaml = _Cleaned(), _home_yaml()
+    try:
+        data = _read_yaml(path)
+        done.had_bot = any(data.get(k) for k in _BOT_KEYS)
+        token = str(data.get("api_token") or data.get("token") or "").strip()
+        saved = _keep_token(token, path, done.notes) if token else None
+        if token and saved is None:
+            raise OSError("its token could not be kept elsewhere first")
+        monitor = _without_secrets(data, "", [])
+        if any(monitor.get(k) for k in ("processes", "log_files", "health_file")) \
+                and not os.path.exists(home_yaml):
+            # keep the monitor settings (no secrets) where `stillrunning` still finds them
+            _write_private(home_yaml, yaml.safe_dump(monitor, sort_keys=False))
+            done.notes.append(f"  Your monitor settings (no secrets) were kept in {home_yaml}.")
+        backup, removed = _back_up(data)
+        os.remove(path)
+        done.changed = True
+        done.notes.append(f"  Deleted {path} (it kept secrets in the package folder).")
+        done.notes.append("  A copy without the secrets stillrunning recognises,")
+        done.notes.append(f"  readable only by you: {backup}")
+        done.notes += _rotate_lines(removed, data, saved, "that copy")
+    except _BackupFailed as exc:
+        done.fail("backup", f"  Could not back up {path} ({exc}), so it was not deleted. "
+                            "It is still there and may hold secrets.")
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        why = getattr(exc, "strerror", None) or str(exc)
+        done.fail(_reason(exc), f"  Could not delete {path} ({why}). It is still there and may "
+                                "hold secrets: delete it yourself.")
+    return done
+
+
+def _old_configs():
+    """→ [(path, its clean-up)] of 2.16's config files that exist here. The
+    package folder's belongs to this virtualenv: another one has its own (BUG-91)."""
+    from . import cli
+    both = [(_home_yaml(), _clean_home_config), (str(cli.PACKAGE_CONFIG_FILE), _clean_package_config)]
+    return [(path, clean) for path, clean in both if os.path.exists(path)]
+
+
+def _needs_cleaning(path, clean):
+    """The package folder's file always goes; the home folder's stays once it is clean."""
+    if clean is _clean_package_config:
+        return True
+    import yaml
+    try:
+        data = _read_yaml(path)
+        return _without_secrets(data, "", []) != data
+    except (OSError, ValueError, yaml.YAMLError):
+        return True
+
+
+def files_with_secrets():
+    """The old config files that still hold something the clean-up takes out, or
+    that cannot be read, so they may. Read-only."""
+    import yaml
+    left = []
+    for path, _clean in _old_configs():
+        removed = []
         try:
-            data = _read_yaml(package_yaml)
-            has_bot = any(data.get(k) for k in _BOT_KEYS)
-            token = str(data.get("api_token") or data.get("token") or "").strip()
-            saved = _keep_token(token, package_yaml, notes) if token else None
-            safe = saved is not None or not token
-            monitor = _without_secrets(data, "", [])
-            if safe and any(monitor.get(k) for k in ("processes", "log_files", "health_file")) \
-                    and not os.path.exists(home_yaml):
-                # keep the monitor settings (no secrets) where `stillrunning` still finds them
-                _write_private(home_yaml, yaml.safe_dump(monitor, sort_keys=False))
-                notes.append(f"  Your monitor settings (no secrets) were kept in {home_yaml}.")
-            if not safe:
-                raise OSError("its token could not be kept elsewhere first")
-            backup, removed = _back_up(data)
-            os.remove(package_yaml)
-            notes.append(f"  Deleted {package_yaml} (it kept secrets in the package folder).")
-            notes.append("  A copy without the secrets stillrunning recognises,")
-            notes.append(f"  readable only by you: {backup}")
-            notes += _rotate_lines(removed, data, saved, "that copy")
-            if has_bot:
-                bot_gone.append(package_yaml)
-        except _BackupFailed as exc:
-            notes.append(f"  Could not back up {package_yaml} ({exc}), so it was not deleted. "
-                         "It is still there and may hold secrets.")
-            if has_bot:
-                bot_left.append(package_yaml)
-        except (OSError, ValueError, yaml.YAMLError) as exc:
-            why = getattr(exc, "strerror", None) or str(exc)
-            notes.append(f"  Could not delete {package_yaml} ({why}). It is still there and may "
-                         "hold secrets: delete it yourself.")
-            if has_bot:
-                bot_left.append(package_yaml)
+            _without_secrets(_read_yaml(path), "", removed)
+        except (OSError, ValueError, yaml.YAMLError):
+            removed = [path]
+        if removed:
+            left.append(path)
+    return left
+
+
+def _migrate(explicit=False):
+    """Take the Telegram keys, the e-mail address and every secret out of
+    stillrunning's own 2.16 config files, move a token to config.json and delete
+    the package folder's copy. The files decide, on every run: a second
+    virtualenv, a repaired failure or a second upgrade is cleaned too (BUG-91).
+    A failure is said in full when it is new, and always by `setup`. `.env`
+    files are never opened for writing. Call with the lock held. → lines to show."""
+    marker = load_marker()
+    known = marker.get("cleanup_failed")
+    known = known if isinstance(known, dict) else {}
+    failed = {path: why for path, why in known.items() if os.path.exists(path)}
+    notes, bot_gone, bot_left = [], [], []      # files the bot token left / is still in
+    for path, clean in _old_configs():
+        failed.pop(path, None)
+        if not _needs_cleaning(path, clean):
+            continue
+        done = clean(path)
+        if done.failed:
+            failed[path] = done.failed
+            if not explicit and not done.changed and known.get(path) == done.failed:
+                continue                        # said before; `status` keeps naming the file
+        notes += done.notes
+        if done.had_bot:
+            (bot_gone if done.changed else bot_left).append(path)
 
     if bot_gone or bot_left:
         said = ["stillrunning: Telegram alerts were removed in 2.17.0."]
@@ -495,13 +590,13 @@ def _migrate():
         notes.insert(0, " ".join(said))
     elif notes:
         notes.insert(0, "stillrunning: 2.17.0 tidied its config files:")
-    marker = load_marker()
-    marker["migrated"] = MIGRATION
-    marker.setdefault("version", 1)
-    try:
-        _save_marker(marker)
-    except OSError as exc:
-        notes.append(f"  (could not save {_marker_path()}: {exc}; this runs again next time)")
+    if failed != known:
+        marker["cleanup_failed"] = failed
+        marker.setdefault("version", 1)
+        try:
+            _save_marker(marker)
+        except OSError as exc:
+            notes.append(f"  (could not save {_marker_path()}: {exc}; this is said again next time)")
     return notes
 
 
@@ -541,7 +636,7 @@ def run(explicit=False):
                             "does not exist. Set HOME to a writable folder and run "
                             "`stillrunning setup` again."]
     with _locked():
-        upgrade = _migrate() + _refresh_own_files(explicit)
+        upgrade = _migrate(explicit) + _refresh_own_files(explicit)
         marker = load_marker()
         if not explicit and marker.get("outcome") == PROTECTED:
             return 0, upgrade               # another run finished first
@@ -602,6 +697,15 @@ def run(explicit=False):
         elif covered:
             outcome, code = PROTECTED, 0
             head = "stillrunning: protected " + " + ".join(covered) + ". Undo: stillrunning uninstall"
+            left = files_with_secrets()
+            if left:
+                # BUG-91: the layers are on, but setup has not done its job: never "protected"
+                code = EXIT_ERROR
+                head = "stillrunning: setup is not finished: secrets from an older version are still in"
+                notes[:0] = [f"  {path}" for path in left] + [
+                    "  The reason is above. Fix that (or delete the file), then run: stillrunning setup",
+                    "  Installs are checked by: " + " + ".join(covered)
+                    + ". Undo: stillrunning uninstall"]
         elif problems:
             outcome, code = FAILED, EXIT_ERROR
             head = "stillrunning: NOT protected: " + "; ".join(problems) + "."
@@ -631,7 +735,7 @@ def run(explicit=False):
         try:
             _save_marker({"version": 1, "outcome": outcome, "at": int(time.time()),
                           "agents": sorted(keys), "removed": sorted(removed),
-                          "migrated": load_marker().get("migrated")})
+                          "cleanup_failed": load_marker().get("cleanup_failed") or {}})
         except OSError as exc:
             if outcome in (PROTECTED, PARTIAL):
                 notes.append(f"  (could not save {_marker_path()}: {exc}; this check runs again next time)")
@@ -650,7 +754,7 @@ def run_automatic(argv):
     try:
         if wanted(argv):
             _code, lines = run(explicit=False)          # migrates first
-        elif load_marker().get("migrated") != MIGRATION or _own_files_outdated():
+        elif any(_needs_cleaning(*old) for old in _old_configs()) or _own_files_outdated():
             with _locked():
                 lines = _migrate() + _refresh_own_files()
         else:
