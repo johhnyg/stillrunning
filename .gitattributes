@@ -1,0 +1,3 @@
+# Compared byte for byte by the tests: git must not change their line ends (Windows).
+tests/fixtures/** -text
+stillrunning.yaml.example -text

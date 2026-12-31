@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from stillrunning import autosetup
 from test_bug91_cleanup_per_file import machine  # noqa: F401  (fixture)
 from test_bug104_linked_package_config import refuse, saved
 from test_bug104_nothing_else_changes import originals
@@ -109,6 +110,17 @@ def test_ctrl_c_around_the_delete_loses_nothing(machine, monkeypatch, capsys, do
 
 
 # ── the example config stillrunning shipped ──
+
+def test_the_compared_files_have_their_exact_bytes():
+    """Git on Windows turned them into CRLF, so the tests below compared a file
+    stillrunning never shipped. .gitattributes keeps them as they are."""
+    texts = [p for p in (HERE / "fixtures").rglob("*") if p.is_file() and p.suffix != ".gz"]
+    texts += SHIPPED.values()
+    changed = sorted({p.name for p in texts if b"\r" in p.read_bytes()})
+    assert not changed, f"line ends changed by the checkout (see .gitattributes): {changed}"
+    for version, path in SHIPPED.items():
+        assert autosetup._is_shipped_config(path), f"{path.name} is not the {version} file"
+
 
 @pytest.mark.parametrize("command", ["status", "setup"])
 @pytest.mark.parametrize("version", SHIPPED)
