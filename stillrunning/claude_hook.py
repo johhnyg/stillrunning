@@ -6,10 +6,13 @@ Stdlib only. The hook runs THIS FILE BY PATH (`python -I -S claude_hook.py`),
 never through the `stillrunning` package, so a command that installs nothing
 costs one interpreter start and no network call.
 """
+import collections
+import contextlib
 import fnmatch
 import json
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -728,10 +731,13 @@ class _InterpreterNames:
         self.values = {} if values is None else values          # name → its last few values
         self.folders = {} if folders is None else folders       # link → the folder it leads to
         self.here = list(here)
+        self.changed = False        # an earlier command may have changed files (BUG-129)
 
     def inner(self):
         """For a command inside this one (`eval "…"`): its own `cd` stays there."""
-        return _InterpreterNames(self.held, self.links, self.folder, self.values, self.folders, self.here)
+        new = _InterpreterNames(self.held, self.links, self.folder, self.values, self.folders, self.here)
+        new.changed = self.changed
+        return new
 
     def nested(self, given, cwds):
         """For `bash -c '…' A B`: there $0 is A, $1 is B and "$@" is B. What that
@@ -741,6 +747,7 @@ class _InterpreterNames:
         new = _InterpreterNames({n for n in self.held if own(n)}, self.links, self.folder,
                                 {n: list(v) for n, v in self.values.items() if own(n)},
                                 self.folders, self.here)
+        new.changed = self.changed
         for at, word in enumerate(given):
             new.set(str(at), word, cwds)
             if at and str(at) in new.held:
@@ -1046,12 +1053,17 @@ _TAR_PLAIN = {"--extract", "--get", "--gzip", "--gunzip", "--ungzip", "--bzip2",
               "--preserve-permissions", "--overwrite", "--keep-old-files", "--unlink-first", "--touch"}
 
 
+_TarWords = collections.namedtuple("_TarWords", "folders members strip plain archives printed")
+
+
 def _tar_words(args):
-    """→ (folders, members, strip, plain) of a `tar -x`: every folder it unpacks
-    into (each relative -C starts from the one before), the files it names, and
-    whether all its options are known not to change which files or names come out
-    (-T, --wildcards, --transform and any other option: not plain)."""
+    """→ folders, members, strip, plain, archives, printed of a `tar -x`: every
+    folder it unpacks into (each relative -C starts from the one before), the files
+    it names, whether all its options are known not to change which files or names
+    come out (-T, --wildcards, --transform and any other option: not plain), its
+    archives (-f), and whether it prints the files instead of writing them (-O)."""
     folders, members, strip, plain, i = [], [], 0, True, 0
+    archives, printed = [], False
 
     def into(value):
         folders.append(os.path.join(folders[-1], value)
@@ -1065,12 +1077,15 @@ def _tar_words(args):
             folder = name == "--cd" or (len(name) > 3 and "--directory".startswith(name))
             if not folder and name not in ("--file", "--strip-components"):
                 plain = plain and arg in _TAR_PLAIN
+                printed = printed or arg == "--to-stdout"
                 continue
             if not eq:
                 value = args[i] if i < len(args) else ""
                 i += 1
             if folder:
                 into(value)
+            elif name == "--file":
+                archives.append(value)
             elif name == "--strip-components":
                 plain = plain and bool(re.fullmatch(r"\d{1,3}", value))
                 strip = int(value) if plain else 0
@@ -1085,19 +1100,22 @@ def _tar_words(args):
                         i += 1
                     if letter == "C":
                         into(value)
+                    elif letter == "f":
+                        archives.append(value)
                     plain = plain and letter in "fC"
                     if attached:
                         break
                 else:
                     plain = plain and letter in "xzjJvpkmoU"
+                    printed = printed or letter == "O"
         else:
             members.append(arg)
-    return folders or ["."], members, strip, plain
+    return _TarWords(folders or ["."], members, strip, plain, archives, printed)
 
 
 def _tar_leaves_interpreter(args, target, cwds, seen):
     """Does this `tar -x` name the files it unpacks, and is none of them the interpreter?"""
-    folders, members, strip, plain = _tar_words(args)
+    folders, members, strip, plain = _tar_words(args)[:4]
     if not plain or not members or len(folders) > 1:
         return False
     for member in members:
@@ -1118,7 +1136,7 @@ def _tar_names_interpreter(args, folders, cwds, seen):
     """`tar -x -C /usr/local bin/python3`, `-C /usr/local bin`: does a file or folder
     it names land on the interpreter or its folder? An archive unpacked there
     without names (Go, Node) does not ask."""
-    _, members, strip, _ = _tar_words(args)
+    _, members, strip = _tar_words(args)[:3]
     for member in members:
         landing = os.path.normpath("/".join(member.split("/")[strip:]) or ".")
         if landing == "." or os.path.isabs(landing):
@@ -1243,7 +1261,7 @@ def _stdin_writer(cmd):
     return False
 
 
-_SELF_ARGS = {"allow", "--allow", "--block", "--untrust", "--trust", "remember", "forget",
+_SELF_ARGS = {"approve-changes", "allow", "--allow", "--block", "--untrust", "--trust", "remember", "forget",
               "shell-uninstall", "venv-uninstall", "--uninstall-hook",
               "--uninstall-hook-claude-code"}
 _ENV_WORDS = {"export", "declare", "typeset", "readonly", "local", "unset", "set", "setenv"}
@@ -1567,7 +1585,7 @@ def _unpack_target(program, args, any_archive=False):
     if _PYTHON.match(program):
         module = next((lowered[at + 1] for at, a in enumerate(lowered[:-1]) if a == "-m"), None) \
             or next((a[2:] for a in lowered if a.startswith("-m") and len(a) > 2), None)
-        if module != "zipfile":
+        if module not in ("zipfile", "tarfile"):
             return None
         for flag in ("-e", "--extract"):
             if flag in lowered:
@@ -1612,6 +1630,239 @@ def _unpacks_into_package(program, args, cwds):
         targets += _win_candidates(target, cwds)        # /c/…, c:x (PR #27)
     site = _path_comps(_site_dir())                     # case-insensitive on Windows
     return any(_path_comps(t) == site for t in targets)
+
+
+# ── BUG-129: an archive unpacked over our own files ──
+ARCHIVE_SECONDS = 1.5       # reading an archive's list may take this long, then the person is asked
+_HARMLESS = _READ_ONLY | {"mkdir", "pwd", "true", "sleep", "date", "export", "sha512sum", "umask"}
+_LOOPS = {"for", "while", "until", "select"}
+_COMPOUND = _LOOPS | {"if", "case", "{", "function", "!"}
+
+
+class _Unreadable(Exception):
+    """What an archive holds cannot be told for sure."""
+
+
+class _TimedFile:
+    """A file that stops answering when the time is up."""
+
+    def __init__(self, handle, until):
+        self._handle, self._until = handle, until
+
+    def read(self, *size):
+        if time.monotonic() > self._until:
+            raise _Unreadable("time")
+        return self._handle.read(*size)
+
+    def __getattr__(self, name):
+        return getattr(self._handle, name)
+
+
+def _tar_entries(handle):
+    """→ (name, is a folder, symlink target, hardlink target) of each entry."""
+    import tarfile
+    with tarfile.open(fileobj=handle, mode="r:*") as archive:
+        for entry in archive:
+            yield (entry.name, entry.isdir(), entry.linkname if entry.issym() else None,
+                   entry.linkname if entry.islnk() else None)
+        # tarfile stops at a lone empty block or a damaged header; GNU tar goes on
+        archive.fileobj.seek(archive.offset)
+        while True:
+            rest = archive.fileobj.read(1 << 20)
+            if not rest:
+                return
+            if rest.strip(b"\0"):
+                raise _Unreadable("more after the end")
+
+
+def _zip_entries(handle):
+    import zipfile
+    with zipfile.ZipFile(handle) as archive:
+        for entry in archive.infolist():
+            # a link, or a second name in the extra field (unzip uses that one)
+            if stat.S_ISLNK(entry.external_attr >> 16) or b"up" in entry.extra or "\0" in entry.orig_filename:
+                raise _Unreadable("link or second name")
+            yield entry.filename, entry.filename.endswith("/"), None, None
+
+
+def _entry_reaches_us(name, folder, symlink, hardlink, root, strip, links):
+    """Would unpacking this entry in `root` change a protected file? `links`: the
+    symbolic links the archive has made so far."""
+    parts = [p for p in name.split("/") if p]
+    if ".." in parts:
+        raise _Unreadable("..")
+    path = os.path.normpath(os.path.join(root, *parts[strip:]))
+    if len(parts) <= strip or path == root:
+        return False
+    kinds = _path_kinds(path, [root])
+    if kinds & {"state", "settings", "pkg", "interp"} or ("claude_dir" in kinds and not folder):
+        return True
+    if any(path == link or path.startswith(link + os.sep) for link in links):
+        return True
+    if symlink is not None:
+        links.append(path)
+        return bool(_path_kinds(os.path.join(os.path.dirname(path), symlink), [root]))
+    return hardlink is not None and bool(
+        _path_kinds(os.path.join(root, hardlink.lstrip("/")), [root]) - {"ancestor"})
+
+
+def _archive_reaches_us(path, zipped, root, strip):
+    """→ True / False, or None when the archive cannot be read for sure."""
+    links = []
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None                     # a pipe: reading it would wait, or use it up
+        with open(path, "rb") as handle:
+            until = time.monotonic() + ARCHIVE_SECONDS
+            for entry in (_zip_entries if zipped else _tar_entries)(_TimedFile(handle, until)):
+                if time.monotonic() > until:
+                    return None
+                if _entry_reaches_us(*entry, root, strip, links):
+                    return True
+        return False
+    except Exception:  # lint: allowed-silent(None: the caller asks, or treats it as before)
+        return None
+
+
+def _unzip_words(args):
+    """→ (archive, folder, plain) of an `unzip`; `plain`: only options that do not
+    change which names come out."""
+    archive, folder, plain, i = None, ".", True, 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if not arg.startswith("-") or arg == "-":
+            archive = archive or arg
+            continue
+        for at, letter in enumerate(arg[1:], 1):
+            if letter == "d":
+                folder = arg[at + 1:] or (args[i] if i < len(args) else ".")
+                i += 0 if arg[at + 1:] else 1
+                break
+            plain = plain and letter in "oqnuxX"        # -x: leaves files out
+    return archive, folder, plain
+
+
+def _unpacks_over_us(program, args, cwds, seen):
+    """Does this command unpack an archive inside ~/.claude or another protected
+    folder, or over one from the home folder? For the home folder the archive's own
+    list decides, and doubt asks; for a folder above it (`-C /`) doubt does not."""
+    target = _unpack_target(program, args, any_archive=True)
+    if target is None:
+        return False
+    archive, folders, strip, plain, zipped = None, [target], 0, False, True
+    if program == "unzip":
+        archive, target, plain = _unzip_words(args)
+        folders = [target]
+    elif program in ("tar", "bsdtar", "gtar"):
+        words = _tar_words(args)
+        if words.printed:
+            return False
+        folders, strip, plain, zipped = words.folders, words.strip, words.plain, False
+        archive = words.archives[0] if len(words.archives) == 1 else None
+    elif _PYTHON.match(program):
+        at = next((n for n, a in enumerate(args) if a.lower() in ("-e", "--extract")), len(args))
+        archive, plain = (args[at + 1:at + 2] or [None])[0], True
+        zipped = not any("tarfile" in a.lower() for a in args[:at])
+    home = _realpath(_home())
+    ours = [os.path.join(home, ".claude"), _realpath(os.path.join(home, ".claude")),
+            _realpath(_state_dir()), _realpath(__file__, parent=True)]
+    for folder in folders:
+        if os.name == "nt":
+            folder = _win_spelling(folder) or folder
+        for spot in seen.spots(folder, cwds):
+            if "$" in spot or "`" in spot:
+                continue
+            root = _realpath(spot)
+            if any(_inside(root, own) for own in ours):
+                return True
+            if not _inside(home, root):
+                continue
+            found = None
+            if archive and plain and not seen.changed and not re.search(r"[$`*?\[{]", archive):
+                files = [os.path.join(c, os.path.expanduser(archive)) for c in cwds if c != _UNKNOWN_CWD]
+                if program == "unzip":                  # `unzip a` opens a.zip
+                    files = [f if os.path.exists(f) else f + ".zip" for f in files]
+                each = [_archive_reaches_us(f, zipped, root, strip) for f in files]
+                found = True if True in each else None if None in each or not each else False
+            if found or (found is None and root == home):
+                return True
+    return False
+
+
+def _could_change_files(cmd):
+    """Could this command have changed an archive that a later one unpacks?"""
+    start = _program_index(cmd)
+    program = _called_program(cmd, start)
+    if any(target != "/dev/null" for target in cmd.writes) or _stdin_writer(cmd):
+        return True
+    if program in ("tar", "bsdtar", "gtar"):
+        return not re.match(r"^-?[vzjJf]*t[vzjJf]*$", (list(cmd[start + 1:]) or [""])[0])
+    return start < len(cmd) and program not in _HARMLESS
+
+
+def _git_outputs(args):
+    """The files and folders git itself is told to write: `--output FILE` (diff,
+    log, show, …), `archive -o`, `format-patch -o`, `bundle create FILE`."""
+    found = []
+    short = "archive" in args or "format-patch" in args
+    for at, arg in enumerate(args):
+        head, eq, value = arg.partition("=")
+        after = args[at + 1:at + 2]
+        if head.startswith("--o") and any(
+                full.startswith(head) for full in ("--output", "--output-directory")):
+            found += [value] if eq else after
+        elif short and arg.startswith("-o"):
+            found += [arg[2:]] if len(arg) > 2 else after
+        elif arg == "create" and "bundle" in args[:at]:
+            found += [a for a in args[at + 1:] if not a.startswith("-")][:1]
+    return found
+
+
+class _Trail:
+    """The folders a command line has been in, for `cd -`, `popd` and `pushd`
+    without a folder (BUG-129). A `cd` that fails, or one in a subshell, makes the
+    exact one uncertain, so each may lead to any folder visited before."""
+
+    def __init__(self):
+        self.places = []
+
+    def back(self, program, args, here):
+        """The place this goes back to: (cwds, folder, here) as `_paths_touch_protection`
+        keeps them, or None when it names a folder of its own. `here`: the place now."""
+        goes_back = program == "popd" or any(
+            a in ("-", "~-") or re.match(r"^\$(OLDPWD|\{OLDPWD\})$", a)
+            or (program == "pushd" and re.match(r"^[-+]\d+$", a)) for a in args)
+        if program == "pushd" and all(a == "-n" for a in args):
+            goes_back = True
+        place = None
+        if goes_back:
+            places = self.places + [here]
+            place = (list(dict.fromkeys(c for cwds, _, _ in places for c in cwds)),
+                     next((folder for _, folder, _ in reversed(places) if folder), None),
+                     [spot for _, _, spots in places for spot in spots][:32])
+        self.places.append(here)
+        return place
+
+
+def _still_there(was, cwds, commands, number):
+    """`cd ~/.claude; cd /missing; rm settings.json`: when a `cd` fails or never runs, the
+    shell is still where it was. → (those of the folders `was` that hold our files, unless
+    this `cd` certainly worked; whether a `&&` after it runs only when it did)."""
+    cmd = commands[number]
+    after = commands[number + 1].op if number + 1 < len(commands) else ""
+    depth = sum(c.op.count("(") - c.op.count(")") for c in commands[:number + 1])
+    alone = (_prog_name(cmd[0]) in ("cd", "pushd") and depth <= 0 and not re.search(r"[|(]", cmd.op)
+             and not re.search(r"\)|(?<![|&])[|&](?![|&])", after)
+             and not any(c[:1] and c[0] in _COMPOUND for c in commands))
+    removes = any(_prog_name(w) in ("rm", "rmdir", "mv", "chmod") for c in commands[:number] for w in c[:3])
+    if (alone and "&" not in cmd.op and not removes and len(cmd) == 2 and not cmd[1].startswith("-")
+            and not (cmd.writes or cmd.stdin_file or cmd.here is not None or cmd.has_heredoc)
+            and all(c != _UNKNOWN_CWD and os.path.isdir(c) and os.access(c, os.X_OK) for c in cwds)):
+        return [], True
+    ours = [_realpath(os.path.join(_realpath(_home()), ".claude")), _realpath(_state_dir()),
+            _realpath(__file__, parent=True)]
+    return [c for c in was if c != _UNKNOWN_CWD and any(_inside(_realpath(c), own) for own in ours)], alone
 
 
 # ── own commands: fail closed, with a read-only allow-list ──
@@ -1884,7 +2135,13 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
     fed = _shell_fed(commands)
     cwds = list(cwds)
     piped, find_end = None, 0       # the interpreter's file this pipe hands on; where the last `find` ends
+    trail, behind = _Trail(), []    # behind: where the shell still is if a `cd` failed
+    # a `$(…)` ran first, and a loop comes back to the commands before this one
+    seen.changed = seen.changed or bool(inner) or any(c[:1] and c[0] in _LOOPS for c in commands)
     for number, cmd in enumerate(commands):
+        seen.changed = seen.changed or (number > 0 and _could_change_files(commands[number - 1]))
+        if behind and cmd.op != "&&":           # what follows `cd X &&` runs only in X
+            cwds, behind = list(dict.fromkeys(cwds + behind)), []
         body = bodies.pop(0) if cmd.has_heredoc and bodies else None
         start = _program_index(cmd)
         program = _called_program(cmd, start)
@@ -1926,7 +2183,8 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
             if _unpacks_into_interpreter_folder(program, spelled, cwds, seen, feeder) or \
                     _writes_into_interpreter_folder(program, spelled, _target_dirs(program, spelled),
                                                     cwds, seen) or \
-                    _writes_interpreter(program, spelled, cwds, seen):
+                    _writes_interpreter(program, spelled, cwds, seen) or \
+                    _unpacks_over_us(program, spelled, cwds, seen):
                 return True
         for spelled in [cmd.writes] + seen.variants(list(cmd.writes)):
             if any(seen.names(target, cwds) for target in spelled):
@@ -1952,7 +2210,7 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                 named += [a for a in args if not a.startswith("-")]
             if any(_is_rc_file(target, here) for target in named):
                 return True
-        in_place = any(re.match(r"^-[A-Za-z]*i|^--in-place", a) for a in args)
+        in_place = any(re.match(r"^-[A-Za-z0-9]*i|^--in-place", a) for a in args)     # also `perl -0777pi`
         edits = program in ("sed", "perl", "ruby", "awk", "gawk")
         read_only = not by_stdin and (program in _READ_ONLY or (edits and not in_place))
         writer = by_stdin or (program in _FILE_WRITERS and (not edits or in_place)) \
@@ -1972,18 +2230,24 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
         words += [(t, False) for t in targets]           # -tDIR: the folder sits inside an option
         if program == "git":
             verbs = [a for a in plain[:4] if a in _GIT_FILE_REWRITES]
-            if not verbs:
+            outputs = _git_outputs(args)
+            if not verbs and not outputs:
                 continue        # add / status / diff / log / commit: the file itself is not written
-            verb = verbs[0]
-            after = args[args.index(verb) + 1:]
-            named = [a for a in after if not a.startswith("-")]
             git_cwds = cwds
-            for at, arg in enumerate(args[:args.index(verb)]):
+            for at, arg in enumerate(args[:args.index(verbs[0])] if verbs else args):
                 if arg == "-C" and at + 1 < len(args):          # git -C <folder> …
                     folder = os.path.expanduser(args[at + 1])
                     folder = _win_spelling(folder) or folder        # Windows: git -C /d/…
                     git_cwds = [folder] if os.path.isabs(folder) else [
                         os.path.normpath(os.path.join(c, folder)) for c in cwds if c != _UNKNOWN_CWD]
+            if any(_path_kinds(target, git_cwds) & {"state", "settings", "claude_dir", "pkg"}
+                   or seen.names(target, git_cwds) for target in outputs):
+                return True                 # git writes it: `git diff --output=FILE` (BUG-129)
+            if not verbs:
+                continue
+            verb = verbs[0]
+            after = args[args.index(verb) + 1:]
+            named = [a for a in after if not a.startswith("-")]
             # The forms that put files back to an earlier state or delete them,
             # in whatever folder they are run: `git stash`, `git reset --hard`,
             # `git clean`, `git restore`, `git checkout <ref> -- <path>`,
@@ -2053,7 +2317,14 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                 if (recursive or not needs_recursion) and not moved_into \
                         and program not in ("truncate", "unlink", "rmdir", "shred"):
                     return True
-        if program in ("cd", "pushd"):
+        back = trail.back(program, args, (list(cwds), seen.folder, list(seen.here))) \
+            if program in ("cd", "pushd", "popd") else None
+        if back:
+            cwds, seen.folder, seen.here = back
+            if len(cwds) > 64:
+                return True                 # more folders than a person's command visits
+        elif program in ("cd", "pushd"):
+            was = cwds
             target = plain[0] if plain else "~"
             if os.name == "nt":
                 if "$" in target and "$" not in _win_env(target):
@@ -2078,7 +2349,12 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                 target = _win_spelling(target) or target        # Windows: cd /d/…
                 cwds = [target] if os.path.isabs(target) else \
                     [os.path.normpath(os.path.join(c, target)) for c in cwds]
-            cwds = cwds[:8]
+            cwds = cwds[:64]
+            stayed, chained = _still_there(was, cwds, commands, number)
+            if chained:
+                behind = behind + stayed
+            else:
+                cwds = list(dict.fromkeys(cwds + stayed))
         if not _CODE_RUNNERS.match(program) and program not in _DATA_COMMANDS \
                 and _is_shell_text(cmd):
             # every word, and every attached option value, is judged as a command:
@@ -2105,7 +2381,7 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
 
 
 _SELF_PROTECT_TEXT = re.compile(
-    r"stillrunning\b[^|;&\n]*(\ballow\b|uninstall|--block\b|--untrust\b|--trust\b|\bremember\b"
+    r"stillrunning\b[^|;&\n]*(\ballow\b|\bapprove-changes\b|uninstall|--block\b|--untrust\b|--trust\b|\bremember\b"
     r"|\bforget\b|\bblocklist\b[^|;&\n]*--(force|unschedule|schedule|f\b|fo|for|forc|uns|sc)"
     r"|\bwhitelist\b[^|;&\n]*\b(add|remove)\b|\s[^|;&\n]*[$`])"
     r"|\b(xargs|parallel)\b[^|;&\n]*\bstillrunning\b"
@@ -5130,7 +5406,8 @@ def consume_override(eco, name):
         once = list(data.get("once", []))
         if any(normalize(eco, p) == want for p in once):
             data["once"] = [p for p in once if normalize(eco, p) != want]
-            _atomic_write(path, json.dumps(data, indent=2))
+            with own_write("overrides"):
+                _atomic_write(path, json.dumps(data, indent=2))
             return True
         return any(normalize(eco, p) == want for p in data.get("allow", []))
     except (OSError, ValueError, AttributeError) as exc:
@@ -6873,6 +7150,236 @@ def log_decisions(records):
         _warn(f"could not write hook_decisions.jsonl ({exc}) — `stillrunning shield` is behind")
 
 
+# ── BUG-129, the backstop: did one of our own files change without us? ──
+# Hashes only, never contents. It is no lock: a program that can write these files
+# can write the hashes too, and a hook that is switched off cannot look (`status`
+# and the terminal wrappers do).
+OWN_LABELS = {
+    "hook_entry": "the stillrunning hook entry in ~/.claude/settings.json",
+    "hooks_off": "`disableAllHooks` in ~/.claude/settings.json",
+    "hook_file": "the hook file ~/.claude/hooks/" + LAUNCHER_NAME,
+    "config": "~/.stillrunning/config.json",
+    "overrides": "~/.stillrunning/overrides.json (your allow list)",
+    "fingerprints": "~/.stillrunning/fingerprints.json (stillrunning's record of these files)",
+}
+_FINGERPRINTS = "fingerprints.json"
+_FINGERPRINTS_KEPT = "fingerprints_kept"        # stays when the record goes: it was there
+
+
+def _digest(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def _file_digest(path):
+    """→ hash, None when there is no file, "unreadable"."""
+    try:
+        with open(path, "rb") as handle:
+            return _digest(handle.read())
+    except FileNotFoundError:
+        return None
+    except OSError:  # lint: allowed-silent(counts as a state of its own: a change)
+        return "unreadable"
+
+
+def _own_state():
+    """→ {key of OWN_LABELS: hash or None} of the files as they are now. Of
+    settings.json only our own entry and `disableAllHooks` count."""
+    state = {"hook_file": _file_digest(launcher_path()),
+             "config": _file_digest(os.path.join(_state_dir(), "config.json")),
+             "overrides": _file_digest(os.path.join(_state_dir(), "overrides.json"))}
+    try:
+        data, _ = _load_settings(_settings_path())
+        entries = [[group.get("matcher"), entry] for group in data.get("hooks", {}).get("PreToolUse", [])
+                   if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+                   for entry in group["hooks"]
+                   if isinstance(entry, dict) and _is_ours(entry.get("command", ""))]
+        state["hook_entry"] = _digest(json.dumps(entries, sort_keys=True).encode()) if entries else None
+        state["hooks_off"] = "on" if data.get("disableAllHooks") else None
+    except (InstallError, OSError, ValueError, AttributeError, TypeError):
+        state["hook_entry"], state["hooks_off"] = "unreadable", None
+    return state
+
+
+def _load_fingerprints():
+    """→ (record or None, whether there should be a good one and there is not)."""
+    path = os.path.join(_state_dir(), _FINGERPRINTS)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        if isinstance(data, dict) and isinstance(data.get("files"), dict):
+            return data, False
+        return None, True
+    except FileNotFoundError:
+        return None, os.path.exists(os.path.join(_state_dir(), _FINGERPRINTS_KEPT))
+    except (OSError, ValueError):  # lint: allowed-silent(counts as a change: the person is asked)
+        return None, True
+
+
+def _save_fingerprints(files, warned=()):
+    _atomic_write(os.path.join(_state_dir(), _FINGERPRINTS),
+                  json.dumps({"v": 1, "files": files, "warned": sorted(warned)}))
+    kept = os.path.join(_state_dir(), _FINGERPRINTS_KEPT)
+    if not os.path.exists(kept):
+        _atomic_write(kept, "")
+
+
+def approve_own_files():
+    """The person says the files are right as they are now."""
+    _save_fingerprints(_own_state())
+    _atomic_write(os.path.join(_state_dir(), _FINGERPRINTS_KEPT), "")
+
+
+def own_changes():
+    """→ the keys of OWN_LABELS that changed and not by stillrunning. Read-only;
+    [] when there is no record yet."""
+    record, broken = _load_fingerprints()
+    if broken:
+        return ["fingerprints"]
+    if record is None:
+        return []
+    state = _own_state()
+    return sorted(key for key in state if state[key] != record["files"].get(key))
+
+
+def own_changes_text(changed):
+    return ("Changed, and not by stillrunning: " + "; ".join(OWN_LABELS[key] for key in changed)
+            + ". If that was you, run `stillrunning approve-changes` in your own terminal. If not, "
+            "`stillrunning setup` there puts the hook back; look at the other files yourself.")
+
+
+@contextlib.contextmanager
+def _record_lock():
+    """Claude Code runs hooks side by side: one at a time writes a file and its
+    record. Never waits longer than 2 seconds, and goes on without the lock then."""
+    handle = None
+    try:
+        handle = open(os.path.join(_state_dir(), "fingerprints.lock"), "a+b")
+        for _ in range(40):
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:  # lint: allowed-silent(another one has it: wait)
+                time.sleep(0.05)
+    except OSError:  # lint: allowed-silent(no state folder, or read-only: nothing to lock)
+        pass
+    try:
+        yield
+    finally:
+        if handle:
+            handle.close()          # gives the lock back
+
+
+@contextlib.contextmanager
+def own_write(*keys, **options):
+    """Around stillrunning's own write of these files: the record follows. A file
+    that had already been changed by something else stays reported, except with
+    known=True (we write the whole of it and know what it must hold)."""
+    with _record_lock(), _recorded(keys, options.get("known", False)):
+        yield
+
+
+@contextlib.contextmanager
+def _recorded(keys, whole):
+    known = False
+    before = _own_state()
+    try:
+        yield
+        known = whole           # not when the write failed half-way
+    finally:
+        try:
+            record, broken = _load_fingerprints()
+            if record is not None:
+                files, now = dict(record["files"]), _own_state()
+                for key in keys:
+                    if known or before[key] == files.get(key):
+                        files[key] = now[key]
+                if files != record["files"]:
+                    _save_fingerprints(files, record.get("warned") or ())
+        except (OSError, TypeError) as exc:
+            _warn(f"could not update {_FINGERPRINTS} ({type(exc).__name__}); the next check may ask "
+                  "about a change stillrunning made itself")
+
+
+def _own_changes_now():
+    """For the hook: → (changed keys, whether to show the warning). The first run
+    keeps the state as it is. Another stillrunning command may be between its
+    write and the record, so a new change is looked at again before it counts."""
+    try:
+        record, broken = _load_fingerprints()
+        if record is None and not broken:
+            if _own_state()["hook_entry"]:          # not registered here: nothing to keep
+                _note_quietly(approve_own_files)
+            return [], False
+        changed = own_changes()
+        if not changed:
+            return [], False
+        state = _own_state()
+        marks = ["%s:%s" % (key, state.get(key)) for key in changed]
+        warned = (record or {}).get("warned") or []
+        if not set(marks) <= set(warned):
+            for _ in range(3):
+                time.sleep(0.1)
+                changed = own_changes()
+                if not changed:
+                    return [], False
+        stamp = os.path.join(_state_dir(), _FINGERPRINTS_KEPT)
+        if broken:                      # nowhere to note it but the stamp
+            try:
+                with open(stamp, encoding="utf-8") as handle:
+                    first = handle.read() != "warned"
+            except OSError:  # lint: allowed-silent(no stamp: not said yet)
+                first = True
+            if first:
+                _note_quietly(lambda: _atomic_write(stamp, "warned"))
+            return changed, first
+        state = _own_state()
+        marks = ["%s:%s" % (key, state.get(key)) for key in changed]
+        first = not set(marks) <= set(warned)
+        if first:
+            with _record_lock():        # another hook may have written the record since
+                newest = _load_fingerprints()[0] or record
+                _note_quietly(lambda: _save_fingerprints(newest["files"], set(warned) | set(marks)))
+        return changed, first
+    except Exception as exc:    # a second line of defence: it must not lock the person out
+        _warn(f"could not compare stillrunning's own files ({type(exc).__name__})")
+        return [], False
+
+
+def _note_quietly(write):
+    try:
+        write()
+    except OSError:  # lint: allowed-silent(read-only home: tried, or shown, again next time)
+        pass
+
+
+def _with_own_changes(decision, changed, first):
+    """The answer to this call, once one of our files changed: at least "ask"."""
+    if not changed:
+        return decision
+    text = own_changes_text(changed)
+    if decision is None:
+        decision = _unread_decision("self_protect_file", "stillrunning's own files")
+        decision["reason"], decision["lines"] = "", []
+        for record in decision["records"]:
+            record["explanation"] = text
+    if decision["action"] != "deny":
+        both = decision["reason"] if decision["action"] == "ask" else ""
+        decision["reason"] = "stillrunning: " + text + (" Also: " + both if both else "")
+        decision["action"] = "ask"
+    decision["protect"] = True          # STILLRUNNING_ALLOW_UNVERIFIED is not about this
+    if first:
+        decision["lines"] = [status_line("unverified", "stillrunning's own files", "approval needed",
+                                         color=_color_enabled()), "   " + text] + list(decision["lines"])
+    return decision
+
+
 # ─────────────────────────────── hook entry ───────────────────────────────
 def _emit(decision):
     out = {}
@@ -7069,26 +7576,29 @@ def run_hook(stdin_text):
     tool_input = event.get("tool_input")
     tool_input = tool_input if isinstance(tool_input, dict) else {}
     cwd = event.get("cwd") if isinstance(event.get("cwd"), str) and event.get("cwd") else None
-    if event.get("tool_name") in _FILE_TOOLS:
-        return _run_file_tool(tool_input, cwd)
-    if event.get("tool_name") != "Bash":
+    if event.get("tool_name") not in _FILE_TOOLS | {"Bash"}:
         return 0
+    changed, first = _own_changes_now()         # BUG-129: then every call asks
+    if event.get("tool_name") in _FILE_TOOLS:
+        if changed:
+            return _finish(_with_own_changes(None, changed, first))
+        return _run_file_tool(tool_input, cwd)
     command = tool_input.get("command") or ""
     if not isinstance(command, str):
-        return 0
+        return _finish(_with_own_changes(None, changed, first)) if changed else 0
     if len(command) > MAX_COMMAND_CHARS:
         # Too long to read before Claude Code gives up on the hook (whose
         # timeout would let it through): put it to the user, unread. `protect`
         # keeps STILLRUNNING_ALLOW_UNVERIFIED from waving it through.
         decision = _unread_decision("too_large", "command too long to check")
-        return _finish(decision)
+        return _finish(_with_own_changes(decision, changed, first))
     try:
         relevant = looks_like_install(command) or touches_protection(command, cwd)
     except Exception as exc:    # cannot tell → evaluate it rather than wave it through
         _warn(f"hook gate error ({type(exc).__name__}: {exc})")
         relevant = True
     if not relevant:
-        return 0
+        return _finish(_with_own_changes(None, changed, first)) if changed else 0
     try:
         decision = decide(command, cwd=cwd or os.getcwd())
     except Exception as exc:  # fail closed: an install we could not evaluate is put to the user
@@ -7103,7 +7613,7 @@ def run_hook(stdin_text):
                                  "explanation": explain("hook_error"),
                                  "evidence": [_ev("blocklist", "not_checked",
                                                   "blocklist_not_checked", why="server")]}]}
-    return _finish(decision)
+    return _finish(_with_own_changes(decision, changed, first))
 
 
 def _finish(decision):
@@ -7229,8 +7739,9 @@ def refresh_launcher():
     raises OSError. Never touches settings.json, nor a launcher that was changed."""
     if not _launcher_outdated() or registered_old_format() or verify_install()[0] != "on":
         return False
-    _atomic_write(launcher_path(), LAUNCHER_SOURCE)
-    os.chmod(launcher_path(), 0o600)
+    with own_write("hook_file", known=True):
+        _atomic_write(launcher_path(), LAUNCHER_SOURCE)
+        os.chmod(launcher_path(), 0o600)
     return True
 
 
@@ -7480,6 +7991,15 @@ def _forget_receipt():
 
 def install(statusline=False, panel=True):
     """Register the PreToolUse hook in ~/.claude/settings.json. Returns messages."""
+    with own_write("hook_entry", "hook_file", known=True):
+        messages = _install(statusline, panel)
+    record, broken = _load_fingerprints()
+    if record is None and not broken:
+        _note_quietly(approve_own_files)        # from here on (BUG-129)
+    return messages
+
+
+def _install(statusline, panel):
     path = _settings_path()
     data, existed = _load_settings(path)
     messages = []
@@ -7521,6 +8041,11 @@ def install(statusline=False, panel=True):
 
 
 def uninstall():
+    with own_write("hook_entry", "hook_file", known=True):
+        return _uninstall()
+
+
+def _uninstall():
     path = _settings_path()
     data, existed = _load_settings(path)
     messages = []

@@ -152,6 +152,37 @@
 - **New dependency on Python 3.8 to 3.10 only: `tomli`**, so `pyproject.toml` can be read there too.
   Python 3.11 and newer have their own reader and install nothing extra.
 
+### More ways to change stillrunning's own files ask first (BUG-129, security)
+
+The Claude Code hook asks before a command changes stillrunning's or Claude Code's protected
+files (the settings that switch the hook on, the hook file, `~/.stillrunning`, the installed
+package). These forms passed without a question:
+
+- **`perl -0pi` and `perl -0777pi`** (also `ruby`) count as editing the file in place.
+- **`cd -`, `popd` and `pushd` without a folder** may lead back to any folder visited earlier in
+  the same command, so a file named after them is looked for in each of those.
+- **Files git itself writes:** `--output`, `git archive -o`, `git bundle create` and
+  `git format-patch -o`.
+- **Unpacking (`tar`, `unzip`, `python -m tarfile` / `zipfile`) inside `~/.claude` or a folder
+  below it.**
+- **Unpacking into the home folder:** the archive's own list is read (for at most 1.5 seconds),
+  and it asks when that list reaches a protected file or a `.claude/settings.json`, also through a
+  link or `--strip-components`. It also asks when the list cannot be told: a missing, damaged or
+  piped archive, one that an earlier part of the same command may have changed (`curl -O … && tar
+  -x … -C ~`), or an option that renames files. Other archives are unpacked into the home folder
+  without a question, as before.
+- **A `cd` that may have failed** (`cd ~/.claude; cd /missing; rm settings.json`): the shell is
+  then still in the first folder, so a file named after it is looked for there too.
+- **A second line of defence.** The hook keeps fingerprints (hashes, never contents) of its own
+  entry in `~/.claude/settings.json`, `disableAllHooks`, its hook file, `config.json` and
+  `overrides.json`. When one of them was changed by something other than stillrunning, it warns
+  once and then asks about every shell command and file edit Claude Code makes until you settle
+  it: `stillrunning approve-changes` in your own terminal if the change was yours, `stillrunning
+  setup` to put the hook back. `status`, `setup` and the terminal wrappers say it too, also when
+  the hook is switched off. **If you edit one of these files by hand, run `stillrunning
+  approve-changes` afterwards.** It is not tamper-proof: a program that can write these files can
+  write the fingerprints too.
+
 ### `--pre -r FILE` and `--requirem FILE` lines in requirements files are followed (BUG-118, security)
 
 - **`-r FILE` after other options on the same line (`--pre -r more.txt`) and the short forms

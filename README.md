@@ -450,6 +450,19 @@ variable, `pip config set`, `npm config set registry`, or a write to `.npmrc`,
 `pip.conf`, `.pypirc` or `uv.toml`. If you set this up with an earlier
 version, run `stillrunning --hook-claude-code` again to cover Write / Edit.
 
+As a second line of defence the hook keeps fingerprints (hashes, never
+contents) of its own entry in `~/.claude/settings.json`, `disableAllHooks`, its
+hook file, `~/.stillrunning/config.json` and `overrides.json`. If something
+other than stillrunning changed one of them, it warns once and then asks about
+every shell command and file edit until you settle it in your own terminal:
+
+- the change was yours: `stillrunning approve-changes` (names the files, then asks `y`);
+- it was not: `stillrunning setup` puts the hook back; check the other files yourself.
+
+A hook that is switched off cannot warn you in Claude Code; `stillrunning
+status` and the terminal wrappers still say so. This is not tamper-proof: a
+program that can write these files can also write the fingerprints.
+
 What counts as an install: a package installer actually being run — directly,
 behind a wrapper or runner (`sudo`, `poetry run`, `uv run`, any other leading
 program), inside `sh -c '…'`, `eval`, a here-document or pipe into a shell
@@ -810,6 +823,8 @@ What it does not cover, stated plainly.
 Token, in the order every command reads it: `STILLRUNNING_TOKEN`, then
 `~/.stillrunning/config.json` (`{"token": "..."}`), then the legacy
 `~/.stillrunning/stillrunning.yaml` (`token: ...`) and `~/.stillrunning/.env`.
+After editing `config.json` by hand, run `stillrunning approve-changes`, or the
+Claude Code hook asks about every command.
 
 ## Platforms
 
