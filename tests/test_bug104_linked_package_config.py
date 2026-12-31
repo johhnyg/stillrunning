@@ -191,7 +191,8 @@ def test_two_virtualenvs_linking_to_one_file(machine, linked, monkeypatch, capsy
 def test_a_plain_package_config_goes_as_before(machine, monkeypatch, capsys):  # noqa: F811
     path = machine("venv1", yaml.safe_dump(REAL))
     code, out, err = run(monkeypatch, capsys, "status")
-    assert not path.exists() and saved(machine) == [] and len(list(machine.backups.iterdir())) == 1
+    # BUG-106: its values are saved too now
+    assert not path.exists() and len(saved(machine)) == 1 and len(list(machine.backups.iterdir())) == 1
 
 
 def test_two_removed_values_never_share_a_name(machine, linked, monkeypatch, capsys):  # noqa: F811

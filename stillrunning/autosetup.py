@@ -471,6 +471,7 @@ class _Cleaned:
     def __init__(self):
         self.notes, self.failed, self.changed, self.had_bot = [], "", False, False
         self.where = None       # the file the secrets were in, when the config is a link to it
+        self.unlinked = False   # the package folder's config was a link, and it is gone
 
     def fail(self, reason, note):
         self.failed = reason
@@ -499,17 +500,16 @@ def _clean_home_config(path):
             return done
         token = str(data.get("api_token") or data.get("token") or "").strip()
         saved = _keep_token(token, path, done.notes) if token else None
+        stay = ()
         if token and saved is None:     # the token could not go elsewhere: it stays
             done.failed = "token"
-            for key in _TOKEN_KEYS:
-                if key in data:
-                    kept[key] = data[key]
-                    removed.remove(key)
-        if kept != data:
-            # BUG-94: a link is followed, or the clean copy would only replace the link
-            _write_private(os.path.realpath(path), yaml.safe_dump(kept, sort_keys=False))
+            stay = tuple(key for key in _TOKEN_KEYS if key in data)
+            removed = [key for key in removed if key not in stay]
+        # BUG-94: a link is followed, or the clean copy would only replace the link
+        taken, lines = _take_secrets_out(os.path.realpath(path), stay)
+        if taken:
             done.changed = True
-            done.notes += _rotate_lines(removed, data, saved, path)
+            done.notes += _rotate_lines(removed, data, saved, path) + lines
             if os.path.islink(path):
                 done.notes.append(f"  {path} is a link; the file cleaned is")
                 done.notes.append(f"  {os.path.realpath(path)}. If that folder is in git, its history "
@@ -603,16 +603,19 @@ def _comment_lines(text, start, stop, nodes):
     return lines
 
 
-def _cut_entries(text, node, top=False):
+def _cut_entries(text, node, top=False, stay=()):
     """→ (the (start, end, comment lines inside) of every entry _without_secrets
     leaves out, whole lines each, None for one that shares a line; was that
-    everything in this node?)"""
+    everything in this node?) stay: top-level keys that are not cut."""
     mapping = node.id == "mapping"
     if not isinstance(node.value, list) or not node.value:
         return [], False
     cuts, left = [], 0
     for entry in node.value:
         key, item = entry if mapping else (None, entry)
+        if mapping and top and key.value in stay:
+            left += 1
+            continue
         out = isinstance(item.value, str) and _secret_value(item.value)
         if mapping:
             out = (out or key.value in _DROPPED_KEYS or _secret_name(key.value)
@@ -637,13 +640,13 @@ def _cut_entries(text, node, top=False):
     return cuts, not left
 
 
-def _cut_by_line(text, kept, comments=True):
+def _cut_by_line(text, kept, stay=(), comments=True):
     """text without the lines of the entries that hold secrets; the comment lines
     inside those entries stay in place (comments=False: they go too), and every
     other line. None when that does not give exactly the settings in kept."""
     import yaml
     try:
-        cuts, _all = _cut_entries(text, yaml.compose(text, Loader=yaml.SafeLoader), top=True)
+        cuts, _all = _cut_entries(text, yaml.compose(text, Loader=yaml.SafeLoader), True, stay)
         if None in cuts:
             return None
         for start, stop, inside in sorted(set(cuts), reverse=True):
@@ -675,12 +678,30 @@ def _copy_beside(path, data):
     return tmp
 
 
-def _clean_linked_file(path, saved, done):
-    """The package folder's config is a link: take the secrets out of the user's
-    own file it leads to, and nothing else, after saving the values and the whole
-    file as it was (BUG-104)."""
+def _save_copies(before, taken, source):
+    """The whole file as it was (bytes) and the values taken out of it, both or
+    neither. → their paths."""
+    original = _save_new("original-config", before)
+    try:
+        return [original, _save_removed(taken, source)]
+    except BaseException:
+        _discard(original)
+        raise
+
+
+def _copies_lines(copies, said=()):
+    original, store = copies
+    return [f"  The values taken out are saved, readable only by you, in {store}.",
+            f"  The whole file as it was is saved, readable only by you, in {original}.",
+            *said,
+            "  Move what you still need to your own secret store, then delete those two files."]
+
+
+def _take_secrets_out(real, stay=()):
+    """Take the secrets out of a config file that stays, and nothing else, after
+    saving the values and the whole file as it was (BUG-104, BUG-106). stay:
+    top-level keys left in. → (what was taken out, notice lines)."""
     import yaml
-    real = os.path.realpath(path)
     with open(real, "rb") as handle:
         before = handle.read()
     text = before.decode("utf-8")
@@ -688,14 +709,17 @@ def _clean_linked_file(path, saved, done):
     data = data if isinstance(data, dict) else {}
     taken = {}
     kept = _without_secrets(data, "", [], taken)
+    for key in stay:
+        kept[key] = data[key]
+        taken.pop(key, None)
     if not taken:
-        return
-    after = _cut_by_line(text, kept)
+        return taken, []
+    after = _cut_by_line(text, kept, stay)
     said = ["  The cleaned file's other settings and comment lines did not change;",
             "  check its comments for old secrets yourself.",
             "  A comment on the same line as a removed setting is only in that copy."]
     if after is None:       # a comment left in place would become part of the text above it
-        after = _cut_by_line(text, kept, comments=False)
+        after = _cut_by_line(text, kept, stay, comments=False)
         said = ["  The cleaned file's other settings did not change. Comments inside a removed block are only in that copy;",
                 "  check its comments for old secrets yourself."]
     if after is None:
@@ -703,25 +727,29 @@ def _clean_linked_file(path, saved, done):
         said = ["  It had to be rewritten: its comments are only in that copy."]
     tmp, copies = _copy_beside(real, after.encode("utf-8")), []
     try:
-        original = _save_new("original-config", before)
-        copies.append(original)
-        store = _save_removed(taken, real)
-        copies.append(store)
+        copies = _save_copies(before, taken, real)
         os.replace(tmp, real)
     except BaseException:
         if os.path.lexists(tmp):    # not swapped (Ctrl-C can come just after): the values are where they were
             for each in copies + [tmp]:
                 _discard(each)
         raise
+    return taken, _copies_lines(copies, said)
+
+
+def _clean_linked_file(path, saved, done):
+    """The package folder's config is a link: clean the user's own file it leads
+    to (BUG-104)."""
+    real = os.path.realpath(path)
+    taken, lines = _take_secrets_out(real)
+    if not taken:
+        return
     done.changed, done.where = True, real
-    moved = [k for k in _TOKEN_KEYS if saved and str(data.get(k) or "").strip() == saved]
+    moved = [k for k in _TOKEN_KEYS if saved and str(taken.get(k) or "").strip() == saved]
     done.notes.append(f"  {path} was a link to {real}.")
     done.notes.append("  Taken out of that file: " + ", ".join(
         f"{k} (also moved to {CANONICAL})" if k in moved else k for k in taken) + ".")
-    done.notes.append(f"  Their values are saved, readable only by you, in {store}.")
-    done.notes.append(f"  The whole file as it was is saved, readable only by you, in {original}.")
-    done.notes += said
-    done.notes.append("  Move what you still need to your own secret store, then delete those two files.")
+    done.notes += lines
     done.notes.append("  If the cleaned file is in git, its history still has the old values.")
 
 
@@ -743,6 +771,25 @@ def _earlier_copies(notes):
         f"    {path}" for path in copies]
 
 
+def _delete_saved(path, taken):
+    """Delete a config that holds secrets, after saving the values and the whole
+    file (BUG-106). → notice lines."""
+    import yaml
+    try:
+        with open(path, "rb") as handle:
+            copies = _save_copies(handle.read(), taken, path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise _BackupFailed(getattr(exc, "strerror", None) or exc) from exc
+    try:
+        os.remove(path)
+    except BaseException:
+        if os.path.lexists(path):       # still there, and everything in it
+            for each in copies:
+                _discard(each)
+        raise
+    return _copies_lines(copies)
+
+
 def _clean_package_config(path):
     """stillrunning.yaml in the package folder: token out, then the file goes
     (BUG-34). Of a link, the file it leads to is cleaned and the link goes."""
@@ -757,7 +804,8 @@ def _clean_package_config(path):
         saved = _keep_token(token, path, done.notes) if token else None
         if token and saved is None:
             raise OSError("its token could not be kept elsewhere first")
-        monitor = _without_secrets(data, "", [])
+        taken, lines = {}, []
+        monitor = _without_secrets(data, "", [], taken)
         if any(monitor.get(k) for k in ("processes", "log_files", "health_file")) \
                 and not os.path.exists(home_yaml):
             # keep the monitor settings (no secrets) where `stillrunning` still finds them
@@ -767,16 +815,17 @@ def _clean_package_config(path):
         if link:
             _clean_linked_file(path, saved, done)
             clean = True
-        os.remove(path)
-        done.changed = True
+        if taken and not link:
+            lines = _delete_saved(path, taken)
+        else:
+            os.remove(path)
+        done.changed, done.unlinked = True, link
         done.notes.append(f"  Deleted the link {path}." if link else
                           f"  Deleted {path} (it kept secrets in the package folder).")
         done.notes.append("  A copy without the secrets stillrunning recognises,")
         done.notes.append(f"  readable only by you: {backup}")
-        if link:
-            done.notes += _earlier_copies(done.notes)
-        else:
-            done.notes += _rotate_lines(removed, data, saved, "that copy")
+        if not link:
+            done.notes += _rotate_lines(removed, data, saved, "that copy") + lines
     except _BackupFailed as exc:
         done.fail("backup", f"  Could not back up {shown} ({exc}), so it was not deleted. "
                             "It is still there and may hold secrets.")
@@ -852,6 +901,8 @@ def _migrate(explicit=False):
             if not explicit and not done.changed and known.get(path) == done.failed:
                 continue                        # said before; `status` keeps naming the file
         notes += done.notes
+        if done.unlinked:
+            notes += _earlier_copies(notes)     # all notes: the home config's copies are named there
         if done.had_bot:
             (bot_gone if done.changed else bot_left).append(done.where or path)
 
