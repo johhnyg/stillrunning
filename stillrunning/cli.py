@@ -905,8 +905,9 @@ def _manifest_cve_findings(pkgs: list) -> list:
             for pkg, raw in zip(pkgs, got)]
 
 
-def _scan_manifest(path_str: str) -> int:
-    """Check every package named in a requirements / lock / manifest file.
+def _scan_manifest(path_str: str, constraints: bool = False) -> int:
+    """Check every package named in a requirements / lock / manifest file, or
+    with `constraints` what a constraints file (`pip -c`) would install.
     Returns 0 nothing on the blocklist, 10 BLOCKED, 11 SUSPICIOUS, 14 a line a
     person must decide on, 12/1 one or more could not be checked, 2 the file
     could not be read as a manifest. Worst result wins (14 outranks 12/1);
@@ -928,7 +929,7 @@ def _scan_manifest(path_str: str) -> int:
     print(f"Scanning manifest: {path}")
     print()
 
-    specs, problems = read_manifest(path)
+    specs, problems = read_manifest(path, "constraints" if constraints else None)
     if specs is None:
         print(f"\033[91mERROR\033[0m: {path.name} is not a kind of file stillrunning can read "
               f"(requirements files, pyproject.toml, Pipfile, package.json, package-lock.json, "
@@ -1359,19 +1360,53 @@ if (( sub_idx > 0 )); then
     packages=()
     skip=""
     not_latest=()
-    if [[ -n "${PIP_INDEX_URL:-}${PIP_EXTRA_INDEX_URL:-}${PIP_FIND_LINKS:-}" ]]; then
-        __stillrunning_verdict "this install" index || exit 1
-    fi
+    constraints=()
+    __stillrunning_index() {
+        # exactly the public PyPI address, in any case, is no custom index
+        local rc=1
+        shopt -s nocasematch
+        [[ "$1" == "https://pypi.org/simple" || "$1" == "https://pypi.org/simple/" ]] && rc=0
+        shopt -u nocasematch
+        (( rc == 0 )) || __stillrunning_verdict "this install" index
+    }
+    # pip reads these variables like the options of the same name.
+    read -r -d "" -a words <<< "${PIP_INDEX_URL:-} ${PIP_EXTRA_INDEX_URL:-} ${PIP_FIND_LINKS:-}" || true
+    for arg in "${words[@]}"; do
+        __stillrunning_index "$arg" || exit 1
+    done
+    read -r -d "" -a words <<< "${PIP_REQUIREMENT:-}" || true
+    for pkg in "${words[@]}"; do
+        rc=0
+        stillrunning scan-manifest "$pkg" >/dev/null 2>&1 || rc=$?
+        __stillrunning_verdict "$pkg" "$rc" || exit 1
+    done
+    read -r -d "" -a constraints <<< "${PIP_CONSTRAINT:-}" || true
     # --pre or a constraints file changes which version an unpinned name gets.
     if [[ -n "${PIP_PRE:-}${PIP_CONSTRAINT:-}" ]]; then
         not_latest=(--not-latest)
     fi
+    # Write out what pip accepts cut short: `--requirem` is `--requirement`, and
+    # `-Ur FILE` is `-U -r FILE`.
+    args=()
     for arg in "${@:$((sub_idx + 1))}"; do
+        flag="${arg%%=*}"
+        case "$flag" in
+            --index|--extra) ;;
+            --requirem*) [[ "--requirement" == "$flag"* ]] && arg="--requirement${arg:${#flag}}" ;;
+            --cons*) [[ "--constraint" == "$flag"* ]] && arg="--constraint${arg:${#flag}}" ;;
+            --in*) [[ "--index-url" == "$flag"* ]] && arg="--index-url${arg:${#flag}}" ;;
+            --ext*) [[ "--extra-index-url" == "$flag"* ]] && arg="--extra-index-url${arg:${#flag}}" ;;
+            --fi*) [[ "--find-links" == "$flag"* ]] && arg="--find-links${arg:${#flag}}" ;;
+            --pyp*) [[ "--pypi-url" == "$flag"* ]] && arg="--index-url${arg:${#flag}}" ;;
+            --ed*) [[ "--editable" == "$flag"* ]] && arg="--editable${arg:${#flag}}" ;;
+            -[!-]*) [[ "$arg" =~ ^-[UqvIhVy]+([rceif].*)$ ]] && arg="-${BASH_REMATCH[1]}" ;;
+        esac
+        args+=("$arg")
         case "$arg" in
-            --pre|-c|-c?*|--constraint|--constraint=*) not_latest=(--not-latest) ;;
+            --pre|-c|-c?*|--constraint|--constraint=*|--build-constraint|--build-constraint=*) not_latest=(--not-latest) ;;
         esac
     done
-    for arg in "${@:$((sub_idx + 1))}"; do
+    for arg in "${args[@]}"; do
         if [[ -n "$skip" ]]; then
             kind="$skip"
             skip=""
@@ -1380,6 +1415,10 @@ if (( sub_idx > 0 )); then
                 rc=0
                 stillrunning scan-manifest "$arg" >/dev/null 2>&1 || rc=$?
                 __stillrunning_verdict "$pkg" "$rc" || exit 1
+            elif [[ "$kind" == "con" ]]; then
+                constraints+=("$arg")
+            elif [[ "$kind" == "index" ]]; then
+                __stillrunning_index "$arg" || exit 1
             elif [[ "$kind" == "edit" && ( "$arg" == *://* || "$arg" == git+* ) ]]; then
                 __stillrunning_verdict "$arg" url || exit 1
             fi
@@ -1388,11 +1427,14 @@ if (( sub_idx > 0 )); then
         case "$arg" in
             -r|--requirement) skip="req"; continue ;;
             -e|--editable) skip="edit"; continue ;;
-            -i|--index-url|--extra-index-url|-f|--find-links)
-                __stillrunning_verdict "this install" index || exit 1
-                skip="val"; continue ;;
-            --index-url=*|--extra-index-url=*|--find-links=*)
-                __stillrunning_verdict "this install" index || exit 1
+            -c|--constraint|--build-constraint) skip="con"; continue ;;
+            --constraint=*|--build-constraint=*) constraints+=("${arg#*=}"); continue ;;
+            -c?*) constraints+=("${arg#-c}"); continue ;;
+            # --extra: pip's --extra-index-url cut short (uv has an --extra of its own; this is pip)
+            -i|--index-url|--extra-index-url|--extra|-f|--find-links|--index|--default-index)
+                skip="index"; continue ;;
+            --index-url=*|--extra-index-url=*|--extra=*|--find-links=*|--index=*|--default-index=*)
+                __stillrunning_index "${arg#*=}" || exit 1
                 continue ;;
             --requirement=*)
                 pkg="${arg#*=}"
@@ -1400,14 +1442,8 @@ if (( sub_idx > 0 )); then
                 stillrunning scan-manifest "$pkg" >/dev/null 2>&1 || rc=$?
                 __stillrunning_verdict "$pkg" "$rc" || exit 1
                 continue ;;
-            -c|--constraint|-t|--target|--prefix|--root|--python|--platform|--python-version|--implementation|--abi|--src|--upgrade-strategy|-C|--config-settings|--global-option|--no-binary|--only-binary|--progress-bar|--report|--cert|--client-cert|--proxy|--retries|--timeout|--trusted-host|--cache-dir|--log|--use-feature|--use-deprecated|--exists-action|--root-user-action|--keyring-provider|--hash|-d|--dest|-w|--wheel-dir)
+            -t|--target|--prefix|--root|--python|--platform|--python-version|--implementation|--abi|--src|--upgrade-strategy|-C|--config-settings|--global-option|--no-binary|--only-binary|--progress-bar|--report|--cert|--client-cert|--proxy|--retries|--timeout|--trusted-host|--cache-dir|--log|--use-feature|--use-deprecated|--exists-action|--root-user-action|--keyring-provider|--hash|-d|--dest|-w|--wheel-dir)
                 skip="val"; continue ;;
-            --index|--default-index)
-                __stillrunning_verdict "this install" index || exit 1
-                skip="val"; continue ;;
-            --index=*|--default-index=*)
-                __stillrunning_verdict "this install" index || exit 1
-                continue ;;
             --requirements=*|-r?*)
                 # value attached to the flag: -rreq.txt, -r=req.txt
                 if [[ "$arg" == --* ]]; then pkg="${arg#*=}"; else pkg="${arg#-r}"; pkg="${pkg#=}"; fi
@@ -1416,7 +1452,8 @@ if (( sub_idx > 0 )); then
                 __stillrunning_verdict "$pkg" "$rc" || exit 1
                 continue ;;
             -i?*|-f?*)
-                __stillrunning_verdict "this install" index || exit 1
+                pkg="${arg:2}"
+                __stillrunning_index "${pkg#=}" || exit 1
                 continue ;;
             --editable=*|-e?*)
                 if [[ "$arg" == --* ]]; then pkg="${arg#*=}"; else pkg="${arg#-e}"; pkg="${pkg#=}"; fi
@@ -1437,6 +1474,12 @@ if (( sub_idx > 0 )); then
         pkg="${spec%%[]<>=!~;@ []*}"
         rc=0
         stillrunning scan "$spec" "${not_latest[@]}" >/dev/null 2>&1 || rc=$?
+        __stillrunning_verdict "$pkg" "$rc" || exit 1
+    done
+    # The pins in a constraints file install nothing, but a `-r` line in it does.
+    for pkg in "${constraints[@]}"; do
+        rc=0
+        stillrunning scan-manifest --constraints "$pkg" >/dev/null 2>&1 || rc=$?
         __stillrunning_verdict "$pkg" "$rc" || exit 1
     done
 fi
@@ -1995,6 +2038,8 @@ def main_cli() -> None:
     # v2.4.0: Scan-manifest subcommand — check all packages in a manifest file
     manifest_parser = subparsers.add_parser("scan-manifest", help="Scan a requirements.txt or similar file")
     manifest_parser.add_argument("path", help="Path to manifest file")
+    manifest_parser.add_argument("--constraints", action="store_true",
+                                 help="Read it as a pip constraints file (-c): its pins are not installs")
 
     # v2.5.0: Venv persistence commands
     subparsers.add_parser("venv-install", help="Install sitecustomize.py hook for venv persistence")
@@ -2116,7 +2161,7 @@ def main_cli() -> None:
 
     # v2.4.0: Handle scan-manifest subcommand
     if args.command == "scan-manifest":
-        _exit_after_scan(lambda: _scan_manifest(args.path))
+        _exit_after_scan(lambda: _scan_manifest(args.path, args.constraints))
 
     # v2.5.0: Handle venv-install/uninstall
     if args.command == "venv-install":

@@ -42,6 +42,7 @@ HOOK_ON_FAILURE = "block"
 # The hook answers by itself before Claude Code's timeout: past this, it blocks.
 HOOK_DEADLINE_S = HOOK_TIMEOUT_S - 5
 MAX_REQ_FILE_PACKAGES = 40
+MAX_READ_CHARS = 2_000_000      # of one file named by a command
 SHIELD = "\U0001F6E1"
 
 _INSTALLER_HINT = re.compile(
@@ -2812,6 +2813,8 @@ _PYTHON = re.compile(r"^(python|pypy)[\d.]*$|^py$")
 _PIP = re.compile(r"^pip[\d.]*$")
 _KNOWN_PROGRAMS = {"pipx", "pipenv", "easy_install", "uv", "uvx", "poetry", "pdm", "npm",
                    "npx", "pnpm", "pnpx", "yarn", "bun", "bunx"}
+# Installers that do not read pip's PIP_… variables
+_NOT_PIP = {"npm", "npx", "pnpm", "pnpx", "yarn", "bun", "bunx", "uv", "uvx"}
 # Flags and variables that change WHICH version an unpinned name resolves to.
 # With any of them present, "the latest version" is not what would be installed.
 _VERSION_SHIFT_FLAGS = {"--pre", "--prerelease", "-c", "--constraint", "--constraints",
@@ -3250,7 +3253,40 @@ def _parse_pip_requirement(spec, res, raw):
 _STDIN_PATH = re.compile(r"^(-|/dev/stdin|/dev/fd/\d+|/proc/(self|\d+)/fd/\d+)$")
 
 
-def _read_requirements(path, cwd, res, depth, read_file, raw):
+_REQFILE = []
+
+
+def _reqfile_module():
+    """reqfile.py, loaded only when a requirements file is read (bare-script safe)."""
+    if not _REQFILE:
+        try:
+            from stillrunning import reqfile as module
+        except ImportError:
+            import importlib.util
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reqfile.py")
+            spec = importlib.util.spec_from_file_location("stillrunning_reqfile", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        _REQFILE.append(module)
+    return _REQFILE[0]
+
+
+def is_default_index(url):
+    """Exactly the public PyPI address, in any case: no custom index."""
+    return url.strip().lower() in ("https://pypi.org/simple", "https://pypi.org/simple/")
+
+
+def _ask_index(value, res, raw):
+    if not is_default_index(value):
+        res.ask("custom_index", raw)
+
+
+def _read_requirements(path, cwd, res, depth, read_file, raw, constraint=False):
+    """Read a requirements file (`-r`), or with `constraint` a constraints file
+    (`-c`): its pins install nothing, a `-r` line in it does."""
+    if _is_url(path):
+        res.ask("requirements_unread", raw)     # a list on a web server
+        return
     if depth > 3:
         res.ask("requirements_unread", raw)
         return
@@ -3261,7 +3297,7 @@ def _read_requirements(path, cwd, res, depth, read_file, raw):
         if text is None:
             res.ask("requirements_unread", raw)
         else:
-            _parse_requirements_text(text, cwd or ".", cwd, res, depth, read_file, raw)
+            _parse_requirements_text(text, cwd or ".", cwd, res, depth, read_file, raw, constraint)
         return
     if res.cwd_unknown and not os.path.isabs(os.path.expanduser(path)):
         res.ask("unknown_folder", raw)
@@ -3282,86 +3318,85 @@ def _read_requirements(path, cwd, res, depth, read_file, raw):
         return
     res.open_files.append(same)
     try:
-        _parse_requirements_text(text, os.path.dirname(full), cwd, res, depth, read_file, raw)
+        _parse_requirements_text(text, os.path.dirname(full), cwd, res, depth, read_file, raw, constraint)
     finally:
         res.open_files.pop()
 
 
-def is_requirement_flag(flag):
-    """`-r`, `--requirement` or a short form pip accepts for it: `--requirem`,
-    `--requireme`, … (`--require` could also be `--require-hashes`)."""
-    return flag == "-r" or (flag.startswith("--requirem") and "--requirement".startswith(flag))
+# pip also accepts an option cut short, as long as no other one starts the same:
+# the option, and the shortest form that some pip version takes for it.
+_PIP_SHORT_FORMS = (("--requirement", "--requirem"), ("--constraint", "--cons"),
+                    ("--index-url", "--in"), ("--extra-index-url", "--ext"),
+                    ("--find-links", "--fi"), ("--pypi-url", "--pyp"), ("--editable", "--ed"))
+_CONSTRAINT_FLAGS = {"-c", "--constraint", "--constraints", "--build-constraint"}
 
 
-def included_files(line):
-    """The requirements files that an option line of a requirements file names,
-    wherever they stand on it (`--pre -r more.txt`). None when that cannot be
-    told. Also used by manifest.py (BUG-118)."""
-    line = line.rstrip("\\")            # goes on on the next line (`--hash=… \\`)
-    if not re.search(r"""-r|['"\\]""", line):
-        return []
-    import shlex
+def full_pip_flag(flag):
+    """`--requirem` → `--requirement`: a pip option cut short, written out.
+    Any other flag comes back as it is. `--extra` stays: uv has an option of
+    that name (see _parse_pip_args)."""
+    if flag == "--index" or flag == "--extra":
+        return flag
+    for full, shortest in _PIP_SHORT_FORMS:
+        if flag.startswith(shortest) and full.startswith(flag):
+            return "--index-url" if full == "--pypi-url" else full
+    return flag
+
+
+def _parse_requirements_text(text, base, cwd, res, depth, read_file, raw, constraint=False):
+    if len(text) >= MAX_READ_CHARS:
+        res.ask("requirements_unread", raw)     # only its start was read
     try:
-        words = shlex.split(line)       # as pip does
-    except ValueError:
-        return None
-    found = []
-    for at, word in enumerate(words):
-        flag, eq, value = word.partition("=")
-        if not is_requirement_flag(flag):
-            if not word.startswith("-r"):
-                continue
-            eq, value = "=", word[2:]   # `-rmore.txt`
-        if not eq:
-            value = words[at + 1] if at + 1 < len(words) else ""
-        if not value:
-            return None
-        found.append(value)
-    return found
-
-
-def _parse_requirements_text(text, base, cwd, res, depth, read_file, raw):
-    if text.startswith("\ufeff"):
-        text = text[1:]     # a byte order mark: pip skips one too (BUG-108)
-    for line in text.replace("\\\n", " ").splitlines():
-        line = re.split(r"(?:^|\s)#", line, maxsplit=1)[0].strip()   # pip: a comment is `#` after whitespace
-        if not line or line.startswith("#"):
-            continue
+        reader = _reqfile_module()
+    except (ImportError, OSError, SyntaxError):
+        res.ask("requirements_unread", raw)
+        return
+    for item in reader.read(text):
         if len(res.packages) > MAX_REQ_FILE_PACKAGES:
             res.ask("requirements_large", raw)
             return
-        parts = line.split()
-        flag = parts[0].split("=", 1)[0]
-        if line.startswith("-"):
-            nested = included_files(line)
-            if nested is None:
-                res.ask("unparsed", raw)
-            elif nested and any(part.split("=", 1)[0] in _VERSION_SHIFT_FLAGS for part in parts):
-                res.uncertain = True        # `--pre -r more.txt`
-            for name in nested or ():
-                _read_requirements(os.path.join(base, name), cwd, res, depth + 1, read_file, raw)
-        if flag in _PIP_INDEX_FLAGS or flag == "--trusted-host":
+        kind, value = item.kind, item.value
+        if kind == "problem":
+            res.ask("unparsed", raw)
+        elif kind == "shift":
+            res.uncertain = True
+        elif kind == "index":
+            _ask_index(value, res, raw)
+        elif kind == "trusted":
             res.ask("custom_index", raw)
-        elif flag in ("-e", "--editable"):
-            target = parts[1] if len(parts) > 1 else ""
-            if _is_url(target):
+        elif kind in ("file", "constraints"):
+            if kind == "constraints":
+                res.uncertain = True
+            _read_requirements(value if _is_url(value) else os.path.join(base, value), cwd, res,
+                               depth + 1, read_file, raw, constraint=kind == "constraints")
+        elif kind == "editable":
+            if _is_url(value):
                 res.ask("remote_url", raw)
             else:
                 res.note("local project install — not looked up")
-        elif line.startswith("-"):
-            if flag in _VERSION_SHIFT_FLAGS:
-                res.uncertain = True
-            continue
-        elif _is_url(line):
+        elif _is_url(value):
             res.ask("remote_url", raw)
-        elif _is_local_path(line):
+        elif _is_local_path(value) or reader.is_path(value):
             res.note("local file install — not looked up")
         else:
-            res.line_hashes = _requirement_hashes(line)
+            match = _PIP_REQ.match(value.split(";", 1)[0].strip())
+            rest = match.group(3) if match else ""
+            if match and not rest.startswith("@") and not _REQ_REST.match(rest):
+                res.ask("unparsed", raw)        # more than a name and a version
+            if constraint:
+                # a pin says which version, not that it is installed
+                if not match or rest.startswith("@"):
+                    res.ask("remote_url" if match else "unparsed", raw)
+                continue
+            res.line_hashes = _requirement_hashes(item.text)
             try:
-                _parse_pip_requirement(re.split(r"\s--", line, maxsplit=1)[0], res, raw)
+                _parse_pip_requirement(value, res, raw)
             finally:
                 res.line_hashes = None
+
+
+# what may follow a name (and its extras) in a requirement: nothing, or a version
+_REQ_REST = re.compile(r"\(?\s*(?:$|[<>=!~])")
 
 
 # Switches that turn installer hash checking off (uv). pip has none: once a
@@ -3417,11 +3452,17 @@ def _parse_pip_args(args, res, cwd, read_file, raw, poetry=False, uv=False):
         if arg.startswith("-") and arg != "-":
             flag, _, inline = arg.partition("=")
             takes = None
+            flag = full_pip_flag(flag)
+            if flag == "--extra":
+                # uv: the name of an extra. pip: `--extra-index-url` cut short.
+                value = inline or (args[i] if i < len(args) else "")
+                if re.search(r"[/:.]", value):
+                    flag = "--extra-index-url"
             if flag in _PIP_INDEX_FLAGS:
-                res.ask("custom_index", raw)
-                saw_target = True
-                takes = "skip"
-            elif is_requirement_flag(flag) or flag in ("--requirements", "--with-requirements"):
+                takes = "index"
+            elif flag in _CONSTRAINT_FLAGS:
+                takes = "constraint"
+            elif flag in ("-r", "--requirement", "--requirements", "--with-requirements"):
                 takes = "req"
             elif flag in ("-e", "--editable", "--with-editable"):
                 takes = "editable"
@@ -3440,11 +3481,8 @@ def _parse_pip_args(args, res, cwd, read_file, raw, poetry=False, uv=False):
                 at = next((k for k, ch in enumerate(letters) if ch not in _PIP_SWITCH_LETTERS), None)
                 if at is not None and letters[at] in _PIP_VALUE_LETTERS:
                     flag, inline = "-" + letters[at], letters[at + 1:].lstrip("=")
-                    takes = {"r": "req", "e": "editable"}.get(letters[at], "skip")
-                    if letters[at] in "if":
-                        res.ask("custom_index", raw)
-                    if letters[at] == "c":
-                        res.uncertain = True    # a constraints file decides the versions
+                    takes = {"r": "req", "e": "editable", "i": "index", "f": "index",
+                             "c": "constraint"}.get(letters[at], "skip")
             if takes is None:
                 continue
             value = inline
@@ -3457,6 +3495,11 @@ def _parse_pip_args(args, res, cwd, read_file, raw, poetry=False, uv=False):
             saw_target = True
             if takes == "req":
                 _read_requirements(value, cwd, res, 0, read_file, raw)
+            elif takes == "constraint":
+                res.uncertain = True            # a constraints file decides the versions
+                _read_requirements(value, cwd, res, 0, read_file, raw, constraint=True)
+            elif takes == "index":
+                _ask_index(value, res, raw)
             elif takes == "editable":
                 if _is_url(value):
                     res.ask("remote_url", raw)
@@ -4182,7 +4225,7 @@ def _parse_uv_run(args, res, cwd, read_file, raw):
                     elif one.strip():
                         _parse_pip_requirement(one, res, raw)
         elif flag in _PIP_INDEX_FLAGS:
-            res.ask("custom_index", raw)
+            _ask_index(inline or (args[i] if i < len(args) else ""), res, raw)
             i += 0 if inline else 1
         elif flag in _PIPLIKE_VALUE_FLAGS and not inline:
             i += 1
@@ -4227,7 +4270,7 @@ def _parse_uvx(args, res, raw, run=True, cwd=None, read_file=None):
                 if value and not _is_url(value):
                     _parse_pip_requirement(value, res, raw)
             elif flag in _PIP_INDEX_FLAGS:
-                res.ask("custom_index", raw)
+                _ask_index(inline or (args[i] if i < len(args) else ""), res, raw)
                 i += 0 if inline else 1
             elif flag in _PIPLIKE_VALUE_FLAGS and not inline:
                 i += 1
@@ -4367,7 +4410,8 @@ def _track_env(token, env, into):
         return False
     if _is_index_env(key) or key in _VERSION_SHIFT_ENV:
         into[key] = value
-        return _is_index_env(key) and value != env.get("STILLRUNNING_TRUSTED_INDEX", "")
+        return _is_index_env(key) and value != env.get("STILLRUNNING_TRUSTED_INDEX", "") \
+            and not is_default_index(value)
     return False
 
 
@@ -4548,6 +4592,11 @@ def _parse_simple(tokens, res, cwd, env, read_file, exists, depth, feeds_shell=F
                         res.ask("dynamic_command", raw)
             else:
                 _dispatch(_prog_name(token), rest, res, cwd_here, read_file, exists, raw)
+            if res.touched > before and _prog_name(token) not in _NOT_PIP \
+                    and _prog_name(token) not in _UNSUPPORTED:
+                # `-c` by another door: pip reads these files too (BUG-121)
+                for path in (local_env.get("PIP_CONSTRAINT") or "").split():
+                    _read_requirements(path, cwd_here, res, 0, read_file, raw, constraint=True)
         finally:
             res.uncertain = False
             res.hash_off_env = False
@@ -4558,7 +4607,8 @@ def _parse_simple(tokens, res, cwd, env, read_file, exists, depth, feeds_shell=F
         if res.touched > before:
             trusted = local_env.get("STILLRUNNING_TRUSTED_INDEX", "")
             for key in list(local_env):
-                if _is_index_env(key) and local_env.get(key) and local_env.get(key) != trusted:
+                if _is_index_env(key) and local_env.get(key) and local_env.get(key) != trusted \
+                        and not is_default_index(local_env[key]):
                     res.ask("custom_index", raw)
                     break
 
@@ -4966,7 +5016,7 @@ def _collect_writes(command, res, depth=0):
 
 def _default_read(path):
     with open(path, encoding="utf-8") as handle:
-        return handle.read(2_000_000)
+        return handle.read(MAX_READ_CHARS)
 
 
 def parse_install_commands(command, cwd=None, env=None, read_file=None, exists=None):

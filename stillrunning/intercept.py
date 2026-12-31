@@ -399,13 +399,49 @@ def check_npm_package(package: str, version: str = None) -> tuple[str, str]:
 
 # ─── Main Logic ──────────────────────────────────────────────────────────────
 
+_PIP_LIKE = ("pip", "pip3", "uv", "pipenv")      # their -r, -c and -i mean what pip's do
+
+
+def _pip_options(args: list) -> tuple[list, list, list]:
+    """The options of a pip-like command that name a constraints file or another
+    package server. → (the other arguments, constraints files, server addresses)"""
+    from stillrunning.claude_hook import full_pip_flag, is_default_index
+    left, constraints, servers = [], [], []
+    at = 0
+    while at < len(args):
+        arg = args[at]
+        at += 1
+        flag, attached, value = arg.partition("=")
+        # pip's short options, also with its switches written before them: `-Ui URL`
+        short = re.match(r"-[UqvIhVy]*([cif])(.*)", arg)
+        if short:
+            flag, value = "-" + short.group(1), short.group(2)
+            attached = value
+        elif arg.startswith("--"):
+            flag = full_pip_flag(flag)
+            following = value or (args[at] if at < len(args) else "")
+            if flag == "--extra" and re.search(r"[/:.]", following):
+                flag = "--extra-index-url"      # pip: cut short. uv: the name of an extra
+        into = constraints if flag in ("-c", "--constraint", "--constraints", "--build-constraint") else \
+            servers if flag in ("-i", "-f", "--index-url", "--extra-index-url", "--find-links", "--index",
+                                "--default-index") else None
+        if into is None:
+            left.append(arg)
+            continue
+        if not attached and at < len(args):
+            value = args[at]
+            at += 1
+        into.append(value)
+    return left, constraints, [url for url in servers if not is_default_index(url)]
+
+
 def extract_packages_and_manifests(args: list, manager: str) -> tuple[list, list]:
     """Extract package names and manifest files from command args."""
     packages = []
     manifests = []
     skip_next = False
     editable_next = False
-    from stillrunning.claude_hook import is_requirement_flag
+    from stillrunning.claude_hook import full_pip_flag
 
     for i, arg in enumerate(args):
         if skip_next:
@@ -419,7 +455,7 @@ def extract_packages_and_manifests(args: list, manager: str) -> tuple[list, list
             flag, _, value = arg.partition("=")
             # `-r FILE`, `-rFILE`, and with pip's switches written before it: `-Ur FILE`
             short = re.match(r"-[UqvIhVy]*r(.*)" if manager in ("pip", "pip3", "uv") else r"-r(.*)", arg)
-            if short or is_requirement_flag(flag):
+            if short or full_pip_flag(flag) in ("--requirement", "--requirements"):
                 value = short.group(1) if short else value
                 skip_next = not value
                 if value or i + 1 < len(args):
@@ -443,12 +479,15 @@ def extract_packages_and_manifests(args: list, manager: str) -> tuple[list, list
     return packages, manifests
 
 
-def _read_manifest(path: Path, unread: list) -> list:
+def _read_manifest(path: Path, unread: list, kind: str = None) -> list:
     """The packages a manifest names. What could not be read is printed and
-    added to `unread`, in the form of a _check_packages warning."""
+    added to `unread`, in the form of a _check_packages warning. `kind`: read it
+    as "requirements" or "constraints", whatever its name (BUG-127)."""
     from stillrunning.manifest import read_manifest
-    specs, problems = read_manifest(path)
-    if specs is None:
+    specs, problems = read_manifest(path, kind)
+    if specs is None and kind:
+        problems = [f"{path.name}: there is no such file here to read"]
+    elif specs is None:
         problems = [f"{path.name}: not a kind of file stillrunning can read"]
     if problems:
         reason = "; ".join(problems)
@@ -525,15 +564,32 @@ def main():
         result = subprocess.run([manager_path] + original_args)
         sys.exit(result.returncode)
 
+    constraints, servers = [], []
+    pip_like = manager in _PIP_LIKE
+    if pip_like:
+        args, constraints, servers = _pip_options(args)
     packages, manifests = extract_packages_and_manifests(args, manager)
     unread = []     # manifests that could not be (fully) read: a person decides (BUG-108)
+    if servers:
+        reason = "a custom package index is in use, so the names cannot be trusted to mean the public packages"
+        unread.append(("this install", reason, "UNVERIFIED"))
+        print(f"{YELLOW}⚠ NOT CHECKED{RESET} — {reason}")
+    if pip_like and manager != "uv":
+        # pip reads these files too
+        constraints += os.environ.get("PIP_CONSTRAINT", "").split()
+        manifests += [Path(name) for name in os.environ.get("PIP_REQUIREMENT", "").split()]
+    files = [(path, "requirements" if pip_like else None) for path in manifests]
+    if manager == "uv":
+        # uv reads a pyproject.toml named after -r as what it is
+        files = [(path, None if path.name == "pyproject.toml" else kind) for path, kind in files]
+    files += [(Path(name), "constraints") for name in constraints]
 
-    if manifests:
+    if files:
         try:
-            for manifest_path in manifests:
-                if manifest_path.exists():
+            for manifest_path, kind in files:
+                if manifest_path.exists() or pip_like:
                     print(f"[stillrunning] Scanning {manifest_path}...")
-                    specs = _read_manifest(manifest_path, unread)
+                    specs = _read_manifest(manifest_path, unread, kind)
                     for spec in specs:
                         if not spec.is_local and not spec.is_url and not spec.is_git:
                             packages.append(spec.name)

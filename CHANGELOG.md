@@ -118,6 +118,38 @@
   `STILLRUNNING_NO_AUTO_SETUP=1`, or if you only use Claude Code and run no stillrunning
   command, it stays; run `stillrunning --hook-claude-code` then.
 
+### Requirements files are read the way pip reads them; what is not known fails closed (BUG-121, BUG-122, BUG-123, BUG-126, BUG-127, security)
+
+- **One reader for all.** The Claude Code hook, `scan-manifest` and `stillrunning-intercept` each
+  had their own; now they share one that takes pip's steps in pip's order. It knows the options
+  pip 23 to 26 accept. For everything else the hook asks, `scan-manifest` says "Couldn't check"
+  (exit 1) and `stillrunning-intercept` asks or stops: an unknown or ambiguous option, a
+  `${VARIABLE}`, an open quote, a file that is not UTF-8 (or says so in a `coding:` line), a file
+  from a web address, a missing file, or one too long for the hook to read whole.
+- **Constraints files (`-c`) are read**, in a requirements file, on the command line and from
+  `PIP_CONSTRAINT`. pip installs what a `-r` line in one names, and that was not checked. Its pins
+  are not installs; for a package the requirements name, the pinned version is checked too.
+- **A custom package index is noticed anywhere on a line**, in pip's short forms
+  (`--extra-index URL`) and as `--pypi-url`. `scan-manifest` now exits 1 for a file that uses one,
+  and `stillrunning-intercept` asks or stops. Exactly `https://pypi.org/simple` (or `/simple/`)
+  is the default and asks nothing, on the command line and in variables too.
+- **Words and options split over lines with a backslash are joined** as pip joins them.
+- **`stillrunning-intercept` reads any file named after `-r` as a requirements file**, whatever its
+  name, and no longer stops when it is clean. `uv pip install -r pyproject.toml` is read as a
+  pyproject file. It also reads the files named in `PIP_REQUIREMENT`.
+- **The terminal `pip` wrapper** knows the same short forms, `-Ur FILE`, `-c`, `PIP_CONSTRAINT` and
+  `PIP_REQUIREMENT`. An installed wrapper is replaced by `stillrunning shell-install`.
+
+### Every table of `pyproject.toml` that names packages is read (BUG-124, BUG-125, security)
+
+- `scan-manifest` and `stillrunning-intercept` said "No packages found" about
+  `[dependency-groups]`, `[build-system] requires`, Poetry's groups and uv's `dev-dependencies`.
+  They are checked now.
+- Dependencies that are not a list (`dependencies = "requests"`) were looked up letter by letter.
+  A table that is not in the right form is "Couldn't check", exit 1; the rest is still checked.
+- **New dependency on Python 3.8 to 3.10 only: `tomli`**, so `pyproject.toml` can be read there too.
+  Python 3.11 and newer have their own reader and install nothing extra.
+
 ### `--pre -r FILE` and `--requirem FILE` lines in requirements files are followed (BUG-118, security)
 
 - **`-r FILE` after other options on the same line (`--pre -r more.txt`) and the short forms
