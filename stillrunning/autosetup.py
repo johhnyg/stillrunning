@@ -16,6 +16,7 @@ STILLRUNNING_NO_AUTO_SETUP=1 turns the automatic run off (CI, images).
 Output of the automatic run goes to stderr only, so a command's own stdout
 (`cve --json`, `scan`, …) and exit code are unchanged.
 """
+import hashlib
 import io
 import json
 import os
@@ -456,7 +457,7 @@ def _keep_token(token, source, notes):
             saved = str(json.load(handle).get("token") or "").strip() or None
         if saved and saved != token:
             notes.append(f"  {CANONICAL} already had a different token;")
-            notes.append(f"  the one in {source} was not kept.")
+            notes.append(f"  the one in {source} was not moved there.")
         return saved
     except (OSError, ValueError) as exc:
         notes.append(f"  Could not copy the token from {source} to {CANONICAL} "
@@ -771,13 +772,25 @@ def _earlier_copies(notes):
         f"    {path}" for path in copies]
 
 
+# stillrunning.yaml.example as shipped (sha256): 1.1.0, and 1.9.0 to 2.16.0
+_SHIPPED_CONFIGS = {"da9b9d76b5308446d4676f5f70880c076d0086ba7c3d213bec2344ec686f95a0",
+                    "7363e9170a9c4e68ee1f12edaddc0286d0bf0bb6e1f387f4628782ca18cc35bc"}
+
+
+def _is_shipped_config(path):
+    """Is this file, byte for byte, the example config? Nothing in it is the user's."""
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest() in _SHIPPED_CONFIGS
+
+
 def _delete_saved(path, taken):
-    """Delete a config that holds secrets, after saving the values and the whole
-    file (BUG-106). → notice lines."""
+    """Delete the package folder's config, after saving the whole file (BUG-119)
+    and the values taken out, if any (BUG-106). → notice lines."""
     import yaml
     try:
         with open(path, "rb") as handle:
-            copies = _save_copies(handle.read(), taken, path)
+            before = handle.read()
+        copies = _save_copies(before, taken, path) if taken else [_save_new("original-config", before)]
     except (OSError, ValueError, yaml.YAMLError) as exc:
         raise _BackupFailed(getattr(exc, "strerror", None) or exc) from exc
     try:
@@ -787,6 +800,10 @@ def _delete_saved(path, taken):
             for each in copies:
                 _discard(each)
         raise
+    if not taken:
+        return [f"  The whole file as it was is saved, readable only by you, in {copies[0]}.",
+                "  stillrunning recognised no secret in it: check it yourself, its comments too,",
+                "  then delete that file."]
     return _copies_lines(copies)
 
 
@@ -798,6 +815,12 @@ def _clean_package_config(path):
     link, clean = os.path.islink(path), False
     shown = _shown(path)
     try:
+        if not link and _is_shipped_config(path):
+            os.remove(path)
+            done.changed = True
+            done.notes.append(f"  Deleted {path}: it was the unchanged example config")
+            done.notes.append("  that came with stillrunning, so no copy was made.")
+            return done
         data = _read_yaml(path)
         done.had_bot = any(data.get(k) for k in _BOT_KEYS)
         token = str(data.get("api_token") or data.get("token") or "").strip()
@@ -815,13 +838,14 @@ def _clean_package_config(path):
         if link:
             _clean_linked_file(path, saved, done)
             clean = True
-        if taken and not link:
-            lines = _delete_saved(path, taken)
-        else:
+        if link:
             os.remove(path)
+        else:
+            lines = _delete_saved(path, taken)
         done.changed, done.unlinked = True, link
         done.notes.append(f"  Deleted the link {path}." if link else
-                          f"  Deleted {path} (it kept secrets in the package folder).")
+                          f"  Deleted {path} (it kept secrets in the package folder)." if taken else
+                          f"  Deleted {path} (2.17 reads no config there).")
         done.notes.append("  A copy without the secrets stillrunning recognises,")
         done.notes.append(f"  readable only by you: {backup}")
         if not link:
@@ -879,13 +903,14 @@ def files_with_secrets():
     return left
 
 
-def _migrate(explicit=False):
+def _migrate(explicit=False, unsaved=None):
     """Take the Telegram keys, the e-mail address and every secret out of
     stillrunning's own 2.16 config files, move a token to config.json and delete
     the package folder's copy. The files decide, on every run: a second
     virtualenv, a repaired failure or a second upgrade is cleaned too (BUG-91).
     A failure is said in full when it is new, and always by `setup`. `.env`
-    files are never opened for writing. Call with the lock held. → lines to show."""
+    files are never opened for writing. Call with the lock held. → lines to show.
+    unsaved: a list that gets the files still there because no copy could be made."""
     marker = load_marker()
     known = marker.get("cleanup_failed")
     known = known if isinstance(known, dict) else {}
@@ -898,6 +923,8 @@ def _migrate(explicit=False):
         done = clean(path)
         if done.failed:
             failed[path] = done.failed
+            if done.failed == "backup" and unsaved is not None:
+                unsaved.append(path)
             if not explicit and not done.changed and known.get(path) == done.failed:
                 continue                        # said before; `status` keeps naming the file
         notes += done.notes
@@ -963,7 +990,8 @@ def run(explicit=False):
                             "does not exist. Set HOME to a writable folder and run "
                             "`stillrunning setup` again."]
     with _locked():
-        upgrade = _migrate(explicit) + _refresh_own_files(explicit)
+        unsaved = []
+        upgrade = _migrate(explicit, unsaved) + _refresh_own_files(explicit)
         marker = load_marker()
         # set up before, and only the hook died: put back that, nothing else (BUG-92)
         repair = not explicit and marker.get("outcome") == PROTECTED
@@ -1029,10 +1057,13 @@ def run(explicit=False):
             outcome, code = PROTECTED, 0
             head = "stillrunning: protected " + " + ".join(covered) + ". Undo: stillrunning uninstall"
             left = files_with_secrets()
+            head_left = "secrets from an older version are still in"
+            if not left and unsaved:    # BUG-119: no secret recognised in it, but it may hold one
+                left, head_left = unsaved, "an old config could not be saved, so it was not deleted:"
             if left:
                 # BUG-91: the layers are on, but setup has not done its job: never "protected"
                 code = EXIT_ERROR
-                head = "stillrunning: setup is not finished: secrets from an older version are still in"
+                head = f"stillrunning: setup is not finished: {head_left}"
                 notes[:0] = [f"  {_shown(path)}" for path in left] + [
                     "  The reason is above. Fix that (or delete the file"
                     + (" itself, not only the link" if any(map(os.path.islink, left)) else "")

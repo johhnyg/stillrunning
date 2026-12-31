@@ -278,7 +278,9 @@ the path of a web address is not recognised**, for example
 those and remove them yourself. Before a file with secrets is cleaned or deleted, it
 is saved whole in `~/.stillrunning/original-config-<date>.yaml`, and the values taken
 out in `removed-secrets-<date>.yaml` beside it (both readable only by you); move what
-you still need to your own secret store, then delete both. Comments are not searched
+you still need to your own secret store, then delete both. The package folder's
+`stillrunning.yaml` is saved whole even when no secret is recognised in it, unless it
+is the unchanged example config that came with stillrunning. Comments are not searched
 for secrets. A read-only home config is left alone. If the package folder's
 `stillrunning.yaml` is a link, the file it leads to is cleaned the same way and the
 link is deleted. A hard link is not recognised: the file keeps its secrets under its

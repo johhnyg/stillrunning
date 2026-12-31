@@ -192,7 +192,13 @@
 - **The home config is cleaned like a linked one:** its other settings, comments, mode and
   owner stay, and a read-only file is left alone (`setup` says "not finished" and exits 1).
   A secret in a comment stays too: check for those yourself.
-- If the two files cannot be saved, nothing is taken out or deleted, and `setup` exits 1.
+- **A config in the package folder is saved whole before it is deleted, also when stillrunning
+  recognises no secret in it** (BUG-119). A commented-out token, a list or plain text in it was
+  gone before. Only the unchanged example config that came with stillrunning (1.1.0 to 2.16.0)
+  is deleted without a copy; the notice says which it was.
+- If a copy cannot be saved, nothing is taken out or deleted, and `setup` exits 1.
+- When `~/.stillrunning/config.json` already has another token, the notice says the old one
+  "was not moved there" instead of "was not kept": it is in the saved copies (BUG-120).
 
 ### Faster on very long commands
 

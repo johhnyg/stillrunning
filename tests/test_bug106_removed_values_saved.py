@@ -96,9 +96,9 @@ def test_a_package_link_to_the_home_config(machine, monkeypatch, capsys):  # noq
 def test_without_secrets_nothing_is_saved(machine, monkeypatch, capsys, where):  # noqa: F811
     real, path = place(machine, where, b"# note\napp_name: x\n")
     run(monkeypatch, capsys, "status")
-    assert saved(machine) == originals(machine) == []
-    if where != "package":
-        assert real.read_bytes() == b"# note\napp_name: x\n"
+    assert saved(machine) == []
+    if where != "package":      # that one goes, so it is saved whole (BUG-119)
+        assert originals(machine) == [] and real.read_bytes() == b"# note\napp_name: x\n"
 
 
 # ── a failure takes nothing out, and no copies pile up ──
