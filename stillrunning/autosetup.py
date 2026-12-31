@@ -251,7 +251,8 @@ def _copy_legacy_token(notes):
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(data, handle, indent=2)
-            os.replace(tmp, canonical)
+            with claude_hook.own_write("config"):
+                os.replace(tmp, canonical)
             notes.append(f"  Token copied from {source} to ~/.stillrunning/config.json "
                          "(the one place every command reads it from).")
     except (OSError, ValueError) as exc:
@@ -452,7 +453,8 @@ def _keep_token(token, source, notes):
             raise ValueError("config.json is not a JSON object")
         if not data.get("token"):
             data["token"] = token
-            _write_private(canonical, json.dumps(data, indent=2))      # _rotate_lines says it
+            with claude_hook.own_write("config"):
+                _write_private(canonical, json.dumps(data, indent=2))      # _rotate_lines says it
         with open(canonical, encoding="utf-8") as handle:
             saved = str(json.load(handle).get("token") or "").strip() or None
         if saved and saved != token:
@@ -1006,7 +1008,9 @@ def run(explicit=False):
         _copy_legacy_token(notes)
 
         if "claude_code" in keys and "claude_hook" not in removed:
-            if claude_hook.verify_install()[0] != "on":
+            # `setup` also puts back an entry or hook file that something else changed (BUG-129)
+            if claude_hook.verify_install()[0] != "on" or (
+                    explicit and {"hook_entry", "hook_file"} & set(claude_hook.own_changes())):
                 try:
                     claude_hook.install(panel=True)
                     claude_new = True

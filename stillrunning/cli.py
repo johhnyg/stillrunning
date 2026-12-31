@@ -125,7 +125,9 @@ def _save_user_config(data: dict) -> None:
         json.dump(data, f, indent=2)
     if hasattr(os, "chmod"):
         os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    from .claude_hook import own_write
+    with own_write("config"):
+        os.replace(tmp, path)
 
 
 _NOT_SENT_YET = "none are sent yet: mail is off on the server"
@@ -382,9 +384,56 @@ def _setup() -> int:
     except OSError as e:
         print(f"stillrunning: NOT protected: setup failed ({e}).")
         return EXIT_ERROR
-    for line in lines:
+    for line in lines + _own_changes_lines():
         print(line)
     return code
+
+
+def _own_changes_lines() -> list:
+    """BUG-129: our own files that something else changed, for a person to read."""
+    from . import claude_hook
+    changed = claude_hook.own_changes()
+    return ["WARNING: " + claude_hook.own_changes_text(changed)] if changed else []
+
+
+def _tell_wrapper_user() -> None:
+    """The terminal wrappers hide what `scan` prints; they hand it their stderr as
+    another file, for the one thing a person must see."""
+    fd = os.environ.get("STILLRUNNING_NOTICE_FD", "")
+    if fd.isdigit() and int(fd) > 2:
+        try:
+            os.write(int(fd), "".join(f"stillrunning: {line}\n" for line in _own_changes_lines()).encode())
+        except OSError:  # lint: allowed-silent(a notice only; the scan goes on)
+            pass
+
+
+def _approve_changes() -> int:
+    """`stillrunning approve-changes`: the person made these changes. Names the
+    files, never what is in them."""
+    from . import claude_hook
+    if not claude_hook.own_changes():
+        print("Nothing changed that stillrunning did not change itself.")
+        return 0
+    print("Changed, and not by stillrunning:")
+    for key in claude_hook.own_changes():
+        print("  " + claude_hook.OWN_LABELS[key])
+    if not sys.stdin.isatty():
+        print("Nothing approved: run this yourself in a terminal.")
+        return EXIT_ERROR
+    try:
+        answer = input("Did you make these changes, and should they stay? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        print("Nothing approved. `stillrunning setup` puts the hook back; look at the other files yourself.")
+        return EXIT_ERROR
+    try:
+        claude_hook.approve_own_files()
+    except OSError as e:
+        print(f"Could not save that ({e}).")
+        return EXIT_ERROR
+    print("Approved. The Claude Code hook stops asking about them.")
+    return 0
 
 
 def _uninstall_everything() -> int:
@@ -530,7 +579,9 @@ def _is_package_allowed(pkg_name: str) -> bool:
                 tmp = override_file.with_suffix(".tmp")
                 with open(tmp, "w") as f:
                     json.dump(overrides, f, indent=2)
-                tmp.replace(override_file)
+                from .claude_hook import own_write
+                with own_write("overrides"):
+                    tmp.replace(override_file)
                 return True
             # Check permanent allowlist
             if pkg_name.lower() in [p.lower() for p in overrides.get("allow", [])]:
@@ -589,7 +640,9 @@ def _allow_package_local(pkg_name: str, once: bool = False) -> None:
     tmp = override_file.with_suffix(".tmp")
     with open(tmp, "w") as f:
         json.dump(overrides, f, indent=2)
-    tmp.replace(override_file)
+    from .claude_hook import own_write
+    with own_write("overrides"):
+        tmp.replace(override_file)
 
 
 _PIP_SPEC = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?\s*(.*)$")
@@ -1470,10 +1523,12 @@ if (( sub_idx > 0 )); then
         pkg="${arg%%[]<>=!~;@ []*}"       # name only, for messages
         [[ -n "$pkg" ]] && packages+=("$arg")   # full spec: an exact pin is checked as that version
     done
+    notice=3        # the first scan says on fd 3 when stillrunning's own files were changed
     for spec in "${packages[@]}"; do
         pkg="${spec%%[]<>=!~;@ []*}"
         rc=0
-        stillrunning scan "$spec" "${not_latest[@]}" >/dev/null 2>&1 || rc=$?
+        STILLRUNNING_NOTICE_FD="$notice" stillrunning scan "$spec" "${not_latest[@]}" 3>&2 >/dev/null 2>&1 || rc=$?
+        notice=""
         __stillrunning_verdict "$pkg" "$rc" || exit 1
     done
     # The pins in a constraints file install nothing, but a `-r` line in it does.
@@ -1551,6 +1606,7 @@ if (( sub_idx > 0 )); then
         fi
         [[ -n "$pkg" ]] && packages+=("$arg")   # full spec: an exact pin is checked as that version
     done
+    notice=3        # the first scan says on fd 3 when stillrunning's own files were changed
     for spec in "${packages[@]}"; do
         if [[ "$spec" == @* ]]; then
             rest="${spec#@}"
@@ -1559,7 +1615,8 @@ if (( sub_idx > 0 )); then
             pkg="${spec%%@*}"
         fi
         rc=0
-        stillrunning scan "$spec" --npm "${not_latest[@]}" >/dev/null 2>&1 || rc=$?
+        STILLRUNNING_NOTICE_FD="$notice" stillrunning scan "$spec" --npm "${not_latest[@]}" 3>&2 >/dev/null 2>&1 || rc=$?
+        notice=""
         __stillrunning_verdict "$pkg" "$rc" || exit 1
     done
 fi
@@ -1836,6 +1893,8 @@ def _status() -> int:
     if old_config:
         print("\n".join(old_config))
         print()
+    for line in _own_changes_lines():
+        print(line + "\n")
     print(layers_mod.render(layers_mod.protection_layers()))
     print()
     try:
@@ -2022,6 +2081,8 @@ def main_cli() -> None:
     cve_parser.add_argument("--cwd", default=None, help="Project folder (default: current)")
 
     # SESSION 98: Allow subcommand with --once support
+    subparsers.add_parser(
+        "approve-changes", help="You changed stillrunning's own files yourself: stop asking about it")
     allow_parser = subparsers.add_parser("allow", help="Allow a blocked package")
     allow_parser.add_argument("package", help="Package name to allow")
     allow_parser.add_argument("--once", action="store_true", help="Single-use override")
@@ -2150,12 +2211,15 @@ def main_cli() -> None:
                           + (["--cwd", args.cwd] if args.cwd else [])))
 
     # SESSION 98: Handle allow subcommand
+    if args.command == "approve-changes":
+        sys.exit(_approve_changes())
     if args.command == "allow":
         _allow_package_local(args.package, once=args.once)
         return
 
     # v2.3.0: Handle scan subcommand (v2.13.2: --npm)
     if args.command == "scan":
+        _tell_wrapper_user()
         _exit_after_scan(lambda: _scan_package(args.package, npm=args.npm,
                                                not_latest=getattr(args, "not_latest", False)))
 

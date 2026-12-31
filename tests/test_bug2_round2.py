@@ -32,6 +32,8 @@ def _write_old_registration(home, hook_file, on_failure=True):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"hooks": {"PreToolUse": [
         {"matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit", "hooks": [entry]}]}}), encoding="utf-8")
+    for name in ("fingerprints.json", "fingerprints_kept"):     # those versions kept no record (BUG-129)
+        (home / ".stillrunning" / name).unlink(missing_ok=True)
     return entry["command"]
 
 

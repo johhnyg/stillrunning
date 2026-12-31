@@ -7,6 +7,7 @@ never through the `stillrunning` package, so a command that installs nothing
 costs one interpreter start and no network call.
 """
 import collections
+import contextlib
 import fnmatch
 import json
 import os
@@ -1260,7 +1261,7 @@ def _stdin_writer(cmd):
     return False
 
 
-_SELF_ARGS = {"allow", "--allow", "--block", "--untrust", "--trust", "remember", "forget",
+_SELF_ARGS = {"approve-changes", "allow", "--allow", "--block", "--untrust", "--trust", "remember", "forget",
               "shell-uninstall", "venv-uninstall", "--uninstall-hook",
               "--uninstall-hook-claude-code"}
 _ENV_WORDS = {"export", "declare", "typeset", "readonly", "local", "unset", "set", "setenv"}
@@ -1635,6 +1636,7 @@ def _unpacks_into_package(program, args, cwds):
 ARCHIVE_SECONDS = 1.5       # reading an archive's list may take this long, then the person is asked
 _HARMLESS = _READ_ONLY | {"mkdir", "pwd", "true", "sleep", "date", "export", "sha512sum", "umask"}
 _LOOPS = {"for", "while", "until", "select"}
+_COMPOUND = _LOOPS | {"if", "case", "{", "function", "!"}
 
 
 class _Unreadable(Exception):
@@ -1841,6 +1843,26 @@ class _Trail:
                      [spot for _, _, spots in places for spot in spots][:32])
         self.places.append(here)
         return place
+
+
+def _still_there(was, cwds, commands, number):
+    """`cd ~/.claude; cd /missing; rm settings.json`: when a `cd` fails or never runs, the
+    shell is still where it was. → (those of the folders `was` that hold our files, unless
+    this `cd` certainly worked; whether a `&&` after it runs only when it did)."""
+    cmd = commands[number]
+    after = commands[number + 1].op if number + 1 < len(commands) else ""
+    depth = sum(c.op.count("(") - c.op.count(")") for c in commands[:number + 1])
+    alone = (_prog_name(cmd[0]) in ("cd", "pushd") and depth <= 0 and not re.search(r"[|(]", cmd.op)
+             and not re.search(r"\)|(?<![|&])[|&](?![|&])", after)
+             and not any(c[:1] and c[0] in _COMPOUND for c in commands))
+    removes = any(_prog_name(w) in ("rm", "rmdir", "mv", "chmod") for c in commands[:number] for w in c[:3])
+    if (alone and "&" not in cmd.op and not removes and len(cmd) == 2 and not cmd[1].startswith("-")
+            and not (cmd.writes or cmd.stdin_file or cmd.here is not None or cmd.has_heredoc)
+            and all(c != _UNKNOWN_CWD and os.path.isdir(c) and os.access(c, os.X_OK) for c in cwds)):
+        return [], True
+    ours = [_realpath(os.path.join(_realpath(_home()), ".claude")), _realpath(_state_dir()),
+            _realpath(__file__, parent=True)]
+    return [c for c in was if c != _UNKNOWN_CWD and any(_inside(_realpath(c), own) for own in ours)], alone
 
 
 # ── own commands: fail closed, with a read-only allow-list ──
@@ -2113,11 +2135,13 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
     fed = _shell_fed(commands)
     cwds = list(cwds)
     piped, find_end = None, 0       # the interpreter's file this pipe hands on; where the last `find` ends
-    trail = _Trail()
+    trail, behind = _Trail(), []    # behind: where the shell still is if a `cd` failed
     # a `$(…)` ran first, and a loop comes back to the commands before this one
     seen.changed = seen.changed or bool(inner) or any(c[:1] and c[0] in _LOOPS for c in commands)
     for number, cmd in enumerate(commands):
         seen.changed = seen.changed or (number > 0 and _could_change_files(commands[number - 1]))
+        if behind and cmd.op != "&&":           # what follows `cd X &&` runs only in X
+            cwds, behind = list(dict.fromkeys(cwds + behind)), []
         body = bodies.pop(0) if cmd.has_heredoc and bodies else None
         start = _program_index(cmd)
         program = _called_program(cmd, start)
@@ -2300,6 +2324,7 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
             if len(cwds) > 64:
                 return True                 # more folders than a person's command visits
         elif program in ("cd", "pushd"):
+            was = cwds
             target = plain[0] if plain else "~"
             if os.name == "nt":
                 if "$" in target and "$" not in _win_env(target):
@@ -2325,6 +2350,11 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                 cwds = [target] if os.path.isabs(target) else \
                     [os.path.normpath(os.path.join(c, target)) for c in cwds]
             cwds = cwds[:64]
+            stayed, chained = _still_there(was, cwds, commands, number)
+            if chained:
+                behind = behind + stayed
+            else:
+                cwds = list(dict.fromkeys(cwds + stayed))
         if not _CODE_RUNNERS.match(program) and program not in _DATA_COMMANDS \
                 and _is_shell_text(cmd):
             # every word, and every attached option value, is judged as a command:
@@ -2351,7 +2381,7 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
 
 
 _SELF_PROTECT_TEXT = re.compile(
-    r"stillrunning\b[^|;&\n]*(\ballow\b|uninstall|--block\b|--untrust\b|--trust\b|\bremember\b"
+    r"stillrunning\b[^|;&\n]*(\ballow\b|\bapprove-changes\b|uninstall|--block\b|--untrust\b|--trust\b|\bremember\b"
     r"|\bforget\b|\bblocklist\b[^|;&\n]*--(force|unschedule|schedule|f\b|fo|for|forc|uns|sc)"
     r"|\bwhitelist\b[^|;&\n]*\b(add|remove)\b|\s[^|;&\n]*[$`])"
     r"|\b(xargs|parallel)\b[^|;&\n]*\bstillrunning\b"
@@ -5376,7 +5406,8 @@ def consume_override(eco, name):
         once = list(data.get("once", []))
         if any(normalize(eco, p) == want for p in once):
             data["once"] = [p for p in once if normalize(eco, p) != want]
-            _atomic_write(path, json.dumps(data, indent=2))
+            with own_write("overrides"):
+                _atomic_write(path, json.dumps(data, indent=2))
             return True
         return any(normalize(eco, p) == want for p in data.get("allow", []))
     except (OSError, ValueError, AttributeError) as exc:
@@ -7119,6 +7150,236 @@ def log_decisions(records):
         _warn(f"could not write hook_decisions.jsonl ({exc}) — `stillrunning shield` is behind")
 
 
+# ── BUG-129, the backstop: did one of our own files change without us? ──
+# Hashes only, never contents. It is no lock: a program that can write these files
+# can write the hashes too, and a hook that is switched off cannot look (`status`
+# and the terminal wrappers do).
+OWN_LABELS = {
+    "hook_entry": "the stillrunning hook entry in ~/.claude/settings.json",
+    "hooks_off": "`disableAllHooks` in ~/.claude/settings.json",
+    "hook_file": "the hook file ~/.claude/hooks/" + LAUNCHER_NAME,
+    "config": "~/.stillrunning/config.json",
+    "overrides": "~/.stillrunning/overrides.json (your allow list)",
+    "fingerprints": "~/.stillrunning/fingerprints.json (stillrunning's record of these files)",
+}
+_FINGERPRINTS = "fingerprints.json"
+_FINGERPRINTS_KEPT = "fingerprints_kept"        # stays when the record goes: it was there
+
+
+def _digest(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def _file_digest(path):
+    """→ hash, None when there is no file, "unreadable"."""
+    try:
+        with open(path, "rb") as handle:
+            return _digest(handle.read())
+    except FileNotFoundError:
+        return None
+    except OSError:  # lint: allowed-silent(counts as a state of its own: a change)
+        return "unreadable"
+
+
+def _own_state():
+    """→ {key of OWN_LABELS: hash or None} of the files as they are now. Of
+    settings.json only our own entry and `disableAllHooks` count."""
+    state = {"hook_file": _file_digest(launcher_path()),
+             "config": _file_digest(os.path.join(_state_dir(), "config.json")),
+             "overrides": _file_digest(os.path.join(_state_dir(), "overrides.json"))}
+    try:
+        data, _ = _load_settings(_settings_path())
+        entries = [[group.get("matcher"), entry] for group in data.get("hooks", {}).get("PreToolUse", [])
+                   if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+                   for entry in group["hooks"]
+                   if isinstance(entry, dict) and _is_ours(entry.get("command", ""))]
+        state["hook_entry"] = _digest(json.dumps(entries, sort_keys=True).encode()) if entries else None
+        state["hooks_off"] = "on" if data.get("disableAllHooks") else None
+    except (InstallError, OSError, ValueError, AttributeError, TypeError):
+        state["hook_entry"], state["hooks_off"] = "unreadable", None
+    return state
+
+
+def _load_fingerprints():
+    """→ (record or None, whether there should be a good one and there is not)."""
+    path = os.path.join(_state_dir(), _FINGERPRINTS)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        if isinstance(data, dict) and isinstance(data.get("files"), dict):
+            return data, False
+        return None, True
+    except FileNotFoundError:
+        return None, os.path.exists(os.path.join(_state_dir(), _FINGERPRINTS_KEPT))
+    except (OSError, ValueError):  # lint: allowed-silent(counts as a change: the person is asked)
+        return None, True
+
+
+def _save_fingerprints(files, warned=()):
+    _atomic_write(os.path.join(_state_dir(), _FINGERPRINTS),
+                  json.dumps({"v": 1, "files": files, "warned": sorted(warned)}))
+    kept = os.path.join(_state_dir(), _FINGERPRINTS_KEPT)
+    if not os.path.exists(kept):
+        _atomic_write(kept, "")
+
+
+def approve_own_files():
+    """The person says the files are right as they are now."""
+    _save_fingerprints(_own_state())
+    _atomic_write(os.path.join(_state_dir(), _FINGERPRINTS_KEPT), "")
+
+
+def own_changes():
+    """→ the keys of OWN_LABELS that changed and not by stillrunning. Read-only;
+    [] when there is no record yet."""
+    record, broken = _load_fingerprints()
+    if broken:
+        return ["fingerprints"]
+    if record is None:
+        return []
+    state = _own_state()
+    return sorted(key for key in state if state[key] != record["files"].get(key))
+
+
+def own_changes_text(changed):
+    return ("Changed, and not by stillrunning: " + "; ".join(OWN_LABELS[key] for key in changed)
+            + ". If that was you, run `stillrunning approve-changes` in your own terminal. If not, "
+            "`stillrunning setup` there puts the hook back; look at the other files yourself.")
+
+
+@contextlib.contextmanager
+def _record_lock():
+    """Claude Code runs hooks side by side: one at a time writes a file and its
+    record. Never waits longer than 2 seconds, and goes on without the lock then."""
+    handle = None
+    try:
+        handle = open(os.path.join(_state_dir(), "fingerprints.lock"), "a+b")
+        for _ in range(40):
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:  # lint: allowed-silent(another one has it: wait)
+                time.sleep(0.05)
+    except OSError:  # lint: allowed-silent(no state folder, or read-only: nothing to lock)
+        pass
+    try:
+        yield
+    finally:
+        if handle:
+            handle.close()          # gives the lock back
+
+
+@contextlib.contextmanager
+def own_write(*keys, **options):
+    """Around stillrunning's own write of these files: the record follows. A file
+    that had already been changed by something else stays reported, except with
+    known=True (we write the whole of it and know what it must hold)."""
+    with _record_lock(), _recorded(keys, options.get("known", False)):
+        yield
+
+
+@contextlib.contextmanager
+def _recorded(keys, whole):
+    known = False
+    before = _own_state()
+    try:
+        yield
+        known = whole           # not when the write failed half-way
+    finally:
+        try:
+            record, broken = _load_fingerprints()
+            if record is not None:
+                files, now = dict(record["files"]), _own_state()
+                for key in keys:
+                    if known or before[key] == files.get(key):
+                        files[key] = now[key]
+                if files != record["files"]:
+                    _save_fingerprints(files, record.get("warned") or ())
+        except (OSError, TypeError) as exc:
+            _warn(f"could not update {_FINGERPRINTS} ({type(exc).__name__}); the next check may ask "
+                  "about a change stillrunning made itself")
+
+
+def _own_changes_now():
+    """For the hook: → (changed keys, whether to show the warning). The first run
+    keeps the state as it is. Another stillrunning command may be between its
+    write and the record, so a new change is looked at again before it counts."""
+    try:
+        record, broken = _load_fingerprints()
+        if record is None and not broken:
+            if _own_state()["hook_entry"]:          # not registered here: nothing to keep
+                _note_quietly(approve_own_files)
+            return [], False
+        changed = own_changes()
+        if not changed:
+            return [], False
+        state = _own_state()
+        marks = ["%s:%s" % (key, state.get(key)) for key in changed]
+        warned = (record or {}).get("warned") or []
+        if not set(marks) <= set(warned):
+            for _ in range(3):
+                time.sleep(0.1)
+                changed = own_changes()
+                if not changed:
+                    return [], False
+        stamp = os.path.join(_state_dir(), _FINGERPRINTS_KEPT)
+        if broken:                      # nowhere to note it but the stamp
+            try:
+                with open(stamp, encoding="utf-8") as handle:
+                    first = handle.read() != "warned"
+            except OSError:  # lint: allowed-silent(no stamp: not said yet)
+                first = True
+            if first:
+                _note_quietly(lambda: _atomic_write(stamp, "warned"))
+            return changed, first
+        state = _own_state()
+        marks = ["%s:%s" % (key, state.get(key)) for key in changed]
+        first = not set(marks) <= set(warned)
+        if first:
+            with _record_lock():        # another hook may have written the record since
+                newest = _load_fingerprints()[0] or record
+                _note_quietly(lambda: _save_fingerprints(newest["files"], set(warned) | set(marks)))
+        return changed, first
+    except Exception as exc:    # a second line of defence: it must not lock the person out
+        _warn(f"could not compare stillrunning's own files ({type(exc).__name__})")
+        return [], False
+
+
+def _note_quietly(write):
+    try:
+        write()
+    except OSError:  # lint: allowed-silent(read-only home: tried, or shown, again next time)
+        pass
+
+
+def _with_own_changes(decision, changed, first):
+    """The answer to this call, once one of our files changed: at least "ask"."""
+    if not changed:
+        return decision
+    text = own_changes_text(changed)
+    if decision is None:
+        decision = _unread_decision("self_protect_file", "stillrunning's own files")
+        decision["reason"], decision["lines"] = "", []
+        for record in decision["records"]:
+            record["explanation"] = text
+    if decision["action"] != "deny":
+        both = decision["reason"] if decision["action"] == "ask" else ""
+        decision["reason"] = "stillrunning: " + text + (" Also: " + both if both else "")
+        decision["action"] = "ask"
+    decision["protect"] = True          # STILLRUNNING_ALLOW_UNVERIFIED is not about this
+    if first:
+        decision["lines"] = [status_line("unverified", "stillrunning's own files", "approval needed",
+                                         color=_color_enabled()), "   " + text] + list(decision["lines"])
+    return decision
+
+
 # ─────────────────────────────── hook entry ───────────────────────────────
 def _emit(decision):
     out = {}
@@ -7315,26 +7576,29 @@ def run_hook(stdin_text):
     tool_input = event.get("tool_input")
     tool_input = tool_input if isinstance(tool_input, dict) else {}
     cwd = event.get("cwd") if isinstance(event.get("cwd"), str) and event.get("cwd") else None
-    if event.get("tool_name") in _FILE_TOOLS:
-        return _run_file_tool(tool_input, cwd)
-    if event.get("tool_name") != "Bash":
+    if event.get("tool_name") not in _FILE_TOOLS | {"Bash"}:
         return 0
+    changed, first = _own_changes_now()         # BUG-129: then every call asks
+    if event.get("tool_name") in _FILE_TOOLS:
+        if changed:
+            return _finish(_with_own_changes(None, changed, first))
+        return _run_file_tool(tool_input, cwd)
     command = tool_input.get("command") or ""
     if not isinstance(command, str):
-        return 0
+        return _finish(_with_own_changes(None, changed, first)) if changed else 0
     if len(command) > MAX_COMMAND_CHARS:
         # Too long to read before Claude Code gives up on the hook (whose
         # timeout would let it through): put it to the user, unread. `protect`
         # keeps STILLRUNNING_ALLOW_UNVERIFIED from waving it through.
         decision = _unread_decision("too_large", "command too long to check")
-        return _finish(decision)
+        return _finish(_with_own_changes(decision, changed, first))
     try:
         relevant = looks_like_install(command) or touches_protection(command, cwd)
     except Exception as exc:    # cannot tell → evaluate it rather than wave it through
         _warn(f"hook gate error ({type(exc).__name__}: {exc})")
         relevant = True
     if not relevant:
-        return 0
+        return _finish(_with_own_changes(None, changed, first)) if changed else 0
     try:
         decision = decide(command, cwd=cwd or os.getcwd())
     except Exception as exc:  # fail closed: an install we could not evaluate is put to the user
@@ -7349,7 +7613,7 @@ def run_hook(stdin_text):
                                  "explanation": explain("hook_error"),
                                  "evidence": [_ev("blocklist", "not_checked",
                                                   "blocklist_not_checked", why="server")]}]}
-    return _finish(decision)
+    return _finish(_with_own_changes(decision, changed, first))
 
 
 def _finish(decision):
@@ -7475,8 +7739,9 @@ def refresh_launcher():
     raises OSError. Never touches settings.json, nor a launcher that was changed."""
     if not _launcher_outdated() or registered_old_format() or verify_install()[0] != "on":
         return False
-    _atomic_write(launcher_path(), LAUNCHER_SOURCE)
-    os.chmod(launcher_path(), 0o600)
+    with own_write("hook_file", known=True):
+        _atomic_write(launcher_path(), LAUNCHER_SOURCE)
+        os.chmod(launcher_path(), 0o600)
     return True
 
 
@@ -7726,6 +7991,15 @@ def _forget_receipt():
 
 def install(statusline=False, panel=True):
     """Register the PreToolUse hook in ~/.claude/settings.json. Returns messages."""
+    with own_write("hook_entry", "hook_file", known=True):
+        messages = _install(statusline, panel)
+    record, broken = _load_fingerprints()
+    if record is None and not broken:
+        _note_quietly(approve_own_files)        # from here on (BUG-129)
+    return messages
+
+
+def _install(statusline, panel):
     path = _settings_path()
     data, existed = _load_settings(path)
     messages = []
@@ -7767,6 +8041,11 @@ def install(statusline=False, panel=True):
 
 
 def uninstall():
+    with own_write("hook_entry", "hook_file", known=True):
+        return _uninstall()
+
+
+def _uninstall():
     path = _settings_path()
     data, existed = _load_settings(path)
     messages = []

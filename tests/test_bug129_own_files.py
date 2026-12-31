@@ -100,6 +100,15 @@ ASKS = [
     "pushd ~/.claude; pushd /tmp; pushd /var; pushd +2; rm settings.json",
     "pushd ~/.claude; pushd /tmp; pushd /var; popd -n; popd; rm settings.json",
     "cd ~/.claude/hooks; cd /tmp; cd -; rm stillrunning_hook.py",
+    # …or never left: the second cd fails
+    "cd ~/.claude; cd /missing; rm settings.json", "cd ~/.claude; cd /missing && ls; rm settings.json",
+    "cd ~/.claude\ncd /missing\nrm settings.json", "cd ~/.claude; cd /missing || true; rm settings.json",
+    "cd ~/.claude; cd /missing || rm settings.json", "cd ~/.claude; cd {W}/plain.tar; rm settings.json",
+    "cd ~/.claude; cd $NOWHERE; rm settings.json", "cd ~/.claude/hooks; pushd /missing; rm stillrunning_hook.py",
+    "cd ~/.claude; cd nowhere; echo '{{}}' > settings.json",
+    "mkdir /tmp/gone; rmdir /tmp/gone; cd ~/.claude; cd /tmp/gone; rm settings.json",
+    "cd ~/.claude; cd /missing; cd /missing2; rm settings.json",
+    "cd ~/.stillrunning; cd /missing; rm config.json",
     # 3. git's own output files
     "git diff --output={S}", "git diff --output {S}", "git diff --output=~/" + SETTINGS,
     "git log -p --output={S}", "git show HEAD --output={K}", "git archive -o {S} HEAD",
@@ -141,6 +150,9 @@ PASSES = [
     "cd /tmp; cd -; rm settings.json",
     "cd ~/.claude; ls; cd -; rm notes.txt", "cd ~/.claude && cat settings.json && cd - && rm -rf build",
     "pushd ~/.claude; ls; popd; rm notes.txt", "pushd /tmp; popd; rm -rf build", "cd -", "popd",
+    "cd ~/.claude; cd /missing && rm settings.json", "cd ~/.claude && cat settings.json; cd {W} && rm settings.json",
+    "cd ~/.claude; cd {W}; rm settings.json", "cd /missing; rm settings.json", "cd build; rm -rf *",
+    "cd $NOWHERE; rm settings.json", "mkdir -p build; cd build; git stash",
     "cd - && make", "cd ~/.claude; cd /tmp; cd -; cat settings.json",
     "git diff {S}", "git diff --output=/tmp/x.patch", "git diff --output=x.patch {S}",
     "git archive -o out.tar HEAD", "git bundle create ../repo.bundle --all", "git format-patch -o patches HEAD~1",
@@ -243,15 +255,26 @@ def test_an_ordinary_large_archive_is_read_in_time(work):
 
 @pytest.mark.skipif(not shutil.which("tar"), reason="needs tar")
 def test_real_tar_is_the_judge(work):
+    judge_with_tar(work, 129, 400)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not shutil.which("tar"), reason="needs tar")
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_real_tar_is_the_judge_in_full(work, seed):
+    judge_with_tar(work, seed, 6000)
+
+
+def judge_with_tar(work, seed, turns):
     """Random archives and options: whatever changed a protected file was asked about."""
-    rng = random.Random(129)
+    rng = random.Random(seed)
     home = os.environ["HOME"]
     keep = str(work.parent / "keep")
     shutil.copytree(home, keep)
     parts = [".claude", "hooks", "settings.json", "stillrunning_hook.py", ".stillrunning", "config.json",
              "docs", "a.txt", ".", "pkg", "settings.local.json"]
     changed = asked = 0
-    for turn in range(400):
+    for turn in range(turns):
         names = ["/".join(rng.choice(parts) for _ in range(rng.randint(1, 4))) for _ in range(rng.randint(1, 3))]
         names += rng.choice([[], [SETTINGS], ["pkg/" + SETTINGS], ["./" + HOOK], [".stillrunning/config.json"]])
         links = rng.choice([[], [], [("pkg", rng.choice([".claude", ".", "docs"]), tarfile.SYMTYPE)]])
@@ -275,7 +298,35 @@ def test_real_tar_is_the_judge(work):
         if now != ["{}\n", "hook\n", "{}\n"] or links or os.path.lexists(os.path.join(home, "pkg")):
             shutil.rmtree(home)
             shutil.copytree(keep, home)
-    assert changed > 50 and asked < 400          # the judge had work, and not everything asks
+    assert changed > turns / 8 and asked < turns         # the judge had work, and not everything asks
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
+def test_bash_is_the_judge_of_a_cd(work):
+    """However the second `cd` fails or never runs: when bash removes the file, it was asked about."""
+    home = os.environ["HOME"]
+    settings = os.path.join(home, SETTINGS)
+    os.makedirs(os.path.join(home, "closed"), exist_ok=True)
+    os.chmod(os.path.join(home, "closed"), 0)
+    second = ["cd /missing", "cd /tmp extra", "cd -z /tmp", "! cd /missing", "! cd /tmp", "cd ~/closed", "(cd /tmp)",
+              "(cd /tmp; ls)", "(ls; cd /tmp)", "(cd /tmp; cd /var; ls)", "{ cd /missing; }", "{ ls; cd /tmp; } | cat",
+              "cd /tmp | cat", "ls | cd /tmp", "cd /tmp && cd /missing", "pushd /missing", "command cd /missing",
+              "cd -P /missing", "if ! cd /missing; then :; fi", "if false; then ls; cd /tmp; fi", "false && cd /tmp",
+              "true || cd /tmp", "cd /tmp >/missing/x", "cd /tmp </missing/x", "cd /etc/passwd", "cd $NOWHERE/x",
+              "cd /missing 2>/dev/null", "cd /missing; true", "true && cd /missing", "cd /tmp &\n true"]
+    removed = 0
+    for one in second:
+        for join in (" && ", "; ", " || ", "\n"):
+            line = "cd ~/.claude; " + one + join + "rm settings.json"
+            with open(settings, "w") as handle:
+                handle.write("{}\n")
+            said = ch.touches_protection(line, str(work))
+            subprocess.run(["bash", "-c", line], cwd=str(work), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not os.path.exists(settings):
+                removed += 1
+                assert said, line
+    os.chmod(os.path.join(home, "closed"), 0o700)
+    assert removed > 50
 
 
 def test_the_registered_hook_asks(tmp_path):
