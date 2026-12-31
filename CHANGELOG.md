@@ -156,6 +156,18 @@
 - **Known limit:** a hard link (the same file under a second name) is not recognised. The
   package folder's name for it is deleted, and the file keeps its secrets under the other.
 
+### The upgrade from 2.16 loses none of your old values (BUG-106)
+
+- **Every value the clean-up takes out is saved first**, also from
+  `~/.stillrunning/stillrunning.yaml` and from a normal config in the package folder. Before,
+  only the stillrunning token was kept; the Telegram token, the e-mail address and other keys
+  were gone. The two files are the same as above (`original-config-<date>.yaml` and
+  `removed-secrets-<date>.yaml`, 0600), and the notice says where they are.
+- **The home config is cleaned like a linked one:** its other settings, comments, mode and
+  owner stay, and a read-only file is left alone (`setup` says "not finished" and exits 1).
+  A secret in a comment stays too: check for those yourself.
+- If the two files cannot be saved, nothing is taken out or deleted, and `setup` exits 1.
+
 ### Faster on very long commands
 
 - `rm` with 2,000 names, 300 `cp` or 300 `find` in one line take about as long as before
