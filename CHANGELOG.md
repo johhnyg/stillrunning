@@ -139,6 +139,8 @@
   pyproject file. It also reads the files named in `PIP_REQUIREMENT`.
 - **The terminal `pip` wrapper** knows the same short forms, `-Ur FILE`, `-c`, `PIP_CONSTRAINT` and
   `PIP_REQUIREMENT`. An installed wrapper is replaced by `stillrunning shell-install`.
+- **A `/` in the version (`name>=1/`), or a `\` on Windows, no longer makes the line count as a
+  local file.** pip before 24.1 installs such a line; it was skipped without a word.
 
 ### Every table of `pyproject.toml` that names packages is read (BUG-124, BUG-125, security)
 

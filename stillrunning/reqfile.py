@@ -121,10 +121,14 @@ def _options(words):
                 yield "problem", "has an option without its value"
 
 
+# a name (and its extras) followed by a version: pip before 24.1 installs `x>=1/`
+_NAMED = re.compile(r"[\w.-]+(?:\[[^\]]*\])?\(?(?:[=~!]=|[<>])")
+
+
 def is_path(requirement):
     """`vendor/x-1.0.whl`: a path without a "./" in front, not a name."""
     return ("/" in requirement or (os.name == "nt" and "\\" in requirement)) \
-        and not re.search(r"[\s;@]", requirement)
+        and not re.search(r"[\s;@]|\\$", requirement) and not _NAMED.match(requirement)
 
 
 def read(text):

@@ -10,11 +10,12 @@ import os
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
 
-from stillrunning import claude_hook as ch, cli
+from stillrunning import claude_hook as ch, cli, reqfile
 from stillrunning.manifest import read_manifest
 from test_bug108_bom_and_unread_manifests import BAD, _hook, _scan, _write, here, wrapped  # noqa: F401
 from test_s135_claude_hook import run_wrapper
@@ -439,6 +440,37 @@ def test_scan_manifest_as_constraints(bad, capsys, monkeypatch, body, rc):
     with pytest.raises(SystemExit) as stop:
         cli.main_cli()
     assert stop.value.code == rc, capsys.readouterr()
+
+
+# ── a "/" or, on Windows, a "\\" in the version does not make a name a path ──
+
+@pytest.fixture(params=["posix", "nt"])
+def system(request, monkeypatch):
+    """The reader as it decides on Linux and on Windows, tested on both."""
+    monkeypatch.setattr(reqfile, "os", types.SimpleNamespace(name=request.param))
+    return request.param
+
+
+@pytest.mark.parametrize("mark", ["/", "\\ ", "\\x", "/a.b", "\\ \x1d", "\\ \x1e"])
+@pytest.mark.parametrize("start", ["", "[x]", "==1.0", ">=1.0", ">0", "!=3", "<9", "<=9", "~=1", "===1.0", "[x]>=1", "(>=1", ">=1,!=3"])
+def test_a_separator_in_the_version_hides_no_name(bad, system, start, mark):
+    """pip 23.0.1 installs `axois>=1/`; the line was taken for a local file."""
+    if start in ("", "[x]") and mark[:2] != "\\ ":
+        pytest.skip("a real path: axois/a.b")
+    _write(bad, "o.txt", f"flask\n{BAD}{start}{mark}{')' if '(' in start else ''}\n")
+    names, asks = _hook("pip install -r o.txt", bad)
+    assert BAD in names or asks, (names, asks)
+    specs, problems = read_manifest(bad / "o.txt")
+    assert problems or BAD in [s.name for s in specs if not s.is_local], specs
+
+
+@pytest.mark.parametrize("line", ["vendor/x-1.0.whl", "vendor/x", "a=b/x-1.0.whl", "C~1/x-1.0.zip"])
+def test_a_path_is_still_a_path(bad, system, line):
+    for text in [line] + ([line.replace("/", "\\")] if system == "nt" else []):
+        _write(bad, "o.txt", text + "\n")
+        assert _hook("pip install -r o.txt", bad) == ([], []), text
+        specs, problems = read_manifest(bad / "o.txt")
+        assert not problems and [s.is_local for s in specs] == [True], text
 
 
 # ── the hook as Claude Code runs it: one file, no package ──

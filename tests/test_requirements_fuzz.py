@@ -12,6 +12,7 @@ import re
 import socket
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 try:
@@ -24,7 +25,7 @@ if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
     sys.modules.setdefault("yaml", type(sys)("yaml"))       # not needed here
 
-from stillrunning import claude_hook as ch
+from stillrunning import claude_hook as ch, reqfile
 from stillrunning.manifest import read_manifest
 
 BAD, EVIL = "axois", "https://evil.example/simple"
@@ -54,7 +55,7 @@ def _option(rnd):
 def _line(rnd):
     parts = [_option(rnd) for _ in range(rnd.choice([1, 1, 1, 2, 3]))]
     if rnd.random() < 0.3:
-        parts = [rnd.choice([BAD, "six", BAD + "==1.0", BAD + "[x]", "six @ " + EVIL, BAD + ";python_version>'3'"])] + (
+        parts = [rnd.choice([BAD, "six", BAD + "==1.0", BAD + ">=1/", BAD + "!=3\\x", BAD + "[x]", "six @ " + EVIL, BAD + ";python_version>'3'"])] + (
             parts if rnd.random() < 0.3 else [])
     line = rnd.choice(SPACES).join(parts)
     if rnd.random() < 0.15:
@@ -138,10 +139,15 @@ def _misses(rounds, seed=20261231):
     return found, judged
 
 
-def test_nothing_pip_reads_is_missed():
-    found, judged = _misses(ROUNDS)
+SYSTEMS = ["posix", "nt"]       # a "\\" separates folders on Windows only: both, on every system
+
+
+def _check(system, monkeypatch, rounds, seed=20261231):
+    monkeypatch.setattr(reqfile, "os", types.SimpleNamespace(name=system))
+    found, judged = _misses(rounds, seed)
     assert min(judged) > 20, judged           # the judge saw enough of both kinds
-    assert not found, (len(found), found[:5])
+    lines = "\n".join(map(repr, found[:60]))
+    assert not found, f"{len(found)} missed:\n{lines}"
 
 
 def test_the_judge_stays_off_the_network(monkeypatch):
@@ -158,11 +164,15 @@ def test_the_judge_stays_off_the_network(monkeypatch):
 
 
 if pytest:
+    @pytest.mark.parametrize("system", SYSTEMS)
+    def test_nothing_pip_reads_is_missed(system, monkeypatch):
+        _check(system, monkeypatch, ROUNDS)
+
     @pytest.mark.slow
+    @pytest.mark.parametrize("system", SYSTEMS)
     @pytest.mark.parametrize("seed", range(1, 7))
-    def test_nothing_pip_reads_is_missed_full_run(seed):
-        found, _ = _misses(20000, seed)
-        assert not found, (len(found), found[:5])
+    def test_nothing_pip_reads_is_missed_full_run(system, seed, monkeypatch):
+        _check(system, monkeypatch, 20000, seed)
 
 
 if __name__ == "__main__":
