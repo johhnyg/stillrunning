@@ -2508,6 +2508,11 @@ EXPLANATIONS = {
         "This installs every package named in a requirements file that stillrunning could not "
         "read, so none of them were checked. Open the file, or run "
         "`stillrunning scan-manifest <file>` in a terminal, before approving."),
+    "list_unread": (
+        "This installs a dependency group from pyproject.toml, or the packages a script names "
+        "for itself. The hook does not read those lists, so nothing in them was checked. For a "
+        "group, run `stillrunning scan-manifest pyproject.toml` in a terminal before approving; "
+        "for a script, read the list at its top."),
     "requirements_large": (
         "This requirements file names more packages than the hook checks in one go, so they "
         "were NOT all checked. Run `stillrunning scan-manifest <file>` in a terminal first, "
@@ -2960,6 +2965,7 @@ _INDEX_ENV = ("PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_FIND_LINKS", "UV_INDE
               "npm_config_userconfig", "NPM_CONFIG_GLOBALCONFIG", "npm_config_globalconfig",
               "UV_FIND_LINKS", "UV_CONFIG_FILE", "PIPENV_PYPI_MIRROR", "BUN_CONFIG_REGISTRY",
               "COREPACK_NPM_REGISTRY", "YARN_RC_FILENAME", "PNPM_CONFIG_REGISTRY")
+_OTHER_LIST_ENV = ("PIP_GROUP", "PIP_REQUIREMENTS_FROM_SCRIPT")
 _INDEX_ENV_PREFIXES = ("UV_INDEX_", "POETRY_REPOSITORIES_", "POETRY_HTTP_BASIC_",
                        "POETRY_PYPI_TOKEN_", "npm_config_@", "NPM_CONFIG_@")
 
@@ -3159,6 +3165,13 @@ class _Result:
         self.line_hashes = None  # `--hash` pins of the requirements line being read (verdict cache)
         self.hash_enforced = False  # the installer being parsed refuses a file that misses them
         self.hash_off_env = False   # UV_NO_VERIFY_HASHES is in force for this command
+        self.new_command()
+
+    def new_command(self):
+        self.named = []         # the packages this one installer command names
+        self.pins = []          # (name, version part) lines of its constraints files
+        self.shifted = False    # a file it reads changes which version resolves
+        self.first_new = len(self.packages)
 
     def add(self, eco, name, version, raw, spec=None):
         # The same name asked for at two versions is two lookups: the second
@@ -3182,6 +3195,59 @@ class _Result:
             # no one artifact is known, so the verdict cache stays out of it
             first.pop("hash", None)
             first["hash_conflict"] = True
+        self.named.append(self._by_key[key])
+
+    def apply_constraints(self, raw):
+        """After one installer command is read whole: a constraints file (or
+        `--pre`) counts for every name in it, wherever it stood (BUG-139). A name
+        with one exact pin is that version; any other is "not simply the latest".
+        A pin of a package nobody names is only held against this machine's own
+        blocklist: a listed one is added, and so blocked."""
+        if not self.shifted:
+            return
+        exact, unsure = {}, set()       # name → the versions pinned; names with more to say
+        for name, rest in self.pins:
+            name, version = normalize("pip", name), split_pip_version(rest.split(";", 1)[0])[0]
+            if version:
+                exact.setdefault(name, []).append(version)
+            if not version or ";" in rest:
+                unsure.add(name)
+        named = [pkg for pkg in self.named if pkg["eco"] == "pip"]
+        place = {id(pkg): at for at, pkg in enumerate(self.packages[self.first_new:], self.first_new)}
+        was = self.uncertain
+        try:
+            for pkg in named:
+                if pkg["version"]:
+                    continue
+                name = normalize("pip", pkg["name"])
+                pinned = exact.get(name, [])
+                sure = len(pinned) == 1 and name not in unsure
+                self.uncertain = False
+                for version in pinned[1:] if sure else pinned:
+                    self.add("pip", pkg["name"], version, raw)
+                self._replace(pkg, place.get(id(pkg)), dict(
+                    pkg, version=pinned[0], spec=None, uncertain=False) if sure else dict(pkg, uncertain=True))
+            known = {normalize("pip", pkg["name"]) for pkg in named}
+            self.uncertain = False
+            for name, version in locally_listed([(name, version) for name in exact if name not in known
+                                                 for version in exact[name]]):
+                self.add("pip", name, version, raw)
+        finally:
+            self.uncertain = was
+
+    def _replace(self, pkg, at, new):
+        """`new` takes the place of `pkg`, or stands beside it when an earlier
+        command asked for `pkg` too (`at` is None). The list never gets shorter."""
+        key, new_key = (("pip", normalize("pip", p["name"]), p["version"], p["spec"], p["uncertain"])
+                        for p in (pkg, new))
+        if new_key in self._by_key:
+            return
+        if at is None:
+            self.packages.append(new)
+        else:
+            self.packages[at] = new
+            del self._by_key[key]
+        self._by_key[new_key] = new
 
     def full(self, path):
         path = os.path.expanduser(path)
@@ -3619,6 +3685,18 @@ def full_pip_flag(flag):
     return flag
 
 
+def names_other_list(flag):
+    """"group" for pip's `--group` (25.1), "script" for `--requirements-from-script`
+    (26), each also cut short the way pip accepts it; else None. The exact word
+    `--requirements` is uv's `-r` and, to pip 26, the second one: it is read as a
+    file, and reqfile.py reports a script's own list in it (BUG-140)."""
+    if len(flag) > 2 and "--group".startswith(flag):
+        return "group"
+    if flag.startswith("--requirements-") and "--requirements-from-script".startswith(flag):
+        return "script"
+    return None
+
+
 def _parse_requirements_text(text, base, cwd, res, depth, read_file, raw, constraint=False):
     if len(text) >= MAX_READ_CHARS:
         res.ask("requirements_unread", raw)     # only its start was read
@@ -3635,14 +3713,14 @@ def _parse_requirements_text(text, base, cwd, res, depth, read_file, raw, constr
         if kind == "problem":
             res.ask("unparsed", raw)
         elif kind == "shift":
-            res.uncertain = True
+            res.uncertain = res.shifted = True
         elif kind == "index":
             _ask_index(value, res, raw)
         elif kind == "trusted":
             res.ask("custom_index", raw)
         elif kind in ("file", "constraints"):
             if kind == "constraints":
-                res.uncertain = True
+                res.uncertain = res.shifted = True
             _read_requirements(value if _is_url(value) else os.path.join(base, value), cwd, res,
                                depth + 1, read_file, raw, constraint=kind == "constraints")
         elif kind == "editable":
@@ -3663,6 +3741,8 @@ def _parse_requirements_text(text, base, cwd, res, depth, read_file, raw, constr
                 # a pin says which version, not that it is installed
                 if not match or rest.startswith("@"):
                     res.ask("remote_url" if match else "unparsed", raw)
+                else:
+                    res.pins.append((match.group(1), value[match.start(3):]))
                 continue
             res.line_hashes = _requirement_hashes(item.text)
             try:
@@ -3713,7 +3793,7 @@ def _there(res, path):
         return False
 
 
-def _parse_pip_args(args, res, cwd, read_file, raw, poetry=False, uv=False):
+def _parse_pip_args(args, res, cwd, read_file, raw, poetry=False, uv=False, pip=False):
     # uv and pipx take options pip does not (`--python-platform linux`,
     # `--package web`): read with pip's table alone, their values were looked
     # up as packages (review 6). A misread value still fails toward blocking:
@@ -3729,12 +3809,16 @@ def _parse_pip_args(args, res, cwd, read_file, raw, poetry=False, uv=False):
             flag, _, inline = arg.partition("=")
             takes = None
             flag = full_pip_flag(flag)
+            other_list = pip and names_other_list(flag)     # elsewhere: the group to add to
             if flag == "--extra":
                 # uv: the name of an extra. pip: `--extra-index-url` cut short.
                 value = inline or (args[i] if i < len(args) else "")
                 if re.search(r"[/:.]", value):
                     flag = "--extra-index-url"
-            if flag in _PIP_INDEX_FLAGS:
+            if other_list:
+                res.ask("list_unread", raw)
+                takes = "skip"
+            elif flag in _PIP_INDEX_FLAGS:
                 takes = "index"
             elif flag in _CONSTRAINT_FLAGS:
                 takes = "constraint"
@@ -3772,7 +3856,7 @@ def _parse_pip_args(args, res, cwd, read_file, raw, poetry=False, uv=False):
             if takes == "req":
                 _read_requirements(value, cwd, res, 0, read_file, raw)
             elif takes == "constraint":
-                res.uncertain = True            # a constraints file decides the versions
+                res.uncertain = res.shifted = True      # a constraints file decides the versions
                 _read_requirements(value, cwd, res, 0, read_file, raw, constraint=True)
             elif takes == "index":
                 _ask_index(value, res, raw)
@@ -4330,7 +4414,7 @@ def _dispatch_program(prog, args, res, cwd, read_file, exists, raw):
             # that turns that off. download / wheel do not install: not counted.
             res.hash_enforced = args[idx] == "install"
             try:
-                _parse_pip_args(args[idx + 1:], res, cwd, read_file, raw)
+                _parse_pip_args(args[idx + 1:], res, cwd, read_file, raw, pip=True)
             finally:
                 res.hash_enforced = False
         return
@@ -4681,7 +4765,7 @@ def _runs_stdin_as_code(tokens):
 
 def _track_env(token, env, into):
     key, value = token.split("=", 1)
-    if key in _HASH_OFF_ENV:
+    if key in _HASH_OFF_ENV or key in _OTHER_LIST_ENV:
         into[key] = value
         return False
     if _is_index_env(key) or key in _VERSION_SHIFT_ENV:
@@ -4846,6 +4930,7 @@ def _parse_simple(tokens, res, cwd, env, read_file, exists, depth, feeds_shell=F
                 _track_env(token, env, local_env)
         token, rest = tokens[index], tokens[index + 1:]
         before = res.touched
+        res.new_command()
         res.uncertain = bool(any(local_env.get(k) for k in _VERSION_SHIFT_ENV))
         # any value counts: a set-but-"false" switch is not worth the risk
         res.hash_off_env = any(k in local_env for k in _HASH_OFF_ENV)
@@ -4856,6 +4941,8 @@ def _parse_simple(tokens, res, cwd, env, read_file, exists, depth, feeds_shell=F
         res.cwd = cwd_here
         if local_env.get("PIP_REQUIREMENT") and (_PIP.match(_prog_name(token)) or "pip" in rest[:3]):
             res.ask("requirements_unread", raw)     # the list of packages is named by a variable
+        if any(local_env.get(k) for k in _OTHER_LIST_ENV) and (_PIP.match(_prog_name(token)) or "pip" in rest[:3]):
+            res.ask("list_unread", raw)
         try:
             if token.startswith("$") and not (_has_sep(token) and _is_installer(_prog_name(token))):
                 # The program is only known at run time ($PIP, $(which pip), `…`).
@@ -4872,7 +4959,9 @@ def _parse_simple(tokens, res, cwd, env, read_file, exists, depth, feeds_shell=F
                     and _prog_name(token) not in _UNSUPPORTED:
                 # `-c` by another door: pip reads these files too (BUG-121)
                 for path in (local_env.get("PIP_CONSTRAINT") or "").split():
+                    res.shifted = True
                     _read_requirements(path, cwd_here, res, 0, read_file, raw, constraint=True)
+            res.apply_constraints(raw)
         finally:
             res.uncertain = False
             res.hash_off_env = False
@@ -5431,18 +5520,34 @@ def _has_override(eco, name):
 
 
 def _locally_blocked(eco, name):
-    want = normalize(eco, name)
-    if want in {normalize(eco, k) for k in KNOWN_BAD}:
-        return True
+    return normalize(eco, name) in _local_names(eco)
+
+
+def locally_listed(pins):
+    """Which of these exact pip pins, (name, version), are on this machine's own
+    blocklists: no network, and no one-time override is used up. For packages a
+    constraints file pins but nobody names; there can be thousands of them."""
+    names, listed = _local_names("pip"), []
+    for name, version in pins:
+        found = {"status": "blocked"} if normalize("pip", name) in names else _offline_lookup("pip", name, version)
+        if found and found["status"] == "blocked":
+            listed.append((name, version))
+            if found.get("why"):
+                break               # the list itself is damaged: one block says it all
+    return listed
+
+
+def _local_names(eco):
+    """The names on this machine's own list of whole packages."""
+    names = {normalize(eco, k) for k in KNOWN_BAD}
     path = os.path.join(_state_dir(), "known_bad_packages.json")
     try:
         if os.path.exists(path) and os.path.getsize(path) < 20_000_000:
             with open(path, encoding="utf-8") as handle:
-                listed = (json.load(handle) or {}).get(eco, {})
-            return any(normalize(eco, k) == want for k in listed)
+                names.update(normalize(eco, k) for k in (json.load(handle) or {}).get(eco, {}))
     except (OSError, ValueError, AttributeError) as exc:
         _warn(f"local blocklist unreadable ({type(exc).__name__}) — relying on the API")
-    return False
+    return names
 
 
 # ── offline blocklist (built by `stillrunning blocklist --refresh`) ──
@@ -6953,6 +7058,7 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
         seen_kinds.add(item["kind"])
         subject = {"remote_url": "install from a web address", "custom_index": "custom package index",
                    "requirements_unread": "requirements file", "requirements_large": "requirements file",
+                   "list_unread": "dependency group or script",
                    "unparsed": "install command", "dynamic_command": "install command",
                    "local_missing": "local file install",
                    "file_changed": "file changed by this command",

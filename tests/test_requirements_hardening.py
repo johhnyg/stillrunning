@@ -189,7 +189,7 @@ ORDINARY = {
 
 @pytest.mark.parametrize("body", ORDINARY.values(), ids=ORDINARY)
 def test_ordinary_files_do_not_ask(here, wrapped, capsys, body):  # noqa: F811
-    _write(here, "pins.txt", f"{BAD}==1.0\nurllib3<3\nflask[async]==3.0.0 \\\n    {HASH}\n")
+    _write(here, "pins.txt", f"idna==3.7\nurllib3<3\nflask[async]==3.0.0 \\\n    {HASH}\n")
     path = _write(here, "requirements.txt", body)
     names, asks = _hook("pip install -r requirements.txt", here)
     assert names and BAD not in names and not asks
@@ -240,7 +240,7 @@ def test_a_constraints_file_on_the_command_line_is_read(bad, wrapped, args):  # 
 
 
 def test_pins_in_a_constraints_file_are_not_installs(here, wrapped):  # noqa: F811
-    _write(here, "c.txt", f"{BAD}==1.0\n")
+    _write(here, "c.txt", "idna==3.7\n")
     assert _hook("pip install -c c.txt requests", here) == (["requests"], [])
     assert wrapped("pip", "install", "-c", "c.txt", "requests")[:2] == (0, True)
 
@@ -398,7 +398,7 @@ def test_older_pythons_get_a_toml_reader():
     (["-Uc", "x.txt"], "scan-manifest --constraints x.txt")], ids=str)
 def test_the_wrapper_checks_every_spelling(tmp_path, args, scan):
     r, calls = run_wrapper(tmp_path, "pip", ["install", "six", *args])
-    assert r.returncode == 0 and scan in calls and "scan x.txt" not in calls, calls
+    assert r.returncode == 0 and scan + " --with=six" in calls and "scan x.txt" not in calls, calls
     r, calls = run_wrapper(tmp_path, "pip", ["install", *args], scan_rc=10)
     assert r.returncode == 1 and not any(c.startswith("RAN") for c in calls), calls
 
@@ -408,7 +408,7 @@ def test_the_wrapper_reads_the_files_a_variable_names(tmp_path):
     env = {"PIP_CONSTRAINT": "a.txt b.txt", "PIP_REQUIREMENT": "r.txt"}
     r, calls = run_wrapper(tmp_path, "pip", ["install", "six"], env=env)
     assert {"scan-manifest --constraints a.txt", "scan-manifest --constraints b.txt",
-            "scan-manifest r.txt"} <= set(calls), calls
+            "scan-manifest r.txt"} <= {call.split(" --with")[0] for call in calls}, calls
 
 
 @pytest.mark.skipif(os.name == "nt", reason="bash wrapper")
@@ -430,10 +430,11 @@ def test_the_wrapper_accepts_the_default_index(tmp_path, url):
     assert r.returncode == 1, calls
 
 
-@pytest.mark.parametrize("body, rc", [(f"{BAD}==1.0\n", 0), ("-r bad.txt\n", cli.EXIT_BLOCKED),
+@pytest.mark.parametrize("body, rc", [("idna==3.7\n", 0), (f"{BAD}==1.0\n", cli.EXIT_BLOCKED), ("-r bad.txt\n", cli.EXIT_BLOCKED),
                                       (f"-i {EVIL}\n", cli.EXIT_ERROR)])
 def test_scan_manifest_as_constraints(bad, capsys, monkeypatch, body, rc):
-    """What the wrapper runs: the pins are no installs, a `-r` inside is."""
+    """What the wrapper runs: the pins are no installs (a listed one is held
+    against this machine's own list all the same), a `-r` inside is."""
     _write(bad, "c.txt", body)
     monkeypatch.setattr("stillrunning.funnel.track_first_scan", lambda code: None)
     monkeypatch.setattr(sys, "argv", ["stillrunning", "scan-manifest", "--constraints", "c.txt"])

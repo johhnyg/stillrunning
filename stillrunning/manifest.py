@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import reqfile
-from .claude_hook import is_default_index
+from .claude_hook import is_default_index, locally_listed, normalize, split_pip_version
 
 @dataclass
 class PackageSpec:
@@ -66,15 +66,24 @@ def _shown(name: str) -> str:
     return "".join(c if c.isprintable() else "?" for c in name)
 
 
-def _parse_requirements_txt(path: Path, problems: list[str], constraint: bool = False) -> list[PackageSpec]:
+def _parse_requirements_txt(path: Path, problems: list[str], constraint: bool = False,
+                            named: tuple = ()) -> list[PackageSpec]:
     """Parse requirements.txt format (pip, uv pip, pip-tools). What could not be
     read is added to `problems`. With `constraint` it is a constraints file:
-    its pins install nothing, the files it names with `-r` do."""
-    pins: dict[str, str] = {}
+    its pins install nothing, the files it names with `-r` do. `named`: what the
+    same command installs besides this file."""
+    pins: list[tuple[str, str]] = []
     packages = _read_requirements(path, problems, constraint, (), set(), pins)
     # a constraint decides which version of a package named here is installed
-    return packages + [PackageSpec(name=name, version=pins[name])
-                       for name in dict.fromkeys(p.name for p in packages if p.name in pins)]
+    known = {normalize("pip", name) for name in named} | {normalize("pip", p.name) for p in packages}
+    found = [pin for pin in pins if normalize("pip", pin[0]) in known]
+    # a pin nobody names may still be installed, as a dependency: held against
+    # this machine's own blocklist only, a constraints file can be very long
+    others = [(name, split_pip_version(version)[0]) for name, version in pins
+              if normalize("pip", name) not in known]
+    found += [(name, "==" + version) for name, version in
+              locally_listed([(name, version) for name, version in others if version])]
+    return packages + [PackageSpec(name=name, version=version) for name, version in dict.fromkeys(found)]
 
 
 # a name, its extras, and what follows them
@@ -82,9 +91,9 @@ _REQUIREMENT = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(
 
 
 def _read_requirements(path: Path, problems: list[str], constraint: bool, stack: tuple, done: set,
-                       pins: dict[str, str]) -> list[PackageSpec]:
+                       pins: list[tuple[str, str]]) -> list[PackageSpec]:
     """`stack`: the files being read, outermost first; `done`: every file read so
-    far (each is read once); `pins`: the versions constraints files name."""
+    far (each is read once); `pins`: (name, version) lines of constraints files."""
     packages: list[PackageSpec] = []
     shown = _shown(path.name)
     try:
@@ -103,7 +112,10 @@ def _read_requirements(path: Path, problems: list[str], constraint: bool, stack:
             problems.append(f"{where} could not be read: it {value}")
         elif item.kind == "index":
             if not is_default_index(value):
-                problems.append(f"{where} uses a custom package index (another download server)")
+                problems.append(f"{where} uses a custom package index (another download server). Its names "
+                                "cannot be checked against the public registry. If your organisation or a "
+                                "project you trust runs that server, review those packages yourself; "
+                                "this file never gets a full pass")
         elif item.kind in ("file", "constraints"):
             if "://" in value or value.lower().startswith("file:"):
                 problems.append(f"{where} includes a file from a web address")
@@ -136,7 +148,7 @@ def _read_requirements(path: Path, problems: list[str], constraint: bool, stack:
                 if not constraint:
                     packages.append(PackageSpec(name=name, version=version))
                 elif version:
-                    pins[name] = version
+                    pins.append((name, version))
     return packages
 
 
@@ -147,6 +159,34 @@ def _toml_reader():
     except ImportError:
         import tomli                        # a dependency on older Pythons
         return tomli
+
+
+def _named(requirement: str) -> Optional[PackageSpec]:
+    """`name[extra]==1.0; marker` → the package with its version (BUG-141)."""
+    match = _REQUIREMENT.match(requirement.strip())
+    if not match:
+        return None
+    rest = match.group(2).split(";", 1)[0].split(" #", 1)[0].strip()
+    version = rest.strip("()").strip() if rest and rest[0] != "@" else None
+    return PackageSpec(name=match.group(1).lower().replace("_", "-"), version=version or None)
+
+
+def _entries(names: dict) -> list[PackageSpec]:
+    """A table `name = "version"` of Poetry or pipenv. The value can also be a table
+    with a `version`, or (Poetry) a list of those. A bare `1.0` is exactly that."""
+    packages = []
+    for name, value in names.items():
+        for one in value if isinstance(value, list) and value else [value]:
+            version = one.get("version") if isinstance(one, dict) else one
+            version = version.strip() if isinstance(version, str) else ""
+            if version[:1].isdigit() and re.fullmatch(r"[\w.+!-]+", version):
+                version = "==" + version
+            elif version == "*":
+                version = ""
+            elif version and version[0] not in "<>=!~":
+                version = "~=" + version            # `^1.0`, `1.*`, `>=1 || 2`: some range
+            packages.append(PackageSpec(name=name.lower().replace("_", "-"), version=version or None))
+    return packages
 
 
 def _parse_pyproject_toml(path: Path, problems: list[str]) -> list[PackageSpec]:
@@ -162,9 +202,9 @@ def _parse_pyproject_toml(path: Path, problems: list[str]) -> list[PackageSpec]:
             problems.append(f"{shown}: {where} is not a list")
             return
         for dep in names:
-            match = _REQUIREMENT.match(dep) if isinstance(dep, str) else None
-            if match:
-                packages.append(PackageSpec(name=match.group(1).lower().replace("_", "-")))
+            found = _named(dep) if isinstance(dep, str) else None
+            if found:
+                packages.append(found)
             else:
                 problems.append(f"{shown}: an entry of {where} could not be read as a package")
 
@@ -180,8 +220,7 @@ def _parse_pyproject_toml(path: Path, problems: list[str]) -> list[PackageSpec]:
         data = _toml_reader().loads(content)
     except ImportError:
         for block in re.findall(r"dependencies\s*=\s*\[(.*?)\]", content, re.DOTALL):
-            for name in re.findall(r'"([A-Za-z0-9_][A-Za-z0-9._-]*)[^"]*"', block):
-                packages.append(PackageSpec(name=name.lower().replace("_", "-")))
+            packages += [_named(dep) for dep in re.findall(r'"([A-Za-z0-9_][^"]*)"', block)]
         # without a TOML reader (Python 3.10 and older, tomli not installed)
         # only plain `dependencies = [...]` lists can be read
         rest = re.sub(r"(?:^|(?<=\s))dependencies\s*=\s*\[[^\[\]{}]*\]|#.*", "", content).strip()
@@ -218,7 +257,7 @@ def _parse_pyproject_toml(path: Path, problems: list[str]) -> list[PackageSpec]:
         group = table(grouped, name, "a group in [tool.poetry.group]")
         tables.append(table(group, "dependencies", "a group in [tool.poetry.group]"))
     for names in tables:
-        packages += [PackageSpec(name=name.lower().replace("_", "-")) for name in names if name.lower() != "python"]
+        packages += _entries({name: value for name, value in names.items() if name.lower() != "python"})
 
     add(table(tool, "uv", "[tool.uv]").get("dev-dependencies", []), "[tool.uv] dev-dependencies")
     pdm = table(tool, "pdm", "[tool.pdm]")
@@ -231,6 +270,16 @@ def _parse_pipfile(path: Path) -> list[PackageSpec]:
     """Parse Pipfile format (pipenv)."""
     packages = []
     content = _read_text(path)
+    try:
+        data = _toml_reader().loads(content)
+    except ImportError:                     # line by line, below
+        data = None
+    if data is not None:
+        # every table but pipenv's own names packages: [docs] is a category
+        for name, table in data.items():
+            if name not in ("source", "requires", "scripts", "pipenv", "pipfile") and isinstance(table, dict):
+                packages += _entries(table)
+        return packages
 
     in_packages = False
     in_dev = False
@@ -251,9 +300,10 @@ def _parse_pipfile(path: Path) -> list[PackageSpec]:
             continue
 
         if in_packages or in_dev:
-            match = re.match(r'^([a-zA-Z0-9_-][a-zA-Z0-9._-]*)\s*=', line)
+            match = re.match(r'''^["']?([a-zA-Z0-9_-][a-zA-Z0-9._-]*)["']?\s*=\s*(.*)$''', line)
             if match:
-                packages.append(PackageSpec(name=match.group(1).lower().replace("_", "-")))
+                version = re.search(r'''^["']([^"']*)["']|\bversion\s*=\s*["']([^"']*)["']''', match.group(2))
+                packages += _entries({match.group(1): (version.group(1) or version.group(2)) if version else None})
 
     return packages
 
@@ -338,9 +388,10 @@ def _parse_environment_yml(path: Path) -> list[PackageSpec]:
 
         if in_pip and stripped.startswith("- "):
             pkg = stripped[2:].strip()
-            match = re.match(r'^([a-zA-Z0-9_-][a-zA-Z0-9._-]*)', pkg)
-            if match:
-                packages.append(PackageSpec(name=match.group(1).lower().replace("_", "-"), ecosystem="pip"))
+            quoted = re.match(r'''(["'])(.*?)\1''', pkg)
+            found = _named(quoted.group(2) if quoted else pkg)
+            if found:
+                packages.append(found)
         elif in_deps and stripped.startswith("- "):
             pkg = stripped[2:].strip()
             if pkg != "pip" and not pkg.startswith("pip:"):
@@ -454,19 +505,27 @@ def _holds_more(kind: str, content: str) -> bool:
     return key is None
 
 
-def read_manifest(path: Path, kind: Optional[str] = None) -> tuple[Optional[list[PackageSpec]], list[str]]:
+def names_in(path: Path, kind: Optional[str] = None) -> list[str]:
+    """The names a file installs, for the constraints of the command it is part of."""
+    return [spec.name for spec in read_manifest(path, kind)[0] or []
+            if not (spec.is_local or spec.is_url or spec.is_git)]
+
+
+def read_manifest(path: Path, kind: Optional[str] = None,
+                  named: tuple = ()) -> tuple[Optional[list[PackageSpec]], list[str]]:
     """→ (packages, problems). `problems` says in plain words what could not be
     read, so that "nothing was checked" is never mistaken for "nothing to check"
     (BUG-108). packages is None when the file is missing or of a kind no parser
     reads. `kind`: read it as "requirements" or "constraints", whatever its name
-    (pip does so with a file named after `-r` or `-c`)."""
+    (pip does so with a file named after `-r` or `-c`). `named`: what the same
+    command installs besides it; a constraints file decides their versions too."""
     kind = (kind or manifest_kind(path)) if path.exists() else None
     if kind is None:
         return None, []
     problems: list[str] = []
     try:
         if kind in ("requirements", "constraints"):
-            return _parse_requirements_txt(path, problems, kind == "constraints"), problems
+            return _parse_requirements_txt(path, problems, kind == "constraints", named), problems
         if kind == "pyproject":
             return _parse_pyproject_toml(path, problems), problems
         specs = _PARSERS[kind](path)

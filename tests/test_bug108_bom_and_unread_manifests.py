@@ -126,7 +126,7 @@ UNREAD = {
     "requirements.txt": "???\n",
     "constraints.txt": "-r missing.txt\n",
     "pyproject.toml": '[project]\ndependencies = ["axois"\n',
-    "Pipfile": "[packages]\n\"axois\" = \"*\"\n",
+    "Pipfile": "[packages]\n\"axois\" = \n",
     "package.json": '{"dependencies": {"axois": "1.0.0"',
     "package-lock.json": '{"lockfileVersion": 1, "dependencies": {"axois": {"version": "1.0.0"}}}',
     "npm-shrinkwrap.json": "[]",
@@ -225,7 +225,7 @@ def test_the_panel_calls_it_unreadable(here):
 def wrapped(here, monkeypatch, capsys):
     """Runs `stillrunning-intercept …`; → (exit code, was the installer started, output)."""
     monkeypatch.setattr(intercept, "check_pypi_package",
-                        lambda n: ("BLOCKED", "listed") if n == BAD else ("CLEAN", ""))
+                        lambda n, version=None: ("BLOCKED", "listed") if n == BAD else ("CLEAN", ""))
     monkeypatch.setattr(intercept, "check_npm_package", intercept.check_pypi_package)
     monkeypatch.setattr(intercept, "_increment_scan_usage", lambda n=1: 0)
     monkeypatch.setattr("shutil.which", lambda name, *a, **k: "/bin/" + name)

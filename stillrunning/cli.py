@@ -958,9 +958,11 @@ def _manifest_cve_findings(pkgs: list) -> list:
             for pkg, raw in zip(pkgs, got)]
 
 
-def _scan_manifest(path_str: str, constraints: bool = False) -> int:
+def _scan_manifest(path_str: str, constraints: bool = False, with_packages=(), with_files=()) -> int:
     """Check every package named in a requirements / lock / manifest file, or
     with `constraints` what a constraints file (`pip -c`) would install.
+    `with_packages` and `with_files` are installed by the same command: they are
+    not checked here, but the versions this file pins for them are.
     Returns 0 nothing on the blocklist, 10 BLOCKED, 11 SUSPICIOUS, 14 a line a
     person must decide on, 12/1 one or more could not be checked, 2 the file
     could not be read as a manifest. Worst result wins (14 outranks 12/1);
@@ -974,7 +976,7 @@ def _scan_manifest(path_str: str, constraints: bool = False) -> int:
         return 2
 
     try:
-        from .manifest import read_manifest
+        from .manifest import names_in, read_manifest
     except ImportError as e:
         print(f"\033[91mERROR\033[0m: Could not import manifest module: {e}")
         return EXIT_ERROR
@@ -982,7 +984,10 @@ def _scan_manifest(path_str: str, constraints: bool = False) -> int:
     print(f"Scanning manifest: {path}")
     print()
 
-    specs, problems = read_manifest(path, "constraints" if constraints else None)
+    named = [name for name in (_split_spec(spec)[0] for spec in with_packages) if name]
+    for other in with_files:
+        named += names_in(Path(other).expanduser())
+    specs, problems = read_manifest(path, "constraints" if constraints else None, tuple(named))
     if specs is None:
         print(f"\033[91mERROR\033[0m: {path.name} is not a kind of file stillrunning can read "
               f"(requirements files, pyproject.toml, Pipfile, package.json, package-lock.json, "
@@ -1317,6 +1322,12 @@ _WRAPPER_VERDICT_FN = '''__stillrunning_verdict() {
         127) why="the stillrunning CLI is not installed or not on PATH" ;;
         url) why="it installs from a web address or repository, which cannot be looked up" ;;
         index) why="a custom package index is in use, so the names cannot be trusted to mean the public packages" ;;
+        script) why="it is a script that names its own packages, and stillrunning does not read those" ;;
+        1)  if [[ -f "$pkg" ]]; then
+                why="part of it could not be checked; run 'stillrunning scan-manifest $pkg' to see what and why"
+            else
+                why="the check could not run (offline or server error, exit $rc)"
+            fi ;;
         *) why="the check could not run (offline or server error, exit $rc)" ;;
     esac
     if [[ "${STILLRUNNING_FAIL_CLOSED:-0}" == "1" ]]; then
@@ -1414,6 +1425,11 @@ if (( sub_idx > 0 )); then
     skip=""
     not_latest=()
     constraints=()
+    files=()
+    __stillrunning_group() {
+        # pip --group [FILE:]NAME: the file is a pyproject.toml
+        if [[ "$1" == *:* ]]; then files+=("${1%%:*}"); else files+=("pyproject.toml"); fi
+    }
     __stillrunning_index() {
         # exactly the public PyPI address, in any case, is no custom index
         local rc=1
@@ -1428,11 +1444,9 @@ if (( sub_idx > 0 )); then
         __stillrunning_index "$arg" || exit 1
     done
     read -r -d "" -a words <<< "${PIP_REQUIREMENT:-}" || true
-    for pkg in "${words[@]}"; do
-        rc=0
-        stillrunning scan-manifest "$pkg" >/dev/null 2>&1 || rc=$?
-        __stillrunning_verdict "$pkg" "$rc" || exit 1
-    done
+    files+=("${words[@]}")
+    [[ -z "${PIP_GROUP:-}" ]] || __stillrunning_group "$PIP_GROUP"
+    [[ -z "${PIP_REQUIREMENTS_FROM_SCRIPT:-}" ]] || __stillrunning_verdict "$PIP_REQUIREMENTS_FROM_SCRIPT" script || exit 1
     read -r -d "" -a constraints <<< "${PIP_CONSTRAINT:-}" || true
     # --pre or a constraints file changes which version an unpinned name gets.
     if [[ -n "${PIP_PRE:-}${PIP_CONSTRAINT:-}" ]]; then
@@ -1445,6 +1459,7 @@ if (( sub_idx > 0 )); then
         flag="${arg%%=*}"
         case "$flag" in
             --index|--extra) ;;
+            --requirements-*) [[ "--requirements-from-script" == "$flag"* ]] && arg="--requirements-from-script${arg:${#flag}}" ;;
             --requirem*) [[ "--requirement" == "$flag"* ]] && arg="--requirement${arg:${#flag}}" ;;
             --cons*) [[ "--constraint" == "$flag"* ]] && arg="--constraint${arg:${#flag}}" ;;
             --in*) [[ "--index-url" == "$flag"* ]] && arg="--index-url${arg:${#flag}}" ;;
@@ -1452,6 +1467,7 @@ if (( sub_idx > 0 )); then
             --fi*) [[ "--find-links" == "$flag"* ]] && arg="--find-links${arg:${#flag}}" ;;
             --pyp*) [[ "--pypi-url" == "$flag"* ]] && arg="--index-url${arg:${#flag}}" ;;
             --ed*) [[ "--editable" == "$flag"* ]] && arg="--editable${arg:${#flag}}" ;;
+            --g|--gr*) [[ "--group" == "$flag"* ]] && arg="--group${arg:${#flag}}" ;;
             -[!-]*) [[ "$arg" =~ ^-[UqvIhVy]+([rceif].*)$ ]] && arg="-${BASH_REMATCH[1]}" ;;
         esac
         args+=("$arg")
@@ -1464,10 +1480,11 @@ if (( sub_idx > 0 )); then
             kind="$skip"
             skip=""
             if [[ "$kind" == "req" ]]; then
-                pkg="$arg"
-                rc=0
-                stillrunning scan-manifest "$arg" >/dev/null 2>&1 || rc=$?
-                __stillrunning_verdict "$pkg" "$rc" || exit 1
+                files+=("$arg")
+            elif [[ "$kind" == "group" ]]; then
+                __stillrunning_group "$arg"
+            elif [[ "$kind" == "script" ]]; then
+                __stillrunning_verdict "$arg" script || exit 1
             elif [[ "$kind" == "con" ]]; then
                 constraints+=("$arg")
             elif [[ "$kind" == "index" ]]; then
@@ -1478,7 +1495,11 @@ if (( sub_idx > 0 )); then
             continue
         fi
         case "$arg" in
-            -r|--requirement) skip="req"; continue ;;
+            -r|--requirement|--requirements) skip="req"; continue ;;
+            --group) skip="group"; continue ;;
+            --group=*) __stillrunning_group "${arg#*=}"; continue ;;
+            --requirements-from-script) skip="script"; continue ;;
+            --requirements-from-script=*) __stillrunning_verdict "${arg#*=}" script || exit 1; continue ;;
             -e|--editable) skip="edit"; continue ;;
             -c|--constraint|--build-constraint) skip="con"; continue ;;
             --constraint=*|--build-constraint=*) constraints+=("${arg#*=}"); continue ;;
@@ -1489,20 +1510,13 @@ if (( sub_idx > 0 )); then
             --index-url=*|--extra-index-url=*|--extra=*|--find-links=*|--index=*|--default-index=*)
                 __stillrunning_index "${arg#*=}" || exit 1
                 continue ;;
-            --requirement=*)
-                pkg="${arg#*=}"
-                rc=0
-                stillrunning scan-manifest "$pkg" >/dev/null 2>&1 || rc=$?
-                __stillrunning_verdict "$pkg" "$rc" || exit 1
-                continue ;;
+            --requirement=*) files+=("${arg#*=}"); continue ;;
             -t|--target|--prefix|--root|--python|--platform|--python-version|--implementation|--abi|--src|--upgrade-strategy|-C|--config-settings|--global-option|--no-binary|--only-binary|--progress-bar|--report|--cert|--client-cert|--proxy|--retries|--timeout|--trusted-host|--cache-dir|--log|--use-feature|--use-deprecated|--exists-action|--root-user-action|--keyring-provider|--hash|-d|--dest|-w|--wheel-dir)
                 skip="val"; continue ;;
             --requirements=*|-r?*)
                 # value attached to the flag: -rreq.txt, -r=req.txt
                 if [[ "$arg" == --* ]]; then pkg="${arg#*=}"; else pkg="${arg#-r}"; pkg="${pkg#=}"; fi
-                rc=0
-                stillrunning scan-manifest "$pkg" >/dev/null 2>&1 || rc=$?
-                __stillrunning_verdict "$pkg" "$rc" || exit 1
+                files+=("$pkg")
                 continue ;;
             -i?*|-f?*)
                 pkg="${arg:2}"
@@ -1523,6 +1537,16 @@ if (( sub_idx > 0 )); then
         pkg="${arg%%[]<>=!~;@ []*}"       # name only, for messages
         [[ -n "$pkg" ]] && packages+=("$arg")   # full spec: an exact pin is checked as that version
     done
+    # A constraints file decides the versions of everything in the command, also
+    # when a requirements file names it: each file is scanned knowing the rest.
+    also=()
+    for spec in "${packages[@]}"; do also+=("--with=$spec"); done
+    (( ${#files[@]} + ${#constraints[@]} < 2 )) || for pkg in "${files[@]}"; do also+=("--with-file=$pkg"); done
+    for pkg in "${files[@]}"; do
+        rc=0
+        stillrunning scan-manifest "$pkg" "${also[@]}" >/dev/null 2>&1 || rc=$?
+        __stillrunning_verdict "$pkg" "$rc" || exit 1
+    done
     notice=3        # the first scan says on fd 3 when stillrunning's own files were changed
     for spec in "${packages[@]}"; do
         pkg="${spec%%[]<>=!~;@ []*}"
@@ -1531,10 +1555,10 @@ if (( sub_idx > 0 )); then
         notice=""
         __stillrunning_verdict "$pkg" "$rc" || exit 1
     done
-    # The pins in a constraints file install nothing, but a `-r` line in it does.
+    # Its other pins install nothing by themselves, but a `-r` line in it does.
     for pkg in "${constraints[@]}"; do
         rc=0
-        stillrunning scan-manifest --constraints "$pkg" >/dev/null 2>&1 || rc=$?
+        stillrunning scan-manifest --constraints "$pkg" "${also[@]}" >/dev/null 2>&1 || rc=$?
         __stillrunning_verdict "$pkg" "$rc" || exit 1
     done
 fi
@@ -2101,6 +2125,10 @@ def main_cli() -> None:
     manifest_parser.add_argument("path", help="Path to manifest file")
     manifest_parser.add_argument("--constraints", action="store_true",
                                  help="Read it as a pip constraints file (-c): its pins are not installs")
+    manifest_parser.add_argument("--with", action="append", default=[], dest="with_packages", metavar="PACKAGE",
+                                 help="The same command also installs this package: check the version the file pins for it")
+    manifest_parser.add_argument("--with-file", action="append", default=[], dest="with_files", metavar="FILE",
+                                 help="As --with, for every package this file names")
 
     # v2.5.0: Venv persistence commands
     subparsers.add_parser("venv-install", help="Install sitecustomize.py hook for venv persistence")
@@ -2225,7 +2253,7 @@ def main_cli() -> None:
 
     # v2.4.0: Handle scan-manifest subcommand
     if args.command == "scan-manifest":
-        _exit_after_scan(lambda: _scan_manifest(args.path, args.constraints))
+        _exit_after_scan(lambda: _scan_manifest(args.path, args.constraints, args.with_packages, args.with_files))
 
     # v2.5.0: Handle venv-install/uninstall
     if args.command == "venv-install":

@@ -941,7 +941,7 @@ def test_pip_wrapper_blocks_a_blocked_package_wherever_install_appears(tmp_path)
 def test_pip_wrapper_skips_flag_values_and_scans_requirement_files(tmp_path):
     r, calls = run_wrapper(tmp_path, "pip", ["install", "-r", "requirements.txt", "--target", "dir", "pkg", "."])
     assert r.returncode == 0
-    assert calls[:2] == ["scan-manifest requirements.txt", "scan pkg"]
+    assert calls[:2] == ["scan-manifest requirements.txt --with=pkg", "scan pkg"]
 
 
 @pytest.mark.parametrize("rc,phrase", [(1, "could not run"),     # 3: a finding since BUG-51

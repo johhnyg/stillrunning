@@ -314,12 +314,14 @@ def _engine_verdict(ecosystem: str, package: str, version: str = None) -> tuple[
     finding a person must look at (never waved through), never OK."""
     from . import claude_hook as ch
     exact = version if version and ch._SAFE_VERSION.match(str(version)) else None
-    pkg = {"eco": ecosystem, "name": package.strip().lower(), "version": exact}
+    ranged = None
+    if version and (ecosystem == "npm" or not exact):       # `==1.0`, `<2`, `^1.2.3` (BUG-141)
+        exact, ranged = (ch.split_npm_version if ecosystem == "npm" else ch.split_pip_version)(str(version))
+    pkg = {"eco": ecosystem, "name": package.strip().lower(), "version": exact, "spec": ranged}
     # BUG-48: the vulnerability check runs alongside the lookup, as in the hook
     from concurrent.futures import ThreadPoolExecutor
     cve_pool = ThreadPoolExecutor(max_workers=1)
-    cve_future = cve_pool.submit(ch.cve_finding, dict(pkg, spec=version) if version and not exact
-                                 else dict(pkg))
+    cve_future = cve_pool.submit(ch.cve_finding, dict(pkg))
     try:
         outcome = ch.lookup(pkg, token=ch.resolve_token()[0])
     except Exception as exc:
@@ -377,6 +379,10 @@ def _engine_findings(ch, ecosystem, package, status, outcome, cve_future, regist
         if kind == "note":
             note = f" · {text} — not held"
         return "OK", "Not on the blocklist (this is not a guarantee)" + note
+    if outcome.get("why") == "version_range":
+        # some versions are listed and this range may reach them: as `stillrunning scan`, a finding
+        bad = ", ".join(v for v in outcome.get("affected") or [] if isinstance(v, str))
+        return "WARN", ch.explain("version_range", name=package, affected=bad)
     why = ch.CHECK_FAILED_WHY.get(outcome.get("why", "server"), ch.CHECK_FAILED_WHY["server"])
     return "UNVERIFIED", f"'{package}' was NOT checked — {why}"
 
@@ -402,11 +408,12 @@ def check_npm_package(package: str, version: str = None) -> tuple[str, str]:
 _PIP_LIKE = ("pip", "pip3", "uv", "pipenv")      # their -r, -c and -i mean what pip's do
 
 
-def _pip_options(args: list) -> tuple[list, list, list]:
-    """The options of a pip-like command that name a constraints file or another
-    package server. → (the other arguments, constraints files, server addresses)"""
-    from stillrunning.claude_hook import full_pip_flag, is_default_index
-    left, constraints, servers = [], [], []
+def _pip_options(args: list, pip: bool = True) -> tuple[list, list, list, list, list]:
+    """The options of a pip-like command that name a constraints file, another
+    package server or, for pip itself, a dependency group or a script. → (the
+    other arguments, constraints files, server addresses, groups, scripts)"""
+    from stillrunning.claude_hook import full_pip_flag, is_default_index, names_other_list
+    left, constraints, servers, groups, scripts = [], [], [], [], []
     at = 0
     while at < len(args):
         arg = args[at]
@@ -422,7 +429,8 @@ def _pip_options(args: list) -> tuple[list, list, list]:
             following = value or (args[at] if at < len(args) else "")
             if flag == "--extra" and re.search(r"[/:.]", following):
                 flag = "--extra-index-url"      # pip: cut short. uv: the name of an extra
-        into = constraints if flag in ("-c", "--constraint", "--constraints", "--build-constraint") else \
+        other = names_other_list(flag) if pip and arg.startswith("--") else None
+        into = groups if other == "group" else scripts if other == "script" else constraints if flag in ("-c", "--constraint", "--constraints", "--build-constraint") else \
             servers if flag in ("-i", "-f", "--index-url", "--extra-index-url", "--find-links", "--index",
                                 "--default-index") else None
         if into is None:
@@ -432,7 +440,7 @@ def _pip_options(args: list) -> tuple[list, list, list]:
             value = args[at]
             at += 1
         into.append(value)
-    return left, constraints, [url for url in servers if not is_default_index(url)]
+    return left, constraints, [url for url in servers if not is_default_index(url)], groups, scripts
 
 
 def extract_packages_and_manifests(args: list, manager: str) -> tuple[list, list]:
@@ -472,19 +480,43 @@ def extract_packages_and_manifests(args: list, manager: str) -> tuple[list, list
         if arg.startswith(".") or arg.startswith("/") or arg.startswith("~"):
             continue
 
-        pkg = arg.split("==")[0].split(">=")[0].split("<=")[0].split("@")[0].split("[")[0]
-        if pkg and not pkg.startswith("-"):
-            packages.append(pkg.lower())
+        packages.append(arg)            # with its version: _names() takes it apart
 
     return packages, manifests
 
 
-def _read_manifest(path: Path, unread: list, kind: str = None) -> list:
+def _names(specs: list, manager: str, unread: list) -> list:
+    """`pkg==1.0`, `@scope/pkg@1.0`, `alias@npm:pkg@1.0` … → (name, version part),
+    read as the Claude Code hook reads them (BUG-141, BUG-145). What names no
+    package of the registry is printed and added to `unread`."""
+    from stillrunning import claude_hook as ch
+    npm = MANAGER_ECOSYSTEM.get(manager, "pip") == "npm"
+    found = []
+    for spec in specs:
+        if manager in ("conda", "pixi"):
+            name, version = re.match(r"([^=<>!~\s\[]*)(.*)", spec).groups()
+            found.append((name.lower(), version or None))
+            continue
+        res = ch._Result()
+        res.exists = os.path.exists
+        (ch._parse_npm_spec if npm else ch._parse_pip_requirement)(spec, res, spec)
+        for pkg in res.packages:
+            version = ("" if npm else "==") + pkg["version"] if pkg["version"] else pkg["spec"]
+            found.append((pkg["name"].lower(), version))
+        if res.unverifiable:
+            reason = "it does not name a package of the registry that can be looked up"
+            unread.append((spec, reason, "UNVERIFIED"))
+            print(f"{YELLOW}⚠ NOT CHECKED{RESET} — {spec}: {reason}")
+    return found
+
+
+def _read_manifest(path: Path, unread: list, kind: str = None, named: tuple = ()) -> list:
     """The packages a manifest names. What could not be read is printed and
     added to `unread`, in the form of a _check_packages warning. `kind`: read it
-    as "requirements" or "constraints", whatever its name (BUG-127)."""
+    as "requirements" or "constraints", whatever its name (BUG-127). `named`:
+    what the command installs besides it (BUG-139)."""
     from stillrunning.manifest import read_manifest
-    specs, problems = read_manifest(path, kind)
+    specs, problems = read_manifest(path, kind, named)
     if specs is None and kind:
         problems = [f"{path.name}: there is no such file here to read"]
     elif specs is None:
@@ -497,16 +529,16 @@ def _read_manifest(path: Path, unread: list, kind: str = None) -> list:
 
 
 def _check_packages(packages: list, ecosystem: str) -> tuple[list, list]:
-    """Check packages and return (blocked, warnings). A warning is (pkg, reason,
-    kind): kind "UNVERIFIED" (could not be checked) or "WARN" (a finding)."""
+    """Check packages, (name, version part or None), and return (blocked, warnings).
+    A warning is (pkg, reason, kind): kind "UNVERIFIED" (could not be checked) or
+    "WARN" (a finding)."""
     blocked = []
     warnings = []
 
-    for pkg in packages:
-        if ecosystem in ("pip", "conda"):
-            status, reason = check_pypi_package(pkg)
-        else:
-            status, reason = check_npm_package(pkg)
+    for name, version in packages:
+        pkg = name + ("@" if ecosystem == "npm" and version else "") + (version or "")
+        check = check_pypi_package if ecosystem in ("pip", "conda") else check_npm_package
+        status, reason = check(name, version) if version else check(name)
 
         if status == "BLOCKED":
             blocked.append((pkg, reason))
@@ -564,12 +596,14 @@ def main():
         result = subprocess.run([manager_path] + original_args)
         sys.exit(result.returncode)
 
-    constraints, servers = [], []
+    constraints, servers, groups, scripts = [], [], [], []
     pip_like = manager in _PIP_LIKE
     if pip_like:
-        args, constraints, servers = _pip_options(args)
+        args, constraints, servers, groups, scripts = _pip_options(
+            args, pip=manager in ("pip", "pip3") or is_uv_pip)
     packages, manifests = extract_packages_and_manifests(args, manager)
     unread = []     # manifests that could not be (fully) read: a person decides (BUG-108)
+    packages = _names(packages, manager, unread)
     if servers:
         reason = "a custom package index is in use, so the names cannot be trusted to mean the public packages"
         unread.append(("this install", reason, "UNVERIFIED"))
@@ -578,25 +612,39 @@ def main():
         # pip reads these files too
         constraints += os.environ.get("PIP_CONSTRAINT", "").split()
         manifests += [Path(name) for name in os.environ.get("PIP_REQUIREMENT", "").split()]
+        groups += [name for name in [os.environ.get("PIP_GROUP")] if name]
+        scripts += os.environ.get("PIP_REQUIREMENTS_FROM_SCRIPT", "").split()
+    for name in scripts:
+        reason = "it is a script that names its own packages, and stillrunning does not read those"
+        unread.append((name, reason, "UNVERIFIED"))
+        print(f"{YELLOW}⚠ NOT CHECKED{RESET} — {name}: {reason}")
     files = [(path, "requirements" if pip_like else None) for path in manifests]
     if manager == "uv":
         # uv reads a pyproject.toml named after -r as what it is
         files = [(path, None if path.name == "pyproject.toml" else kind) for path, kind in files]
+    # `--group [FILE:]NAME`: every table of that pyproject.toml is read
+    files += [(path, "pyproject") for path in dict.fromkeys(
+        Path(name.split(":", 1)[0] if ":" in name else "pyproject.toml") for name in groups)]
     files += [(Path(name), "constraints") for name in constraints]
 
     if files:
         try:
+            # a constraints file decides the versions of everything in the command
+            from stillrunning.manifest import names_in
+            named = tuple(name for name, _ in packages)
+            if len(files) > 1 or named:
+                named += tuple(name for path, kind in files for name in names_in(path, kind))
             for manifest_path, kind in files:
                 if manifest_path.exists() or pip_like:
                     print(f"[stillrunning] Scanning {manifest_path}...")
-                    specs = _read_manifest(manifest_path, unread, kind)
+                    specs = _read_manifest(manifest_path, unread, kind, named)
                     for spec in specs:
                         if not spec.is_local and not spec.is_url and not spec.is_git:
-                            packages.append(spec.name)
+                            packages.append((spec.name, spec.version))
         except ImportError:
             print(f"{YELLOW}[intercept] Manifest parsing unavailable{RESET}")
 
-    if not packages and not manifests:
+    if not packages and not files and not unread:
         cwd = Path.cwd()
         try:
             from stillrunning.manifest import find_manifest_in_dir
@@ -606,7 +654,7 @@ def main():
                 specs = _read_manifest(manifest, unread)
                 for spec in specs:
                     if not spec.is_local and not spec.is_url and not spec.is_git:
-                        packages.append(spec.name)
+                        packages.append((spec.name, spec.version))
         except ImportError:
             pass
 
