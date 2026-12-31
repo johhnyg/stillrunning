@@ -19,10 +19,13 @@ Supported formats:
 from __future__ import annotations  # annotations stay strings: Python 3.8/3.9 can import this module
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+
+from .claude_hook import included_files
 
 @dataclass
 class PackageSpec:
@@ -47,23 +50,51 @@ class ManifestCheckResult:
     error: Optional[str] = None
 
 
-def _parse_requirements_txt(path: Path) -> list[PackageSpec]:
-    """Parse requirements.txt format (pip, uv pip, pip-tools)."""
-    packages = []
-    try:
-        content = path.read_text(encoding="utf-8", errors="ignore")
-    except Exception:
-        return packages
+class ManifestUnreadable(ValueError):
+    """Nothing could be read from this manifest. Not the same as "it names no packages"."""
 
-    for line in content.splitlines():
+
+def _read_text(path: Path) -> str:
+    """The file's text, without the byte order mark some editors put before the
+    first line: pip, npm and the others skip it too (BUG-108)."""
+    return path.read_text(encoding="utf-8-sig", errors="ignore")
+
+
+def _shown(name: str) -> str:
+    """A file name taken from a file, safe to print on a terminal."""
+    return "".join(c if c.isprintable() else "?" for c in name)
+
+
+def _parse_requirements_txt(path: Path, problems: list[str], stack: tuple = (),
+                            done: Optional[set] = None) -> list[PackageSpec]:
+    """Parse requirements.txt format (pip, uv pip, pip-tools). What could not be
+    read is added to `problems`. `stack`: the files being read, outermost first;
+    `done`: every file read so far (each is read once)."""
+    packages = []
+    content = _read_text(path)
+    done = set() if done is None else done
+    stack += (os.path.realpath(path),)
+    done.add(stack[-1])
+
+    continues = False
+    for number, line in enumerate(content.splitlines(), 1):
         line = line.strip()
+        continued, continues = continues, line.endswith("\\")
         if not line or line.startswith("#") or line.startswith("-"):
-            if line.startswith("-r ") or line.startswith("--requirement "):
-                parts = line.split(None, 1)
-                if len(parts) == 2:
-                    included = path.parent / parts[1]
-                    if included.exists():
-                        packages.extend(_parse_requirements_txt(included))
+            where = f"line {number} of {_shown(path.name)}"
+            names = included_files(re.split(r"\s#", line, maxsplit=1)[0]) if line.startswith("-") else []
+            if names is None:
+                problems.append(f"{where} could not be read")
+            for name in names or ():
+                included = path.parent / name
+                try:
+                    real = os.path.realpath(included)
+                    if real in stack:
+                        problems.append(f"{where} includes a file that is already being read (a loop)")
+                    elif real not in done:
+                        packages.extend(_parse_requirements_txt(included, problems, stack, done))
+                except (OSError, ValueError, RecursionError):
+                    problems.append(f"{where} includes a file that could not be read")
             continue
 
         if line.startswith("git+") or line.startswith("https://") or line.startswith("http://"):
@@ -79,6 +110,8 @@ def _parse_requirements_txt(path: Path) -> list[PackageSpec]:
             name = match.group(1).lower().replace("_", "-")
             version = match.group(2) if match.group(2) else None
             packages.append(PackageSpec(name=name, version=version))
+        elif not (continued and line[0] in "=<>!~;,\\"):     # the version of the line before
+            problems.append(f"line {number} of {_shown(path.name)} could not be read as a package")
 
     return packages
 
@@ -86,10 +119,7 @@ def _parse_requirements_txt(path: Path) -> list[PackageSpec]:
 def _parse_pyproject_toml(path: Path) -> list[PackageSpec]:
     """Parse pyproject.toml for dependencies."""
     packages = []
-    try:
-        content = path.read_text(encoding="utf-8", errors="ignore")
-    except Exception:
-        return packages
+    content = _read_text(path)
 
     try:
         try:
@@ -104,8 +134,11 @@ def _parse_pyproject_toml(path: Path) -> list[PackageSpec]:
                 pkg_match = re.match(r'^([a-zA-Z0-9_-][a-zA-Z0-9._-]*)', match)
                 if pkg_match:
                     packages.append(PackageSpec(name=pkg_match.group(1).lower().replace("_", "-")))
-        return packages
-    except Exception:
+        # no TOML reader (Python 3.10 and older, without tomli): only plain
+        # `dependencies = [...]` lists can be read
+        rest = re.sub(r"dependencies\s*=\s*\[\s*\]|#.*", "", content).strip()
+        if not packages and rest and ("dependencies" in rest or not re.search(r"^\s*\[", rest, re.M)):
+            raise ManifestUnreadable("reading it needs Python 3.11 or newer, or the tomli package")
         return packages
 
     project_deps = data.get("project", {}).get("dependencies", [])
@@ -143,10 +176,7 @@ def _parse_pyproject_toml(path: Path) -> list[PackageSpec]:
 def _parse_pipfile(path: Path) -> list[PackageSpec]:
     """Parse Pipfile format (pipenv)."""
     packages = []
-    try:
-        content = path.read_text(encoding="utf-8", errors="ignore")
-    except Exception:
-        return packages
+    content = _read_text(path)
 
     in_packages = False
     in_dev = False
@@ -177,11 +207,7 @@ def _parse_pipfile(path: Path) -> list[PackageSpec]:
 def _parse_package_json(path: Path) -> list[PackageSpec]:
     """Parse package.json format (npm, pnpm, yarn, bun)."""
     packages = []
-    try:
-        content = path.read_text(encoding="utf-8", errors="ignore")
-        data = json.loads(content)
-    except Exception:
-        return packages
+    data = json.loads(_read_text(path))
 
     for dep_key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
         deps = data.get(dep_key, {})
@@ -202,12 +228,10 @@ def _parse_package_json(path: Path) -> list[PackageSpec]:
 def _parse_package_lock_json(path: Path) -> list[PackageSpec]:
     """Parse package-lock.json (npm ci)."""
     packages = []
-    try:
-        content = path.read_text(encoding="utf-8", errors="ignore")
-        data = json.loads(content)
-    except Exception:
-        return packages
+    data = json.loads(_read_text(path))
 
+    if data.get("dependencies") and not data.get("packages"):
+        raise ManifestUnreadable("it is in npm's old format (lockfileVersion 1)")
     deps = data.get("packages", {})
     for pkg_path, info in deps.items():
         if not pkg_path or pkg_path == "":
@@ -222,10 +246,7 @@ def _parse_package_lock_json(path: Path) -> list[PackageSpec]:
 def _parse_pnpm_lock_yaml(path: Path) -> list[PackageSpec]:
     """Parse pnpm-lock.yaml."""
     packages = []
-    try:
-        content = path.read_text(encoding="utf-8", errors="ignore")
-    except Exception:
-        return packages
+    content = _read_text(path)
 
     for line in content.splitlines():
         # '/@scope/name@1.2.3(peer...)': or  name@1.2.3:  — scoped names and
@@ -243,10 +264,7 @@ def _parse_pnpm_lock_yaml(path: Path) -> list[PackageSpec]:
 def _parse_environment_yml(path: Path) -> list[PackageSpec]:
     """Parse environment.yml (conda)."""
     packages = []
-    try:
-        content = path.read_text(encoding="utf-8", errors="ignore")
-    except Exception:
-        return packages
+    content = _read_text(path)
 
     in_deps = False
     in_pip = False
@@ -282,10 +300,7 @@ def _parse_environment_yml(path: Path) -> list[PackageSpec]:
 def _parse_pixi_toml(path: Path) -> list[PackageSpec]:
     """Parse pixi.toml."""
     packages = []
-    try:
-        content = path.read_text(encoding="utf-8", errors="ignore")
-    except Exception:
-        return packages
+    content = _read_text(path)
 
     in_deps = False
     in_pypi = False
@@ -318,10 +333,7 @@ def _parse_toml_lock(path: Path) -> list[PackageSpec]:
     """poetry.lock / uv.lock: every [[package]] block has name and version.
     Read as text — no TOML parser is needed for these two keys."""
     packages = []
-    try:
-        content = path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return packages
+    content = _read_text(path)
     for block in re.split(r"^\[\[package\]\]\s*$", content, flags=re.M)[1:]:
         name = re.search(r'^name\s*=\s*"([^"]+)"', block, re.M)
         version = re.search(r'^version\s*=\s*"([^"]+)"', block, re.M)
@@ -360,23 +372,75 @@ _PARSERS = {
 }
 
 
+def _holds_more(kind: str, content: str) -> bool:
+    """The line-by-line parsers found no package. Is that because the file
+    names none, or because it is written in a way they do not read?"""
+    lines = [line.rstrip() for line in content.splitlines()
+             if line.strip() and not line.strip().startswith("#")]
+    if not lines:
+        return False
+    if kind in ("pipfile", "pixi"):
+        header = None
+        for line in lines:
+            if line.strip().startswith("["):
+                header = line
+            elif header and re.search(r"packages|dependencies", header):
+                return True             # an entry in a section of packages
+        return header is None
+    if kind == "toml_lock":
+        return "[[" in content or not any("=" in line for line in lines)
+    # YAML: `key:` at the margin, its entries below it or on the same line
+    wanted = {"conda": ("dependencies",), "pnpm_lock": ("packages", "snapshots")}.get(kind, ())
+    key = None
+    for line in lines:
+        top = re.match(r"([\w-]+):\s*(.*)$", line)
+        if top:
+            key, line = top.group(1), top.group(2)
+        if key in wanted and line.strip() not in ("", "[]", "{}", "- pip", "- pip:"):
+            return True
+    return key is None
+
+
+def read_manifest(path: Path) -> tuple[Optional[list[PackageSpec]], list[str]]:
+    """→ (packages, problems). `problems` says in plain words what could not be
+    read, so that "nothing was checked" is never mistaken for "nothing to check"
+    (BUG-108). packages is None when the file is missing or of a kind no parser
+    reads."""
+    kind = manifest_kind(path) if path.exists() else None
+    if kind is None:
+        return None, []
+    problems: list[str] = []
+    try:
+        if kind == "requirements":
+            return _parse_requirements_txt(path, problems), problems
+        specs = _PARSERS[kind](path)
+        if not specs and kind not in ("pyproject", "package_json", "package_lock") \
+                and _holds_more(kind, _read_text(path)):
+            raise ManifestUnreadable("it is not written in a way stillrunning can read")
+        return specs, problems
+    except ManifestUnreadable as exc:
+        why = str(exc)
+    except OSError as exc:
+        why = f"it could not be opened ({exc.strerror or type(exc).__name__})"
+    except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        why = "it is damaged or not in the format its name says"
+    return [], problems + [f"{_shown(path.name)}: {why}"]
+
+
 def parse_manifest(path: Path) -> list[PackageSpec]:
-    """Detect the manifest type and extract package specs. An unknown file
-    type gives [] here; callers that must tell "no packages" from "cannot
-    read this kind of file" use parse_manifest_strict()."""
-    return parse_manifest_strict(path) or []
+    """Detect the manifest type and extract package specs. An unknown or
+    unreadable file gives [] here; callers that must tell that from "no
+    packages" use read_manifest()."""
+    return read_manifest(path)[0] or []
 
 
 def parse_manifest_strict(path: Path) -> Optional[list[PackageSpec]]:
     """Like parse_manifest, but None when the file is missing or of a kind no
-    parser reads — so "nothing was checked" is never mistaken for "nothing
-    to check"."""
-    if not path.exists():
-        return None
-    kind = manifest_kind(path)
-    if kind is None:
-        return None
-    return _PARSERS[kind](path)
+    parser reads, and ManifestUnreadable when nothing in it could be read."""
+    specs, problems = read_manifest(path)
+    if problems and not specs:
+        raise ManifestUnreadable("; ".join(problems))
+    return specs
 
 
 def check_manifest(path: Path, check_fn=None) -> ManifestCheckResult:
@@ -391,7 +455,9 @@ def check_manifest(path: Path, check_fn=None) -> ManifestCheckResult:
     Returns:
         ManifestCheckResult with per-package verdicts
     """
-    packages = parse_manifest(path)
+    specs, problems = read_manifest(path)
+    packages = specs or []
+    error = "; ".join(problems) or None
 
     blocked = []
     suspicious = []
@@ -405,7 +471,8 @@ def check_manifest(path: Path, check_fn=None) -> ManifestCheckResult:
             blocked=[],
             suspicious=[],
             clean=packages,
-            skipped=[]
+            skipped=[],
+            error=error
         )
 
     for pkg in packages:
@@ -430,7 +497,8 @@ def check_manifest(path: Path, check_fn=None) -> ManifestCheckResult:
         blocked=blocked,
         suspicious=suspicious,
         clean=clean,
-        skipped=skipped
+        skipped=skipped,
+        error=error
     )
 
 

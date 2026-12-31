@@ -118,6 +118,32 @@
   `STILLRUNNING_NO_AUTO_SETUP=1`, or if you only use Claude Code and run no stillrunning
   command, it stays; run `stillrunning --hook-claude-code` then.
 
+### `--pre -r FILE` and `--requirem FILE` lines in requirements files are followed (BUG-118, security)
+
+- **`-r FILE` after other options on the same line (`--pre -r more.txt`) and the short forms
+  pip accepts (`--requirem more.txt`)** were skipped without a word, so a blocklisted package in
+  that file was installed. The Claude Code hook, `scan-manifest` and `stillrunning-intercept`
+  now read the file, also when its name is in quotes. On the command line the hook and
+  `stillrunning-intercept` know the short forms too, and `stillrunning-intercept` also reads
+  `-Ur FILE`.
+
+### Files with a BOM, `-rFILE` and `--requirement=FILE` are read; unreadable or looping files fail closed (BUG-108, security)
+
+- **Files saved as "UTF-8 with BOM" are read like any other.** The invisible mark in front of
+  the first line hid the first package of a requirements file, and every package of most other
+  manifests. The Claude Code hook asked instead of blocking, `scan-manifest` said "No packages
+  found" (exit 0), and `stillrunning-intercept` started the installer without a check.
+- **`-rFILE` and `--requirement=FILE` lines inside a requirements file are followed**, as pip
+  does. The hook skipped the first, `scan-manifest` both.
+- **"Couldn't check" instead of "No packages found".** A manifest, or a line of a requirements
+  file, that cannot be read makes `scan-manifest` exit 1, and `stillrunning-intercept` asks (or
+  stops when nobody is at the keyboard). A blocklisted package in the rest of the file still
+  gives exit 10. An npm lockfile in the old format (version 1) and, on Python 3.10 and older
+  without `tomli`, a `pyproject.toml` whose dependencies the simple reader misses also count as
+  "couldn't check".
+- **Requirements files that include each other in a loop** no longer crash `scan-manifest`: it
+  exits 1, and the hook asks.
+
 ### Old secrets are cleaned per file, not once per home folder (BUG-91, security)
 
 - **Every old config file is cleaned, whenever it turns up.** The clean-up ran once and then
