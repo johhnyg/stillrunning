@@ -19,6 +19,8 @@ os.environ["STILLRUNNING_NO_AUTO_SETUP"] = "1"
 def pytest_configure(config):
     config.addinivalue_line(
         "markers", "network: reaches the real network (api.osv.dev); offline runs use -m 'not network'")
+    config.addinivalue_line(
+        "markers", "slow: the full randomized runs; skipped unless asked for with -m slow (before a release)")
     # The wheel check (tests.yml "wheel", release.yml) sets STILLRUNNING_TEST_INSTALLED=1:
     # the tests must then run against the installed wheel, never the source folder
     # next to them (`python -m pytest` puts the current folder first on sys.path).
@@ -106,6 +108,11 @@ _WINDOWS_SKIP = {
 
 
 def pytest_collection_modifyitems(config, items):
+    if "slow" not in (config.getoption("markexpr", "") or ""):
+        slow = pytest.mark.skip(reason="full randomized run: python -m pytest -m slow")
+        for item in items:
+            if item.get_closest_marker("slow"):
+                item.add_marker(slow)
     if os.name != "nt":
         return
     for reason, by_file in _WINDOWS_SKIP.items():

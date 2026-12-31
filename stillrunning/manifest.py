@@ -25,7 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from .claude_hook import included_files
+from . import reqfile
+from .claude_hook import is_default_index
 
 @dataclass
 class PackageSpec:
@@ -65,111 +66,164 @@ def _shown(name: str) -> str:
     return "".join(c if c.isprintable() else "?" for c in name)
 
 
-def _parse_requirements_txt(path: Path, problems: list[str], stack: tuple = (),
-                            done: Optional[set] = None) -> list[PackageSpec]:
+def _parse_requirements_txt(path: Path, problems: list[str], constraint: bool = False) -> list[PackageSpec]:
     """Parse requirements.txt format (pip, uv pip, pip-tools). What could not be
-    read is added to `problems`. `stack`: the files being read, outermost first;
-    `done`: every file read so far (each is read once)."""
-    packages = []
-    content = _read_text(path)
-    done = set() if done is None else done
+    read is added to `problems`. With `constraint` it is a constraints file:
+    its pins install nothing, the files it names with `-r` do."""
+    pins: dict[str, str] = {}
+    packages = _read_requirements(path, problems, constraint, (), set(), pins)
+    # a constraint decides which version of a package named here is installed
+    return packages + [PackageSpec(name=name, version=pins[name])
+                       for name in dict.fromkeys(p.name for p in packages if p.name in pins)]
+
+
+# a name, its extras, and what follows them
+_REQUIREMENT = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(.*)$")
+
+
+def _read_requirements(path: Path, problems: list[str], constraint: bool, stack: tuple, done: set,
+                       pins: dict[str, str]) -> list[PackageSpec]:
+    """`stack`: the files being read, outermost first; `done`: every file read so
+    far (each is read once); `pins`: the versions constraints files name."""
+    packages: list[PackageSpec] = []
+    shown = _shown(path.name)
+    try:
+        content = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        problems.append(f"{shown} is not written in UTF-8")
+        content = _read_text(path)
+        if "\0" in content:
+            return []                       # UTF-16 or UTF-32: no line of it can be read
     stack += (os.path.realpath(path),)
-    done.add(stack[-1])
+    done.add((stack[-1], constraint))
 
-    continues = False
-    for number, line in enumerate(content.splitlines(), 1):
-        line = line.strip()
-        continued, continues = continues, line.endswith("\\")
-        if not line or line.startswith("#") or line.startswith("-"):
-            where = f"line {number} of {_shown(path.name)}"
-            names = included_files(re.split(r"\s#", line, maxsplit=1)[0]) if line.startswith("-") else []
-            if names is None:
-                problems.append(f"{where} could not be read")
-            for name in names or ():
-                included = path.parent / name
-                try:
-                    real = os.path.realpath(included)
-                    if real in stack:
-                        problems.append(f"{where} includes a file that is already being read (a loop)")
-                    elif real not in done:
-                        packages.extend(_parse_requirements_txt(included, problems, stack, done))
-                except (OSError, ValueError, RecursionError):
-                    problems.append(f"{where} includes a file that could not be read")
-            continue
-
-        if line.startswith("git+") or line.startswith("https://") or line.startswith("http://"):
-            packages.append(PackageSpec(name=line, is_url=True if not line.startswith("git+") else False, is_git=line.startswith("git+")))
-            continue
-
-        if line.startswith(".") or line.startswith("/") or line.startswith("~"):
-            packages.append(PackageSpec(name=line, is_local=True))
-            continue
-
-        match = re.match(r'^([a-zA-Z0-9_-][a-zA-Z0-9._-]*)(?:\[.*?\])?(?:([<>=!~]+.*))?', line)
-        if match:
-            name = match.group(1).lower().replace("_", "-")
-            version = match.group(2) if match.group(2) else None
-            packages.append(PackageSpec(name=name, version=version))
-        elif not (continued and line[0] in "=<>!~;,\\"):     # the version of the line before
-            problems.append(f"line {number} of {_shown(path.name)} could not be read as a package")
-
+    for item in reqfile.read(content):
+        where, value = f"line {item.line} of {shown}", item.value
+        if item.kind == "problem":
+            problems.append(f"{where} could not be read: it {value}")
+        elif item.kind == "index":
+            if not is_default_index(value):
+                problems.append(f"{where} uses a custom package index (another download server)")
+        elif item.kind in ("file", "constraints"):
+            if "://" in value or value.lower().startswith("file:"):
+                problems.append(f"{where} includes a file from a web address")
+                continue
+            included, nested = path.parent / value, item.kind == "constraints"
+            try:
+                real = os.path.realpath(included)
+                if real in stack:
+                    problems.append(f"{where} includes a file that is already being read (a loop)")
+                elif (real, nested) not in done:
+                    packages.extend(_read_requirements(included, problems, nested, stack, done, pins))
+            except (OSError, ValueError, RecursionError):
+                problems.append(f"{where} includes a file that could not be read")
+        elif item.kind in ("require", "editable"):
+            address = re.match(r"[\w.+-]+://|git\+", value)
+            match = None if address or item.kind == "editable" else _REQUIREMENT.match(value)
+            rest = match.group(2).split(";", 1)[0].strip() if match else ""
+            if constraint and (address or rest.startswith("@")):
+                problems.append(f"{where} takes a package from a web address")
+            elif address:
+                packages.append(PackageSpec(name=value, is_url=not value.startswith("git+"),
+                                            is_git=value.startswith("git+")))
+            elif item.kind == "editable" or value[0] in "./~" or reqfile.is_path(value):
+                packages.append(PackageSpec(name=value, is_local=True))
+            elif not match or not re.match(r"$|[@(<>=!~]", rest):
+                problems.append(f"{where} could not be read as a package")
+            else:
+                name = match.group(1).lower().replace("_", "-")
+                version = rest.strip("()").strip() if rest and rest[0] != "@" else None
+                if not constraint:
+                    packages.append(PackageSpec(name=name, version=version))
+                elif version:
+                    pins[name] = version
     return packages
 
 
-def _parse_pyproject_toml(path: Path) -> list[PackageSpec]:
-    """Parse pyproject.toml for dependencies."""
-    packages = []
+def _toml_reader():
+    try:
+        import tomllib                      # Python 3.11+
+        return tomllib
+    except ImportError:
+        import tomli                        # a dependency on older Pythons
+        return tomli
+
+
+def _parse_pyproject_toml(path: Path, problems: list[str]) -> list[PackageSpec]:
+    """Every table of pyproject.toml that names packages. One that is not in the
+    form its name asks for is added to `problems` (BUG-124, BUG-125)."""
+    packages: list[PackageSpec] = []
+    shown = _shown(path.name)
     content = _read_text(path)
 
+    def add(names, where):
+        """names: a list of requirements."""
+        if not isinstance(names, list):
+            problems.append(f"{shown}: {where} is not a list")
+            return
+        for dep in names:
+            match = _REQUIREMENT.match(dep) if isinstance(dep, str) else None
+            if match:
+                packages.append(PackageSpec(name=match.group(1).lower().replace("_", "-")))
+            else:
+                problems.append(f"{shown}: an entry of {where} could not be read as a package")
+
+    def table(parent, key, where):
+        """→ the table parent[key], {} when there is none."""
+        found = parent.get(key, {})
+        if isinstance(found, dict):
+            return found
+        problems.append(f"{shown}: {where} is not a table")
+        return {}
+
     try:
-        try:
-            import tomllib as tomli          # Python 3.11+
-        except ImportError:
-            import tomli
-        data = tomli.loads(content)
+        data = _toml_reader().loads(content)
     except ImportError:
-        deps = re.findall(r'dependencies\s*=\s*\[(.*?)\]', content, re.DOTALL)
-        for dep_block in deps:
-            for match in re.findall(r'"([^"]+)"', dep_block):
-                pkg_match = re.match(r'^([a-zA-Z0-9_-][a-zA-Z0-9._-]*)', match)
-                if pkg_match:
-                    packages.append(PackageSpec(name=pkg_match.group(1).lower().replace("_", "-")))
-        # no TOML reader (Python 3.10 and older, without tomli): only plain
-        # `dependencies = [...]` lists can be read
-        rest = re.sub(r"dependencies\s*=\s*\[\s*\]|#.*", "", content).strip()
-        if not packages and rest and ("dependencies" in rest or not re.search(r"^\s*\[", rest, re.M)):
-            raise ManifestUnreadable("reading it needs Python 3.11 or newer, or the tomli package")
+        for block in re.findall(r"dependencies\s*=\s*\[(.*?)\]", content, re.DOTALL):
+            for name in re.findall(r'"([A-Za-z0-9_][A-Za-z0-9._-]*)[^"]*"', block):
+                packages.append(PackageSpec(name=name.lower().replace("_", "-")))
+        # without a TOML reader (Python 3.10 and older, tomli not installed)
+        # only plain `dependencies = [...]` lists can be read
+        rest = re.sub(r"(?:^|(?<=\s))dependencies\s*=\s*\[[^\[\]{}]*\]|#.*", "", content).strip()
+        if re.search(r"dependencies|dependency-groups|\brequires\s*=", rest) \
+                or (rest and not packages and not re.search(r"^\s*\[", rest, re.M)):
+            problems.append(f"{shown}: reading it needs Python 3.11 or newer, or the tomli package")
         return packages
 
-    project_deps = data.get("project", {}).get("dependencies", [])
-    for dep in project_deps:
-        pkg_match = re.match(r'^([a-zA-Z0-9_-][a-zA-Z0-9._-]*)', dep)
-        if pkg_match:
-            packages.append(PackageSpec(name=pkg_match.group(1).lower().replace("_", "-")))
+    project = table(data, "project", "[project]")
+    add(project.get("dependencies", []), "[project] dependencies")
+    for deps in table(project, "optional-dependencies", "[project.optional-dependencies]").values():
+        add(deps, "[project.optional-dependencies]")
 
-    optional = data.get("project", {}).get("optional-dependencies", {})
-    for group, deps in optional.items():
-        for dep in deps:
-            pkg_match = re.match(r'^([a-zA-Z0-9_-][a-zA-Z0-9._-]*)', dep)
-            if pkg_match:
-                packages.append(PackageSpec(name=pkg_match.group(1).lower().replace("_", "-")))
+    add(table(data, "build-system", "[build-system]").get("requires", []), "[build-system] requires")
 
-    poetry_deps = data.get("tool", {}).get("poetry", {}).get("dependencies", {})
-    for name in poetry_deps:
-        if name.lower() != "python":
-            packages.append(PackageSpec(name=name.lower().replace("_", "-")))
+    def same(name):                         # as PEP 735 compares group names
+        return re.sub(r"[-_.]+", "-", name).lower()
 
-    poetry_dev = data.get("tool", {}).get("poetry", {}).get("dev-dependencies", {})
-    for name in poetry_dev:
-        packages.append(PackageSpec(name=name.lower().replace("_", "-")))
+    groups = table(data, "dependency-groups", "[dependency-groups]")
+    known = {same(name) for name in groups}
+    for deps in groups.values():
+        if isinstance(deps, list):
+            # {include-group = "x"}: the packages of a group that is read here too
+            deps = [dep for dep in deps if not (
+                isinstance(dep, dict) and set(dep) == {"include-group"}
+                and isinstance(dep["include-group"], str) and same(dep["include-group"]) in known)]
+        add(deps, "[dependency-groups]")
 
-    pdm_deps = data.get("tool", {}).get("pdm", {}).get("dev-dependencies", {})
-    for group, deps in pdm_deps.items() if isinstance(pdm_deps, dict) else []:
-        for dep in deps:
-            pkg_match = re.match(r'^([a-zA-Z0-9_-][a-zA-Z0-9._-]*)', dep)
-            if pkg_match:
-                packages.append(PackageSpec(name=pkg_match.group(1).lower().replace("_", "-")))
+    tool = table(data, "tool", "[tool]")
+    poetry = table(tool, "poetry", "[tool.poetry]")
+    tables = [table(poetry, key, f"[tool.poetry] {key}") for key in ("dependencies", "dev-dependencies")]
+    grouped = table(poetry, "group", "[tool.poetry.group]")
+    for name in grouped:
+        group = table(grouped, name, "a group in [tool.poetry.group]")
+        tables.append(table(group, "dependencies", "a group in [tool.poetry.group]"))
+    for names in tables:
+        packages += [PackageSpec(name=name.lower().replace("_", "-")) for name in names if name.lower() != "python"]
 
+    add(table(tool, "uv", "[tool.uv]").get("dev-dependencies", []), "[tool.uv] dev-dependencies")
+    pdm = table(tool, "pdm", "[tool.pdm]")
+    for deps in table(pdm, "dev-dependencies", "[tool.pdm] dev-dependencies").values():
+        add(deps, "[tool.pdm] dev-dependencies")
     return packages
 
 
@@ -365,7 +419,6 @@ def manifest_kind(path: Path) -> Optional[str]:
 
 
 _PARSERS = {
-    "requirements": _parse_requirements_txt, "pyproject": _parse_pyproject_toml,
     "pipfile": _parse_pipfile, "package_json": _parse_package_json,
     "package_lock": _parse_package_lock_json, "pnpm_lock": _parse_pnpm_lock_yaml,
     "conda": _parse_environment_yml, "pixi": _parse_pixi_toml, "toml_lock": _parse_toml_lock,
@@ -401,20 +454,23 @@ def _holds_more(kind: str, content: str) -> bool:
     return key is None
 
 
-def read_manifest(path: Path) -> tuple[Optional[list[PackageSpec]], list[str]]:
+def read_manifest(path: Path, kind: Optional[str] = None) -> tuple[Optional[list[PackageSpec]], list[str]]:
     """→ (packages, problems). `problems` says in plain words what could not be
     read, so that "nothing was checked" is never mistaken for "nothing to check"
     (BUG-108). packages is None when the file is missing or of a kind no parser
-    reads."""
-    kind = manifest_kind(path) if path.exists() else None
+    reads. `kind`: read it as "requirements" or "constraints", whatever its name
+    (pip does so with a file named after `-r` or `-c`)."""
+    kind = (kind or manifest_kind(path)) if path.exists() else None
     if kind is None:
         return None, []
     problems: list[str] = []
     try:
-        if kind == "requirements":
-            return _parse_requirements_txt(path, problems), problems
+        if kind in ("requirements", "constraints"):
+            return _parse_requirements_txt(path, problems, kind == "constraints"), problems
+        if kind == "pyproject":
+            return _parse_pyproject_toml(path, problems), problems
         specs = _PARSERS[kind](path)
-        if not specs and kind not in ("pyproject", "package_json", "package_lock") \
+        if not specs and kind not in ("package_json", "package_lock") \
                 and _holds_more(kind, _read_text(path)):
             raise ManifestUnreadable("it is not written in a way stillrunning can read")
         return specs, problems

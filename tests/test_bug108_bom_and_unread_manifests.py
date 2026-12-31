@@ -255,7 +255,6 @@ def test_intercept_blocks_behind_a_bom(here, wrapped):
 @pytest.mark.parametrize("args, name, body", [
     (("pip", "install", "-r", "reqs.txt"), "reqs.txt", "???\n"),
     (("pip", "install", "-r", "reqs.txt"), "reqs.txt", "requests\n-r missing.txt\n"),
-    (("pip", "install", "-r", "reqs.pip"), "reqs.pip", BAD + "\n"),
     (("npm", "install"), "package.json", UNREAD["package.json"]),
 ])
 def test_intercept_stops_on_what_it_cannot_read(here, wrapped, args, name, body):

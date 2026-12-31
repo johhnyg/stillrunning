@@ -376,7 +376,8 @@ spellings (each one is a test):
 | A one-letter look-alike of a popular name (`reqeusts`) | Blocked if listed, otherwise asked about, even when every check passed and even with `STILLRUNNING_ALLOW_UNVERIFIED=1`. Long-established packages that only look like one (`preact`, `boto`) are not asked about; `stillrunning allow <name>` stops the question for any other |
 | A name that is not on the registry (an AI-invented name) | Asked about, even with `STILLRUNNING_ALLOW_UNVERIFIED=1`; a private package: `stillrunning allow <name>` |
 | A listed **version** (`litellm==1.82.8`, `axios@1.14.1`) | Blocked; a range or tag for such a package is asked about |
-| A requirements file, in this folder or one reached by `cd` / `pushd` / a subshell | Every name in it is looked up |
+| A requirements file, in this folder or one reached by `cd` / `pushd` / a subshell | Every name in it, and in the files it includes, is looked up; a line it cannot read is asked about |
+| A constraints file (`-c`, `PIP_CONSTRAINT`) | Its pins are not installs; a `-r` file it names is looked up, a web address or custom index in it is asked about |
 | Clustered flags (`pip install -Ur requirements.txt`), notebook cells (`!pip`, `%pip`) | Read correctly |
 | Behind `sudo -n`, `env`, `time -p`, `nohup`, `xargs`, `poetry run`, `uv run`, any other prefix | Looked up |
 | Inside `sh -c '…'`, `bash -euo pipefail <<EOF`, `eval`, a pipe into a shell, a variable holding the command | Looked up |
@@ -721,7 +722,9 @@ What it does not cover, stated plainly.
   0.1 s per line, at most 90 s),
   and stops asking once its first 8 checks all find OSV.dev unreachable; a
   check that did not finish is "not checked", never a pass. A file, or a line
-  of a requirements file, that it cannot read is "couldn't check": exit 1. An install that names a range, a tag or `--pre` is held
+  of a requirements file, that it cannot read is "couldn't check": exit 1. So is
+  a requirements file that uses a custom package index (`https://pypi.org/simple`
+  is the default, not a custom one). An install that names a range, a tag or `--pre` is held
   when any version of that package has a critical vulnerability, because the
   version it would fetch cannot be worked out. `STILLRUNNING_ALLOW_UNVERIFIED=1`
   lets a "could not run" hold through (with a warning), never a hold for a
