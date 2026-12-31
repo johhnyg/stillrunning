@@ -2861,6 +2861,7 @@ class _Result:
         self.unverifiable = []  # {"kind", "raw"}  → ask the user
         self.notes = []         # plain strings → shown, never block
         self.uncertain = False  # a flag in force changes which version resolves
+        self.open_files = []    # the requirements files being read, outermost first
         self.cwd = None
         self.exists = os.path.exists
         self.written = set()    # files this same command writes before/around the install
@@ -3267,6 +3268,10 @@ def _read_requirements(path, cwd, res, depth, read_file, raw):
         return
     full = path if os.path.isabs(path) else os.path.join(cwd or ".", path)
     full = os.path.expanduser(full)
+    same = os.path.normcase(os.path.normpath(full))
+    if same in res.open_files:
+        res.ask("requirements_unread", raw)     # it includes itself: a loop
+        return
     if res.changed_here(full):
         # Reading it now would judge the old contents, not what gets installed.
         res.ask("file_changed", raw)
@@ -3275,10 +3280,49 @@ def _read_requirements(path, cwd, res, depth, read_file, raw):
     except (OSError, UnicodeDecodeError, ValueError):
         res.ask("requirements_unread", raw)
         return
-    _parse_requirements_text(text, os.path.dirname(full), cwd, res, depth, read_file, raw)
+    res.open_files.append(same)
+    try:
+        _parse_requirements_text(text, os.path.dirname(full), cwd, res, depth, read_file, raw)
+    finally:
+        res.open_files.pop()
+
+
+def is_requirement_flag(flag):
+    """`-r`, `--requirement` or a short form pip accepts for it: `--requirem`,
+    `--requireme`, … (`--require` could also be `--require-hashes`)."""
+    return flag == "-r" or (flag.startswith("--requirem") and "--requirement".startswith(flag))
+
+
+def included_files(line):
+    """The requirements files that an option line of a requirements file names,
+    wherever they stand on it (`--pre -r more.txt`). None when that cannot be
+    told. Also used by manifest.py (BUG-118)."""
+    line = line.rstrip("\\")            # goes on on the next line (`--hash=… \\`)
+    if not re.search(r"""-r|['"\\]""", line):
+        return []
+    import shlex
+    try:
+        words = shlex.split(line)       # as pip does
+    except ValueError:
+        return None
+    found = []
+    for at, word in enumerate(words):
+        flag, eq, value = word.partition("=")
+        if not is_requirement_flag(flag):
+            if not word.startswith("-r"):
+                continue
+            eq, value = "=", word[2:]   # `-rmore.txt`
+        if not eq:
+            value = words[at + 1] if at + 1 < len(words) else ""
+        if not value:
+            return None
+        found.append(value)
+    return found
 
 
 def _parse_requirements_text(text, base, cwd, res, depth, read_file, raw):
+    if text.startswith("\ufeff"):
+        text = text[1:]     # a byte order mark: pip skips one too (BUG-108)
     for line in text.replace("\\\n", " ").splitlines():
         line = re.split(r"(?:^|\s)#", line, maxsplit=1)[0].strip()   # pip: a comment is `#` after whitespace
         if not line or line.startswith("#"):
@@ -3288,10 +3332,15 @@ def _parse_requirements_text(text, base, cwd, res, depth, read_file, raw):
             return
         parts = line.split()
         flag = parts[0].split("=", 1)[0]
-        if flag in ("-r", "--requirement"):
-            nested = parts[1] if len(parts) > 1 else parts[0].split("=", 1)[-1]
-            _read_requirements(os.path.join(base, nested), cwd, res, depth + 1, read_file, raw)
-        elif flag in _PIP_INDEX_FLAGS or flag == "--trusted-host":
+        if line.startswith("-"):
+            nested = included_files(line)
+            if nested is None:
+                res.ask("unparsed", raw)
+            elif nested and any(part.split("=", 1)[0] in _VERSION_SHIFT_FLAGS for part in parts):
+                res.uncertain = True        # `--pre -r more.txt`
+            for name in nested or ():
+                _read_requirements(os.path.join(base, name), cwd, res, depth + 1, read_file, raw)
+        if flag in _PIP_INDEX_FLAGS or flag == "--trusted-host":
             res.ask("custom_index", raw)
         elif flag in ("-e", "--editable"):
             target = parts[1] if len(parts) > 1 else ""
@@ -3372,7 +3421,7 @@ def _parse_pip_args(args, res, cwd, read_file, raw, poetry=False, uv=False):
                 res.ask("custom_index", raw)
                 saw_target = True
                 takes = "skip"
-            elif flag in ("-r", "--requirement", "--requirements", "--with-requirements"):
+            elif is_requirement_flag(flag) or flag in ("--requirements", "--with-requirements"):
                 takes = "req"
             elif flag in ("-e", "--editable", "--with-editable"):
                 takes = "editable"

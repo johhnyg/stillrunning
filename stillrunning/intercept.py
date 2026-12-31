@@ -18,6 +18,7 @@ from stillrunning.apibase import api_base, api_url
 from stillrunning._statedir import ensure_dir
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -404,6 +405,7 @@ def extract_packages_and_manifests(args: list, manager: str) -> tuple[list, list
     manifests = []
     skip_next = False
     editable_next = False
+    from stillrunning.claude_hook import is_requirement_flag
 
     for i, arg in enumerate(args):
         if skip_next:
@@ -414,16 +416,16 @@ def extract_packages_and_manifests(args: list, manager: str) -> tuple[list, list
             continue
 
         if arg.startswith("-"):
-            if arg in ("-r", "--requirement"):
-                skip_next = True
-                if i + 1 < len(args):
-                    manifests.append(Path(args[i + 1]))
+            flag, _, value = arg.partition("=")
+            # `-r FILE`, `-rFILE`, and with pip's switches written before it: `-Ur FILE`
+            short = re.match(r"-[UqvIhVy]*r(.*)" if manager in ("pip", "pip3", "uv") else r"-r(.*)", arg)
+            if short or is_requirement_flag(flag):
+                value = short.group(1) if short else value
+                skip_next = not value
+                if value or i + 1 < len(args):
+                    manifests.append(Path(value or args[i + 1]))
             elif arg in ("-e", "--editable"):
                 editable_next = True
-            elif arg.startswith("-r"):
-                manifests.append(Path(arg[2:]))
-            elif arg.startswith("--requirement="):
-                manifests.append(Path(arg.split("=", 1)[1]))
             continue
 
         if arg in ("install", "i", "add", "ci", "create", "pip"):
@@ -439,6 +441,20 @@ def extract_packages_and_manifests(args: list, manager: str) -> tuple[list, list
             packages.append(pkg.lower())
 
     return packages, manifests
+
+
+def _read_manifest(path: Path, unread: list) -> list:
+    """The packages a manifest names. What could not be read is printed and
+    added to `unread`, in the form of a _check_packages warning."""
+    from stillrunning.manifest import read_manifest
+    specs, problems = read_manifest(path)
+    if specs is None:
+        problems = [f"{path.name}: not a kind of file stillrunning can read"]
+    if problems:
+        reason = "; ".join(problems)
+        unread.append((path.name, reason, "UNVERIFIED"))
+        print(f"{YELLOW}⚠ NOT CHECKED{RESET} — {reason}")
+    return specs or []
 
 
 def _check_packages(packages: list, ecosystem: str) -> tuple[list, list]:
@@ -510,14 +526,14 @@ def main():
         sys.exit(result.returncode)
 
     packages, manifests = extract_packages_and_manifests(args, manager)
+    unread = []     # manifests that could not be (fully) read: a person decides (BUG-108)
 
     if manifests:
         try:
-            from stillrunning.manifest import parse_manifest
             for manifest_path in manifests:
                 if manifest_path.exists():
                     print(f"[stillrunning] Scanning {manifest_path}...")
-                    specs = parse_manifest(manifest_path)
+                    specs = _read_manifest(manifest_path, unread)
                     for spec in specs:
                         if not spec.is_local and not spec.is_url and not spec.is_git:
                             packages.append(spec.name)
@@ -527,18 +543,18 @@ def main():
     if not packages and not manifests:
         cwd = Path.cwd()
         try:
-            from stillrunning.manifest import find_manifest_in_dir, parse_manifest
+            from stillrunning.manifest import find_manifest_in_dir
             manifest = find_manifest_in_dir(cwd)
             if manifest:
                 print(f"[stillrunning] Scanning {manifest}...")
-                specs = parse_manifest(manifest)
+                specs = _read_manifest(manifest, unread)
                 for spec in specs:
                     if not spec.is_local and not spec.is_url and not spec.is_git:
                         packages.append(spec.name)
         except ImportError:
             pass
 
-    if not packages:
+    if not packages and not unread:
         result = subprocess.run([manager_path] + original_args)
         sys.exit(result.returncode)
 
@@ -548,6 +564,7 @@ def main():
         print(f"[stillrunning] Checking {len(packages)} packages...")
 
     blocked, warnings = _check_packages(packages, ecosystem)
+    warnings += unread
 
     scans_used = _increment_scan_usage(len(packages))
     _show_upgrade_prompt(scans_used)

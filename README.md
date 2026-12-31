@@ -718,7 +718,8 @@ What it does not cover, stated plainly.
   for up to 8 packages at once under one limit for the whole file (30 s plus
   0.1 s per line, at most 90 s),
   and stops asking once its first 8 checks all find OSV.dev unreachable; a
-  check that did not finish is "not checked", never a pass. An install that names a range, a tag or `--pre` is held
+  check that did not finish is "not checked", never a pass. A file, or a line
+  of a requirements file, that it cannot read is "couldn't check": exit 1. An install that names a range, a tag or `--pre` is held
   when any version of that package has a critical vulnerability, because the
   version it would fetch cannot be worked out. `STILLRUNNING_ALLOW_UNVERIFIED=1`
   lets a "could not run" hold through (with a warning), never a hold for a

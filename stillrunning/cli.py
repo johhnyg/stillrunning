@@ -920,7 +920,7 @@ def _scan_manifest(path_str: str) -> int:
         return 2
 
     try:
-        from .manifest import parse_manifest_strict
+        from .manifest import read_manifest
     except ImportError as e:
         print(f"\033[91mERROR\033[0m: Could not import manifest module: {e}")
         return EXIT_ERROR
@@ -928,12 +928,17 @@ def _scan_manifest(path_str: str) -> int:
     print(f"Scanning manifest: {path}")
     print()
 
-    specs = parse_manifest_strict(path)
+    specs, problems = read_manifest(path)
     if specs is None:
         print(f"\033[91mERROR\033[0m: {path.name} is not a kind of file stillrunning can read "
               f"(requirements files, pyproject.toml, Pipfile, package.json, package-lock.json, "
               f"pnpm-lock.yaml, environment.yml, pixi.toml). Nothing was checked [exit {EXIT_USAGE}]")
         return EXIT_USAGE
+    for problem in problems:
+        print(f"Couldn't check: {problem}")
+    if problems and not specs:
+        print(f"Nothing was checked. That is not a pass [exit {EXIT_ERROR}]")
+        return EXIT_ERROR
     if not specs:
         print(f"No packages found in {path.name}")
         return 0
@@ -968,8 +973,8 @@ def _scan_manifest(path_str: str) -> int:
     results = [(pkg, _with_cve(outcome, finding)) for (pkg, outcome), finding in zip(results, findings)]
 
     counts = {"no known threat": 0, "blocked": 0, "suspicious": 0, "need approval": 0,
-              "not on the registry": 0, "not checked": not_checked_extra}
-    worst = EXIT_CLEAN
+              "not on the registry": 0, "not checked": not_checked_extra + len(problems)}
+    worst = EXIT_ERROR if problems else EXIT_CLEAN
     # a line a person must decide on (14) outranks one that could not be checked
     # (1/12): STILLRUNNING_ALLOW_UNVERIFIED lets a wrapper go on after 1, never 14
     rank = {EXIT_CLEAN: 0, EXIT_ERROR: 2, EXIT_RATE_LIMITED: 2,
