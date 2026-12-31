@@ -9,9 +9,15 @@ import logging
 import os
 import random
 import re
+import socket
 import sys
 import tempfile
 from pathlib import Path
+
+try:
+    import pytest
+except ImportError:         # run by hand on a Python without pytest
+    pytest = None
 
 if __name__ == "__main__":
     sys.path.insert(0, os.getcwd())
@@ -31,7 +37,7 @@ VALUES = ["bad.txt", "./bad.txt", '"bad.txt"', "'bad.txt'", "ba\\d.txt", "c.txt"
           "utf7.txt", EVIL, "https://pypi.org/simple", ":all:", "fast-deps", BAD, "x=y", "-r", "--pre", "${BAD}", ""]
 ENDS = ["\n"] * 12 + ["\r\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
 SPACES = [" "] * 8 + ["  ", "\t", "\xa0", "\x0b", "\\ "]
-ROUNDS = 8000
+ROUNDS = 4000       # in every run; the full runs are marked slow: python -m pytest -m slow
 
 
 def _option(rnd):
@@ -71,11 +77,17 @@ def _body(rnd):
     return (b"\xef\xbb\xbf" if rnd.random() < 0.1 else b"") + raw
 
 
+def _refuse(*args, **kwargs):
+    raise OSError("no network in tests")
+
+
 def _pip_reads(path):
     """→ (does pip install BAD, does it use another server), or None when it refuses the file."""
     from pip._internal.network.session import PipSession
     from pip._internal.req import req_file
-    parser = req_file.RequirementsFileParser(PipSession(), req_file.get_line_parser(None))
+    session = PipSession()
+    session.request = _refuse           # `-r https://…`: pip would download it
+    parser = req_file.RequirementsFileParser(session, req_file.get_line_parser(None))
     bad = other = False
     try:
         for line in parser.parse(path, False):
@@ -128,8 +140,29 @@ def _misses(rounds, seed=20261231):
 
 def test_nothing_pip_reads_is_missed():
     found, judged = _misses(ROUNDS)
-    assert min(judged) > 50, judged           # the judge saw enough of both kinds
+    assert min(judged) > 20, judged           # the judge saw enough of both kinds
     assert not found, (len(found), found[:5])
+
+
+def test_the_judge_stays_off_the_network(monkeypatch):
+    """`-r https://pypi.org/simple` made pip download PyPI's whole index, 55 times
+    in one run: the "built wheel" job was stopped after 15 minutes."""
+    asked = []
+
+    def lookup(host, *args, **kwargs):
+        asked.append(host)
+        raise OSError("no network in tests")
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    _misses(500)
+    assert not asked, asked[:5]
+
+
+if pytest:
+    @pytest.mark.slow
+    @pytest.mark.parametrize("seed", range(1, 7))
+    def test_nothing_pip_reads_is_missed_full_run(seed):
+        found, _ = _misses(20000, seed)
+        assert not found, (len(found), found[:5])
 
 
 if __name__ == "__main__":
