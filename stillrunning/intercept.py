@@ -485,6 +485,44 @@ def extract_packages_and_manifests(args: list, manager: str) -> tuple[list, list
     return packages, manifests
 
 
+def _conda_env(args: list):
+    """`conda env create` and `conda env update` install what a file names (BUG-164).
+    → (the files, what else is named: a web address or somebody's shared environment),
+    or None for any other command."""
+    plain = [at for at, arg in enumerate(args) if not arg.startswith("-")]
+    if [args[at] for at in plain[:1]] != ["env"] or [args[at] for at in plain[1:2]] not in (["create"], ["update"]) \
+            or "-h" in args or "--help" in args:
+        return None
+    files, others, at = [], [], plain[1] + 1
+    while at < len(args):
+        arg = args[at]
+        at += 1
+        flag, attached, value = arg.partition("=")
+        short = re.match(r"-[qvydk]*([fnp])(.*)", arg)
+        if short:
+            flag, attached = "-" + short.group(1), short.group(2)
+            value = attached.lstrip("=")
+        elif not arg.startswith("--"):
+            others += [] if arg.startswith("-") else [arg]
+            continue
+        # a long option may be cut short: `--fi FILE`
+        if flag == "-f" or (len(flag) > 2 and "--file".startswith(flag)):
+            into = files
+        elif flag in ("-n", "-p") or (len(flag) > 3 and any(
+                full.startswith(flag) for full in ("--name", "--prefix", "--solver", "--subdir", "--platform",
+                                                   "--console", "--environment-specifier", "--env-spec"))):
+            into = []
+        else:
+            continue
+        if not attached and at < len(args):
+            value = args[at]
+            at += 1
+        into.append(value)
+    others += [name for name in files if "://" in name]
+    files = [name for name in files if "://" not in name]
+    return files or ([] if others else ["environment.yml"]), others
+
+
 def _names(specs: list, manager: str, unread: list) -> list:
     """`pkg==1.0`, `@scope/pkg@1.0`, `alias@npm:pkg@1.0` … → (name, version part),
     read as the Claude Code hook reads them (BUG-141, BUG-145). What names no
@@ -592,7 +630,8 @@ def main():
         sys.exit(result.returncode)
 
     install_cmds = INSTALL_COMMANDS.get(manager, ("install",))
-    if args[0] not in install_cmds:
+    conda_env = _conda_env(args) if manager == "conda" else None
+    if args[0] not in install_cmds and not conda_env:
         result = subprocess.run([manager_path] + original_args)
         sys.exit(result.returncode)
 
@@ -601,7 +640,7 @@ def main():
     if pip_like:
         args, constraints, servers, groups, scripts = _pip_options(
             args, pip=manager in ("pip", "pip3") or is_uv_pip)
-    packages, manifests = extract_packages_and_manifests(args, manager)
+    packages, manifests = ([], []) if conda_env else extract_packages_and_manifests(args, manager)
     unread = []     # manifests that could not be (fully) read: a person decides (BUG-108)
     packages = _names(packages, manager, unread)
     if servers:
@@ -626,6 +665,15 @@ def main():
     files += [(path, "pyproject") for path in dict.fromkeys(
         Path(name.split(":", 1)[0] if ":" in name else "pyproject.toml") for name in groups)]
     files += [(Path(name), "constraints") for name in constraints]
+    if conda_env:
+        from stillrunning.manifest import _address, _shown
+        files = [(Path(name).expanduser(), "requirements" if name.lower().endswith(".txt") else "conda")
+                 for name in conda_env[0]]
+        for name in conda_env[1]:
+            name = _address(name) or _shown(name)       # never a password in it
+            reason = "it is an environment from the web, which cannot be looked up"
+            unread.append((name, reason, "UNVERIFIED"))
+            print(f"{YELLOW}⚠ NOT CHECKED{RESET} — {name}: {reason}")
 
     if files:
         try:
@@ -635,7 +683,7 @@ def main():
             if len(files) > 1 or named:
                 named += tuple(name for path, kind in files for name in names_in(path, kind))
             for manifest_path, kind in files:
-                if manifest_path.exists() or pip_like:
+                if manifest_path.exists() or pip_like or conda_env:
                     print(f"[stillrunning] Scanning {manifest_path}...")
                     specs = _read_manifest(manifest_path, unread, kind, named)
                     for spec in specs:

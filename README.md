@@ -114,6 +114,7 @@ approval prompt. What each kind of ask means:
 | A custom index, a web address, a git URL or a local file | The source is not the public registry, so the list does not apply. | Approve only sources you trust. |
 | A change to stillrunning's own files or settings, or to where packages download from | Protects the protection: writes to `~/.stillrunning`, Claude Code `settings.json`, stillrunning's code, `STILLRUNNING_*` variables, `pip config`, `.npmrc` and similar. | Approve if you meant to do it. |
 | conda, mamba, pixi, cargo, gem, go, `curl … \| sh` | There is no threat list for these here; nothing was checked. | Your call. |
+| `text handed to a shell` | A shell runs text that can't be read here: from another program, a file that may change, or a variable that isn't set in the command. | Write the command out and run it directly, or approve if you know what the text holds. |
 
 Lockfile installs (`npm ci`, `uv sync`, `poetry install`) are not asked about;
 the hook adds a note that the lockfile's packages were not looked up.
@@ -401,6 +402,7 @@ spellings (each one is a test):
 | conda / mamba / pixi | Asks you (no threat list for these; not checked) |
 | cargo install / gem install / go install | Asks you (not checked) |
 | `curl … \| sh` and similar | Asks you (a script straight from a web address) |
+| Text handed to a shell: `… \| sh`, `xargs sh -c`, `eval "$X"`, `bash <(…)` | Checked like a typed command when it can be read here; asks you when it can't |
 | npm | Intercepted |
 | bun | Intercepted |
 | pnpm | Intercepted |
@@ -764,7 +766,8 @@ What it does not cover, stated plainly.
   (`$PIP install x`), a folder chosen at run time (`cd $DIR && pip install -r
   requirements.txt`), text that is decoded or downloaded and then run
   (`base64 -d | sh`, `curl … | sh`, a script downloaded and run in one
-  command), and inline code that starts an installer (`python -c`, `node -e`,
+  command), other text a shell is handed that can't be read here (`gen.py | sh`,
+  `bash -c "ls $DIR"` when `DIR` isn't set in the same command), and inline code that starts an installer (`python -c`, `node -e`,
   `perl -e`).
 - **Lockfile installs are not looked up.** `npm ci`, `uv sync`, `poetry
   install`, `pdm install` and `pipenv sync` install whatever the lockfile

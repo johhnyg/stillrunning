@@ -714,6 +714,7 @@ def _is_interpreter_folder(dest, cwds, seen):
 _ONE_VAR = re.compile(r"\$(?:\{(\w+|[@*])\}|(\w+|[@*]))")
 # `$B`, `${B}`, `${B:-x}`: (name, operator, its word, name)
 _VAR_USE = re.compile(r"\$(?:\{(\w+|[@*])(?::?([-=?+])([^{}]*))?\}|(\w+|[@*]))")
+_KEPT_VALUES = 8            # of one variable; what has more counts as not known
 _NAME_REPLACERS = {"rm", "unlink", "rmdir", "mv", "ln"}     # act on a link itself, not on what it leads to
 
 
@@ -732,11 +733,14 @@ class _InterpreterNames:
         self.folders = {} if folders is None else folders       # link → the folder it leads to
         self.here = list(here)
         self.changed = False        # an earlier command may have changed files (BUG-129)
+        self.unsure = set()         # variables that may also hold something not known here
+        self.cwds = []              # where the shell may be now, for $PWD
+        self.in_brackets = 0        # how many `(` are open
 
     def inner(self):
         """For a command inside this one (`eval "…"`): its own `cd` stays there."""
         new = _InterpreterNames(self.held, self.links, self.folder, self.values, self.folders, self.here)
-        new.changed = self.changed
+        new.changed, new.unsure, new.cwds = self.changed, self.unsure, self.cwds
         return new
 
     def nested(self, given, cwds):
@@ -747,33 +751,54 @@ class _InterpreterNames:
         new = _InterpreterNames({n for n in self.held if own(n)}, self.links, self.folder,
                                 {n: list(v) for n, v in self.values.items() if own(n)},
                                 self.folders, self.here)
-        new.changed = self.changed
+        new.changed, new.unsure, new.cwds = self.changed, set(self.unsure), self.cwds
         for at, word in enumerate(given):
             new.set(str(at), word, cwds)
             if at and str(at) in new.held:
                 new.held.update("@*")
         return new
 
+    def known(self, name):
+        """The values a variable may have, as far as this command line tells."""
+        own = self.values.get(name) or []
+        if name == "HOME":
+            return [_home()] + [v for v in own if v != _home()]
+        if name == "PWD" and not own:
+            return [c for c in self.cwds if c != _UNKNOWN_CWD][:_KEPT_VALUES]
+        return own
+
+    def not_sure(self, words):
+        """Could a variable in `words` hold something else than `variants` fills in?"""
+        names = [m.group(1) or m.group(4) for w in words if "$" in w for m in _VAR_USE.finditer(w)]
+        return any(name in self.unsure or not self.known(name)
+                   or (name == "PWD" and _UNKNOWN_CWD in self.cwds) for name in names)
+
     def set(self, name, value, cwds):
-        for text in [value] + [v[0] for v in self.variants([value])]:
+        filled = [v[0] for v in self.variants([value])]
+        if "`" in value or self.not_sure([value]) or any("$" in v for v in filled or [value]):
+            self.unsure.add(name)
+        for text in [value] + filled:
             if self.names(text, cwds):
                 self.held.add(name)
             if "$" not in text and "`" not in text and len(text) <= 4096:
-                self.values[name] = (self.values.get(name, []) + [text])[-4:]
+                self.values[name] = self.values.get(name, []) + [text]
+                if len(self.values[name]) > _KEPT_VALUES:
+                    del self.values[name][0]
+                    self.unsure.add(name)
 
     def variants(self, words):
         """`words` with the variables this command line has set filled in, once
         for each value they may have (at most 4); [] when that changes nothing."""
-        if not any("$" in w for w in words) or not (self.values or any("${" in w for w in words)):
+        if not any("$" in w for w in words):
             return []
         out = []
-        for turn in range(4):
+        for turn in range(_KEPT_VALUES):
             more = False
 
             def fill(match):
                 nonlocal more
                 name, use, other = match.group(1) or match.group(4), match.group(2), match.group(3)
-                known = self.values.get(name)
+                known = self.known(name)
                 if use == "+" and known:
                     return other
                 if known:
@@ -860,8 +885,15 @@ class _InterpreterNames:
             assigned += [a for a in args if _ASSIGN.match(a)]
         for name, _, value in (t.partition("=") for t in assigned):
             self.set(name, value, cwds)
-        if program == "for" and args[1:2] == ["in"] and any(self.names(a, cwds) for a in args[2:]):
-            self.held.add(args[0])
+            if self.in_brackets:            # `(T=/tmp); cp x $T`: set for the commands in there only
+                self.unsure.add(name)
+        if program == "for" and args[1:2] == ["in"]:
+            if any(self.names(a, cwds) for a in args[2:]):
+                self.held.add(args[0])
+            for word in args[2:2 + _KEPT_VALUES + 1]:
+                self.set(args[0], word, cwds)
+        elif program in ("read", "mapfile", "readarray", "printf", "getopts", "select"):
+            self.unsure.update(a[2:] if a.startswith("-v") else a for a in args)
 
 
 def _makes_symlink(program, args):
@@ -1908,7 +1940,7 @@ def _copy_words(program, args, feeder):
             elif is_flag(name, "--parents", "--relative"):
                 flags.add("parents")
             elif program == "rsync" and name.startswith("--del"):
-                flags.add("deletes")
+                flags |= {"deletes", "deep"}
             elif arg == "--dry-run" or arg == "--help":
                 return None
             if name == "--files-from":
@@ -1931,7 +1963,7 @@ def _copy_words(program, args, feeder):
         if len(plain) < (1 if feeder else 2):
             return None
         target = plain.pop()
-    if program in ("rsync", "scp") and _REMOTE.match(target):
+    if program in ("rsync", "scp") and re.match(r"rsync://|[^/]*:", _RUN_TIME_PART.sub("x", target)):
         return None
     sources = plain + (["$"] if feeder or "{}" in plain else [])    # `{}`, xargs: any name
     return _CopyWords(target, [s for s in sources if s != "{}"], "deep" in flags or program == "mv",
@@ -1993,16 +2025,61 @@ def _copies_over_us(program, args, cwds, seen, feeder=False):
         return bool(inner) and _prog_name(inner[0]) in _COPY_VALUED and \
             _copies_over_us(_prog_name(inner[0]), inner[1:], cwds, seen)
     words = _copy_words(program, args, feeder) if program in _COPY_VALUED else None
-    if words is None or not (words.deep or words.parents):
-        return False
     home, until = _realpath(_home()), time.monotonic() + ARCHIVE_SECONDS
+    if words is None or not (words.deep or words.parents):
+        return _copies_settings_somewhere(program, args, cwds, home)
     for cwd in cwds:
+        roots = []
         for spot in seen.spots(words.dest, [cwd]):
-            if "$" in spot or "`" in spot:
-                continue
-            root = _realpath(spot)
+            if cwd == _UNKNOWN_CWD or "$" in spot or "`" in spot or re.match(r"~[-+0-9]", words.dest):
+                roots += _may_lead_to_us(words.dest, cwd, home)
+            else:
+                roots.append(_realpath(spot))
+        for root in dict.fromkeys(roots):
             for source in (form for word in words.sources for form in _brace_forms(word)):
                 if _copy_reaches_us(program, source, cwd, root, words, home, until, seen.changed):
+                    return True
+    return False
+
+
+_RUN_TIME_PART = re.compile(r"\$\{[^{}]*\}|\$\w+|\$[@*#?!$-]|`[^`]*`?|\$\(?|^~[-+0-9]\d*")
+
+
+def _may_lead_to_us(dest, cwd, home):
+    """The ones of ~ and ~/.claude that a target only known at run time (`$T`, `$T/`,
+    `/home/$U`, `.` in an unknown folder) could be (BUG-158). `$T/build` is neither."""
+    text = re.sub(r"^(?:~|\$\{?HOME\}?)(?=/|$)", lambda m: home, dest)
+    if not re.match(r"[/$`~]", text):
+        text = os.path.join("$" if cwd == _UNKNOWN_CWD else cwd, text)
+    fixed, at, pattern = "", 0, ""
+    for part in _RUN_TIME_PART.finditer(text):
+        pattern += re.escape(text[at:part.start()]) + "\0"
+        at = part.end()
+    pattern += re.escape(text[at:])
+    pattern = re.sub(r"(?:/|\\\.(?=/|$))+$", "", re.sub(r"/(?:\\\./)+", "/", pattern)) or "/"
+    if "/\\.\\./" in pattern or pattern.endswith("/\\.\\."):
+        pattern = "\0"                          # `$T/..`
+    fixed = re.compile(pattern.replace("\0", ".*"), re.I | re.S)
+    return [spot for spot in (home, os.path.join(home, ".claude"))
+            if fixed.fullmatch(spot) or fixed.fullmatch(spot + "/")]
+
+
+def _copies_settings_somewhere(program, args, cwds, home):
+    """`cp x/settings.json "$T"`: one file with the name of one of ours, into a folder
+    only known at run time."""
+    if program not in ("cp", "install", "scp", "rsync"):
+        return False
+    plain = [a for a in args if not a.startswith("-")]
+    targets = _target_dirs(program, args) or plain[-1:]
+    for dest in targets:
+        for cwd in cwds:
+            if not (_RUN_TIME_PART.search(dest) or (cwd == _UNKNOWN_CWD and not re.match(r"[/~]", dest))) \
+                    or re.match(r"[^/]*:", dest):
+                continue
+            for root in _may_lead_to_us(dest, cwd, home):
+                names = [os.path.basename(a) for a in plain if a != dest]
+                if any(_path_kinds(os.path.join(root, name), [root]) & {"state", "settings", "pkg", "interp"}
+                       for name in names if name not in ("", ".", "..") and not _RUN_TIME_PART.search(name)):
                     return True
     return False
 
@@ -2041,7 +2118,7 @@ def _copy_reaches_us(program, source, cwd, root, words, home, until, changed):
         return True
     if not kinds & {"ancestor", "claude_dir"}:
         return False
-    if (words.deletes and contents) or program == "mv":
+    if words.deletes or program == "mv":
         return True         # `rsync --delete`: what the source lacks goes; `mv -b`: the whole old folder
     if unseen or _GLOB_CHARS.search(path):
         found = None
@@ -2401,7 +2478,7 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
     home = os.path.realpath(_home())
     seen = seen or _InterpreterNames()
     sets_switch = "STILLRUNNING_" in command
-    command, bodies = _strip_heredocs(_decode_ansi_c(re.sub(r"\\\r?\n", "", command)))
+    command, bodies = _strip_heredocs(_as_bash_reads(_NEW_FOLDER.sub("/tmp/.a-new-folder", command)))
     command, inner = _lift_substitutions(command)
     for piece in inner:
         if depth < 3 and _paths_touch_protection(piece, cwds, depth + 1, seen.inner()):
@@ -2423,6 +2500,8 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
         body = bodies.pop(0) if cmd.has_heredoc and bodies else None
         start = _program_index(cmd)
         program = _called_program(cmd, start)
+        seen.cwds = cwds
+        seen.in_brackets += cmd.op.count("(") - cmd.op.count(")")
         seen.learn(cmd, start, program, cwds)
         if number >= find_end:
             if not _PIPE.search(cmd.op):
@@ -2466,7 +2545,9 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                     _unpacks_over_us(program, spelled, cwds, seen):
                 return True
         # with the variables filled in: `$D` alone could hold anything
-        if any(_copies_over_us(program, spelled, cwds, seen, feeder) for spelled in seen.variants(args) or [args]):
+        filled = seen.variants(args)
+        if any(_copies_over_us(program, spelled, cwds, seen, feeder)
+               for spelled in filled + ([args] if not filled or seen.not_sure(args) else [])):
             return True
         for spelled in [cmd.writes] + seen.variants(list(cmd.writes)):
             if any(seen.names(target, cwds) for target in spelled):
@@ -2615,9 +2696,12 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
             if "$" in target and not re.match(r"^\$\{?HOME\}?(/|$)", target) or target == "-":
                 # `B=<venv>/bin; cd $B`: where that leads, for the interpreter only
                 known = [os.path.expanduser(v[0]) for v in seen.variants([target]) if "$" not in v[0]]
+                sure = bool(known) and not seen.not_sure([target])
                 seen.here = [os.path.normpath(os.path.join(c, k)) for k in known
                              for c in [c for c in cwds if c != _UNKNOWN_CWD][:1] or ["/.unknown-folder"]]
-                cwds = [_UNKNOWN_CWD]
+                cwds = ([] if sure else [_UNKNOWN_CWD]) + [
+                    os.path.normpath(os.path.join(c, k)) for k in known for c in cwds if c != _UNKNOWN_CWD or os.path.isabs(k)]
+                cwds = cwds or [_UNKNOWN_CWD]
                 seen.folder = target if "$" in target else None
             elif _UNKNOWN_CWD in cwds and not os.path.isabs(os.path.expanduser(target)) \
                     and not target.startswith("$"):
@@ -2660,7 +2744,7 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                     return True
     # `P=<python>; echo $(rm $P)`: read again now that P is known to be the interpreter
     return depth < 3 and any(
-        (seen.held or seen.variants([piece])) and _paths_touch_protection(piece, cwds, depth + 1, seen.inner())
+        (seen.held or (seen.values and seen.variants([piece]))) and _paths_touch_protection(piece, cwds, depth + 1, seen.inner())
         for piece in inner)
 
 
@@ -2685,7 +2769,8 @@ def touches_protection(command, cwd=None):
         _REALPATHS = {}
     try:
         here = os.path.realpath(cwd) if cwd else os.getcwd()
-        return _paths_touch_protection(command, [here], 0)
+        return _paths_touch_protection(command, [here], 0) or any(
+            _paths_touch_protection(text, [here], 0) for text in _shell_texts(command, here)[0])
     except Exception as exc:    # cannot read the command → fall back to a broad text match
         _warn(f"could not work out which files this command touches ({type(exc).__name__}) — "
               "judged on its text")
@@ -2863,6 +2948,11 @@ EXPLANATIONS = {
         "(for example text passed through base64 and into a shell), so stillrunning cannot "
         "read what would be run or installed. People rarely need this; attackers use it to "
         "hide what a command does. Approve only if you wrote it and know what it contains."),
+    "unread_command": (
+        "This hands text to a shell to run, and stillrunning can't read that text here (it comes "
+        "from another program, a file that may change, or a variable it doesn't know), so what it "
+        "runs or installs was not checked. Write the command out and run it directly, or approve "
+        "if you know what the text holds."),
     "index_config": (
         "This changes where package installers download from (an index or registry setting, "
         "or one of the files that hold it). Whoever runs that server decides what code later "
@@ -3749,7 +3839,7 @@ class _Cmd(list):
 
 
 def _simple_commands(tokens):
-    out, current, in_comment, pending, op = [], _Cmd(), False, None, ""
+    out, current, pending, op = [], _Cmd(), None, ""
 
     def flush(next_op):
         nonlocal current, op
@@ -3788,14 +3878,7 @@ def _simple_commands(tokens):
                 pending = "other"
             continue
         if _is_op(token):
-            if "\n" in token:
-                in_comment = False
             flush(token)
-            continue
-        if in_comment:
-            continue
-        if token.startswith("#") and not current:
-            in_comment = True
             continue
         current.append(token)
     flush("")
@@ -5264,8 +5347,156 @@ def _parse_simple(tokens, res, cwd, env, read_file, exists, depth, feeds_shell=F
 
 _SUBSTITUTION = re.compile(r"\$\(([^()`]*)\)|`([^`]*)`")
 _SUBST_MARK = "$__SUBST__"
+_NEW_FOLDER = re.compile(r"\$\(\s*mktemp\b[^()`;|&<>\n]*\)|`\s*mktemp\b[^()`;|&<>\n]*`")      # never one of ours
 _HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1([^\n]*)\n(.*?)\n[ \t]*\2[ \t]*(?=\n|$)",
                       re.S)
+
+
+_HEREDOC_WORD = re.compile(r"<<(-?)[ \t]*((?:\\.|'[^']*'|\"[^\"]*\"|[^\s;|&()<>'\"\\])+)")
+
+
+def _drop_comments(text):
+    """`text` without the comments bash skips (BUG-157): `#` at the start of a word, up
+    to the end of the line, also when that line ends in a backslash. Not inside quotes,
+    `${…}`, `((…))` or a here-document. Text that can't be followed to its end comes
+    back as it was: nothing that may run is ever dropped."""
+    if "#" not in text:
+        return text
+    out, i, end = [], 0, len(text)
+    inside = []         # the open brackets and quotes: " ( $( ` ${ (( and case
+    in_word, heredocs = False, []
+    while i < end:
+        ch = text[i]
+        top = inside[-1] if inside else ""
+        step = 1
+        if ch == "\\":
+            step = 2
+            in_word = in_word if text[i + 1:i + 2] == "\n" else True
+        elif top == '"' or top == "${":
+            if ch == '"':
+                if top == '"':
+                    inside.pop()
+                    in_word = True
+                else:
+                    inside.append('"')
+            elif ch == "'" and top == "${":
+                if '"' in inside:
+                    return text                 # a quote there or a plain character: depends on the operator
+                step = text.find("'", i + 1) + 1 - i
+            elif ch == "}" and top == "${":
+                inside.pop()
+                in_word = True
+            elif ch == "`":
+                if "`" in inside:
+                    return text
+                inside.append("`")
+                in_word = False
+            elif text.startswith("${", i):
+                inside.append("${")
+                step = 2
+            elif text.startswith("$((", i):
+                inside += ["((", "(("]
+                step = 3
+            elif text.startswith("$(", i):
+                inside.append("$(")
+                in_word, step = False, 2
+        elif ch == "'":
+            if text[i - 1:i] == "$" and in_word:            # $'…' knows \'
+                close = re.compile(r"'(?:[^'\\]|\\.)*'", re.S).match(text, i)
+                step = close.end() - i if close else 0
+            else:
+                step = text.find("'", i + 1) + 1 - i
+            in_word = True
+        elif ch == '"':
+            inside.append('"')
+        elif top == "((":
+            if ch == "(":
+                inside.append("((")
+            elif ch == ")":
+                inside.pop()
+                in_word = True
+        elif ch == "#" and not in_word:
+            stop = re.compile(r"[\n`]" if "`" in inside else r"\n").search(text, i)
+            i = stop.start() if stop else end
+            continue
+        elif ch == "`":
+            if "`" in inside:
+                if top != "`":
+                    return text
+                inside.pop()
+                in_word = True
+            else:
+                inside.append("`")
+                in_word = False
+        elif text.startswith("$((", i):
+            inside += ["((", "(("]
+            step = 3
+        elif text.startswith("${", i):
+            inside.append("${")
+            step = 2
+        elif text.startswith("$(", i) or (ch in "<>" and text[i + 1:i + 2] == "("):
+            inside.append("$(")
+            in_word, step = False, 2
+        elif ch == "$":
+            in_word = True
+            step = 2 if text[i + 1:i + 2] in ("#", "$", "?", "!", "-", "@", "*") else 1
+        elif ch == "(":
+            if text.startswith("((", i) or (in_word and text[i - 1:i] in ("?", "*", "+", "@", "!")):
+                inside.append("((")             # arithmetic, or a pattern such as @(a|b)
+            else:
+                inside.append("(")
+            in_word = False
+        elif ch == ")":
+            if top in ("(", "$("):
+                in_word = inside.pop() == "$("
+            elif top == "case":
+                in_word = False                 # behind a pattern
+            else:
+                return text
+        elif ch == "<" and text.startswith("<<", i) and not text.startswith("<<<", i):
+            named = _HEREDOC_WORD.match(text, i)
+            if not named:
+                return text
+            heredocs.append((named.group(1), re.sub(r"\\(.)|['\"]", r"\1", named.group(2))))
+            step = named.end() - i
+            in_word = True
+        elif ch == "<" and text.startswith("<<<", i):
+            in_word, step = False, 3
+        elif ch == "\n":
+            in_word = False
+            for tabs, word in heredocs:         # the lines of each here-document, as they are
+                while True:
+                    stop = text.find("\n", i + step)
+                    line = text[i + step:stop if stop >= 0 else end]
+                    if (line.lstrip("\t") if tabs else line) == word:
+                        step += len(line)
+                        break
+                    if stop < 0:
+                        return text
+                    step += len(line) + 1
+            heredocs = []
+        elif ch in " \t;|&<>":
+            in_word = False
+        else:
+            word = None if in_word else re.compile(r"(case|esac)(?=[\s;|&()]|$)").match(text, i)
+            if word and word.group() == "esac" and top == "case":
+                inside.pop()
+            elif word and word.group() == "case" and re.search(
+                    r"(?:^|[;|&(`\n]|\b(?:then|do|else|in)|!|\{)\s*$", text[max(0, i - 40):i]):
+                inside.append("case")
+            step = len(word.group()) if word else 1
+            in_word = True
+        if step < 1:
+            return text                         # a quote that is never closed
+        out.append(text[i:i + step])
+        i += step
+    return text if inside or heredocs else "".join(out)
+
+
+def _as_bash_reads(command):
+    """Comments gone, lines that end in a backslash joined, `$'…'` decoded. In that
+    order: a comment ends with its line, whatever stands at the end of it."""
+    return _decode_ansi_c(re.sub(r"\\\r?\n", "", _drop_comments(command)))
 
 
 def _strip_heredocs(command):
@@ -5448,7 +5679,7 @@ _NOTEBOOK_PREFIX = re.compile(r"(?m)^([ \t]*)[!%]{1,2}[ \t]*(?=(?:pip|python|py|
 
 
 def _parse_into(command, res, cwd, env, read_file, exists, depth, output_runs=False):
-    command = _NOTEBOOK_PREFIX.sub(r"\1", _decode_ansi_c(re.sub(r"\\\r?\n", "", command)))
+    command = _NOTEBOOK_PREFIX.sub(r"\1", _as_bash_reads(command))
     command, bodies = _strip_heredocs(command)
     command, inner = _lift_substitutions(command)
     try:
@@ -5581,7 +5812,7 @@ def _collect_writes(command, res, depth=0):
     """Which files does this command itself write (redirections, tee, curl -o,
     wget, cp, mv, sed -i, dd)? An install that reads one of them cannot be
     judged from what the file holds now."""
-    command, _bodies = _strip_heredocs(_decode_ansi_c(re.sub(r"\\\r?\n", "", command)))
+    command, _bodies = _strip_heredocs(_as_bash_reads(command))
     command, inner = _lift_substitutions(command)
     for piece in inner:
         if depth < 3:
@@ -5668,6 +5899,1394 @@ def _default_read(path):
         return handle.read(MAX_READ_CHARS)
 
 
+# ─────────────────────── text that reaches a shell (BUG-166) ───────────────────────
+# `… | sh`, `xargs sh -c`, `eval "$X"`, `bash <(…)`: what runs is text that another part of the
+# command makes. _ShellReader reads the command the way bash does, _ShellText follows each text to
+# the shell that runs it. What can be read is judged like a typed command; what can't, asks.
+# This only adds to the other checks: nothing they find is taken back.
+
+class _Unclear(Exception):
+    """Not something bash would read, or nested too deeply to follow."""
+
+
+class _Node:
+    """kind: "list" (items: (node, separator before it)), "pipe" (items: nodes), "simple" (items: words),
+    or a group: "(", "{", "if", "case", "for", "while", "function" (body: a list; items: words)."""
+
+    def __init__(self, kind, items=None, body=None):
+        self.kind, self.items, self.body = kind, [] if items is None else items, body
+        self.name = ""          # the variable of a `for`
+        self.redirs = []        # (operator, word)
+
+
+_PLAIN_RUN = re.compile(r"[^\s;&|<>()\\'\"$`]+")
+_QUOTED_RUN = re.compile(r"[^\\\"$`]+")
+_BRACED_RUN = re.compile(r"[^\\'\"$`}]+")
+_RESERVED = re.compile(r"(?:if|then|else|elif|fi|while|until|for|select|do|done|case|esac|function|time|coproc|[{}!]|\[\[)"
+                       r"(?=[\s;&|<>()]|$)")
+_REDIRECT = re.compile(r"(\d*|\{\w+\})(&>>|&>|<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)")
+_DEFINES = re.compile(r"[A-Za-z_]\w*(?:\[[^]\s]*\])?\+?=")
+_PARAMETER = re.compile(r"(\w+|[@*#?$!-])(\[[@*]\])?")
+_SEPARATORS = (";;&", ";;", ";&", "&&", "||", ";", "&", "\n")
+
+
+class _ShellReader:
+    """Commands, pipes, loops and words of a bash command. A word is a list of parts:
+    ("lit", text, quoted), ("var", name, quoted, spelling, parts of a default or None),
+    ("sub", node, quoted, spelling), ("in", node) and ("out", node) for `<(…)` and `>(…)`,
+    ("odd", parts inside, quoted, spelling) for `${x/a/b}` and the like, ("scan", parts) for
+    arithmetic, ("array", words)."""
+
+    def __init__(self, text, depth=0):
+        self.t, self.i, self.n, self.depth = text, 0, len(text), depth
+        self.waiting = []           # here-documents whose text starts on the next line
+
+    def parse(self):
+        node = self.commands(())
+        if self.i < self.n:
+            raise _Unclear
+        self.newline_bodies()
+        return node
+
+    def newline_bodies(self):
+        """At the start of a line: the text of the here-documents opened on the line before."""
+        waiting, self.waiting = self.waiting, []
+        for entry, end, quoted, tabs in waiting:
+            lines = []
+            while self.i < self.n:
+                stop = self.t.find("\n", self.i)
+                stop = self.n if stop < 0 else stop
+                line, self.i = self.t[self.i:stop], min(stop + 1, self.n)
+                line = line.lstrip("\t") if tabs else line
+                if line == end:
+                    break
+                lines.append(line + "\n")
+            text = "".join(lines)
+            entry[1] = [("lit", text, True)] if quoted else _ShellReader(text, self.depth + 1).quoted("")
+
+    def blanks(self, lines=False):
+        while self.i < self.n:
+            ch = self.t[self.i]
+            if ch in " \t\r":
+                self.i += 1
+            elif ch == "\\" and self.t[self.i + 1:self.i + 2] == "\n":
+                self.i += 2
+            elif ch == "#":
+                stop = self.t.find("\n", self.i)
+                self.i = self.n if stop < 0 else stop
+            elif ch == "\n" and lines:
+                self.i += 1
+                self.newline_bodies()
+            else:
+                break
+
+    def reserved(self):
+        match = _RESERVED.match(self.t, self.i)
+        return match.group() if match else None
+
+    def expect(self, word):
+        self.blanks(lines=True)
+        if not self.t.startswith(word, self.i):
+            raise _Unclear
+        self.i += len(word)
+
+    def commands(self, ends):
+        self.depth += 1
+        if self.depth > 60:
+            raise _Unclear
+        node, before = _Node("list"), ";"
+        while True:
+            self.blanks()
+            if self.i >= self.n:
+                break
+            if self.t[self.i] == ")":
+                if ")" in ends:
+                    break
+                raise _Unclear
+            mark = next((s for s in _SEPARATORS if self.t.startswith(s, self.i)), None)
+            if mark and not _REDIRECT.match(self.t, self.i):
+                if mark in (";;", ";&", ";;&"):
+                    if ";;" in ends:
+                        break
+                    raise _Unclear
+                self.i += len(mark)
+                if mark == "\n":
+                    self.newline_bodies()
+                if mark != "\n" or before not in ("&&", "||"):
+                    before = mark
+                continue
+            word = self.reserved()
+            if word in ends:
+                break
+            if word in ("then", "else", "elif", "fi", "do", "done", "esac", "}"):
+                raise _Unclear
+            node.items.append((self.pipeline(), before))
+            before = ";"
+        self.depth -= 1
+        return node
+
+    def pipeline(self):
+        node = _Node("pipe")
+        while True:
+            self.blanks(lines=bool(node.items))
+            node.items.append(self.element())
+            self.blanks()
+            if self.t.startswith("|", self.i) and not self.t.startswith("||", self.i):
+                self.i += 2 if self.t.startswith("|&", self.i) else 1
+                continue
+            return node
+
+    def element(self):
+        word = self.reserved()
+        while word in ("!", "time", "coproc"):
+            self.i += len(word)
+            self.blanks()
+            if word == "time" and re.match(r"-p\s", self.t[self.i:self.i + 3]):
+                self.i += 2
+                self.blanks()
+            word = self.reserved()
+        if self.t.startswith("((", self.i):
+            start = self.i
+            parts = self.arithmetic()
+            if parts is not None:
+                node = _Node("simple", [[("lit", ":", False)], [("scan", parts)]])
+                return self.redirects(node)
+            self.i = start
+        if self.t.startswith("(", self.i):
+            self.i += 1
+            node = _Node("(", body=self.commands((")",)))
+            self.expect(")")
+        elif word == "{":
+            self.i += 1
+            node = _Node("{", body=self.commands(("}",)))
+            self.expect("}")
+        elif word == "if":
+            node = _Node("if", body=_Node("list"))
+            while True:
+                self.i += len(word)
+                ends = {"if": ("then",), "elif": ("then",), "then": ("elif", "else", "fi"), "else": ("fi",)}[word]
+                node.body.items += self.commands(ends).items
+                word = self.reserved()
+                if word is None:
+                    raise _Unclear
+                if word == "fi":
+                    self.i += 2
+                    break
+        elif word in ("while", "until"):
+            self.i += len(word)
+            node = _Node("while", body=self.commands(("do",)))
+            self.expect("do")
+            node.body.items += self.commands(("done",)).items
+            self.expect("done")
+        elif word in ("for", "select"):
+            node = self.for_loop(word)
+        elif word == "case":
+            node = self.case()
+        elif word == "[[":
+            node = self.condition()
+        else:
+            if word == "function":
+                self.i += len(word)
+                self.blanks()
+            return self.simple(named=word == "function")
+        return self.redirects(node)
+
+    def for_loop(self, word):
+        self.i += len(word)
+        self.blanks()
+        node = _Node("for")
+        if self.t.startswith("((", self.i):
+            parts = self.arithmetic()
+            if parts is None:
+                raise _Unclear
+            node.items = [[("scan", parts)]]
+        else:
+            name = re.compile(r"[A-Za-z_]\w*").match(self.t, self.i)
+            if not name:
+                raise _Unclear
+            node.name, self.i = name.group(), name.end()
+            self.blanks(lines=True)
+            if re.match(r"in(?=\s|;)", self.t[self.i:self.i + 3]):
+                self.i += 2
+                self.blanks()
+                while self.i < self.n and self.t[self.i] not in ";\n":
+                    node.items.append(self.word())
+                    self.blanks()
+            else:
+                node.items = [[("var", "@", False, "$@", None)]]
+        self.blanks(lines=True)
+        if self.t.startswith(";", self.i):
+            self.i += 1
+        self.blanks(lines=True)
+        opening = self.reserved()
+        if opening not in ("do", "{"):
+            raise _Unclear
+        closing = "done" if opening == "do" else "}"
+        self.i += len(opening)
+        node.body = self.commands((closing,))
+        self.expect(closing)
+        return node
+
+    def case(self):
+        self.i += 4
+        self.blanks()
+        node = _Node("case", [self.word()], _Node("list"))
+        self.expect("in")
+        while True:
+            self.blanks(lines=True)
+            if self.reserved() == "esac":
+                self.i += 4
+                return node
+            if self.t.startswith("(", self.i):
+                self.i += 1
+            while True:
+                self.blanks()
+                if self.i >= self.n or self.t[self.i] not in "|)":
+                    node.items.append(self.word())
+                    continue
+                self.i += 1
+                if self.t[self.i - 1] == ")":
+                    break
+            # one branch runs at most: nothing in it is sure to have happened
+            node.body.items += [(item, "&&") for item, _ in self.commands((";;", "esac")).items]
+            for mark in (";;&", ";;", ";&"):
+                if self.t.startswith(mark, self.i):
+                    self.i += len(mark)
+                    break
+
+    def condition(self):
+        """`[[ … ]]`: `<`, `(`, `&&` and `|` are ordinary text in there."""
+        self.i += 2
+        words = [[("lit", "[[", False)]]
+        while True:
+            self.blanks(lines=True)
+            if self.i >= self.n:
+                raise _Unclear
+            if re.match(r"\]\](?=[\s;&|<>()]|$)", self.t[self.i:self.i + 3]):
+                self.i += 2
+                return _Node("simple", words)
+            if self.t[self.i] in "<>()&|;" and not re.match(r"[<>]\(", self.t[self.i:self.i + 2]):
+                self.i += 1
+                continue
+            words.append(self.word())
+
+    def redirects(self, node):
+        while True:
+            self.blanks()
+            if not self.redirect(node):
+                return node
+
+    def redirect(self, node):
+        if re.match(r"[<>]\(", self.t[self.i:self.i + 2]):
+            return False
+        match = _REDIRECT.match(self.t, self.i)
+        if not match:
+            return False
+        op, self.i = match.group(2), match.end()
+        self.blanks()
+        if op in ("<<", "<<-"):
+            start = self.i
+            word = self.word()
+            spelled = self.t[start:self.i]
+            entry = ["<<<", []]
+            self.waiting.append((entry, "".join(p[1] if p[0] == "lit" else p[3] for p in word if len(p) > 2),
+                                 any(ch in spelled for ch in "'\"\\"), op == "<<-"))
+            node.redirs.append(entry)
+            return True
+        word = self.word()
+        if op == "<<<":
+            word = word + [("lit", "\n", True)]
+        if match.group(1) not in ("", "0", "1") and op not in ("<", "<<<"):
+            op = "other"                # `2>err`, `2>&1`
+        elif op in ("<&", "<>") or (op == "<" and match.group(1) not in ("", "0")):
+            op = "<&" if match.group(1) in ("", "0") else "other"
+        elif op != "<" and op != "<<<":
+            op = ">"
+        node.redirs.append([op, word])
+        return True
+
+    def simple(self, named=False):
+        node = _Node("simple")
+        while True:
+            self.blanks()
+            if self.i >= self.n or self.redirect(node):
+                if self.i >= self.n:
+                    break
+                continue
+            ch = self.t[self.i]
+            if ch == "(" or (named and node.items):
+                if len(node.items) != 1:
+                    raise _Unclear
+                if ch == "(":
+                    self.i += 1
+                    self.expect(")")
+                self.blanks(lines=True)
+                return _Node("function", body=_Node("list", [(self.element(), ";")]))
+            if ch in ";&|)\n":
+                break
+            node.items.append(self.word())
+        if not node.items and not node.redirs:
+            raise _Unclear
+        return node
+
+    def word(self):
+        parts, start = [], self.i
+        while self.i < self.n:
+            ch = self.t[self.i]
+            if ch in "<>" and self.t[self.i + 1:self.i + 2] == "(" and not parts:
+                self.i += 2
+                parts.append(("in" if ch == "<" else "out", self.commands((")",))))
+                self.expect(")")
+            elif ch == "(" and parts and self.i > start and (
+                    self.t[self.i - 1] in "?*+@!" or _DEFINES.fullmatch(self.t[start:self.i])):
+                self.i += 1
+                if self.t[self.i - 2] != "=":           # extglob: @(a|b)
+                    depth, begin = 1, self.i - 1
+                    while depth and self.i < self.n:
+                        depth += {"(": 1, ")": -1}.get(self.t[self.i], 0)
+                        self.i += 1
+                    parts.append(("lit", self.t[begin:self.i], False))
+                    continue
+                words = []
+                while True:
+                    self.blanks(lines=True)
+                    if self.i >= self.n:
+                        raise _Unclear
+                    if self.t[self.i] == ")":
+                        self.i += 1
+                        break
+                    words.append(self.word())
+                parts.append(("array", words))
+            elif ch in " \t\r\n;&|<>()":
+                break
+            elif ch == "\\":
+                if self.t[self.i + 1:self.i + 2] != "\n":
+                    parts.append(("lit", self.t[self.i + 1:self.i + 2], True))
+                self.i += 2
+            elif ch == "'":
+                stop = self.t.find("'", self.i + 1)
+                if stop < 0:
+                    raise _Unclear
+                parts.append(("lit", self.t[self.i + 1:stop], True))
+                self.i = stop + 1
+            elif ch == '"':
+                self.i += 1
+                parts.append(("lit", "", True))
+                parts += self.quoted('"')
+            elif ch in "$`":
+                parts += self.expansion(False)
+            else:
+                run = _PLAIN_RUN.match(self.t, self.i)
+                parts.append(("lit", run.group(), False))
+                self.i = run.end()
+        if self.i == start:
+            raise _Unclear
+        return parts
+
+    def quoted(self, end):
+        """Up to the closing `"`, or the whole text (end == "") of a here-document."""
+        parts = []
+        while self.i < self.n:
+            ch = self.t[self.i]
+            if ch == '"':
+                self.i += 1
+                if end:
+                    return parts
+                parts.append(("lit", '"', True))
+            elif ch == "\\":
+                after = self.t[self.i + 1:self.i + 2]
+                if after != "\n":
+                    parts.append(("lit", after if after and after in '$`\\' + end else "\\" + after, True))
+                self.i += 2
+            elif ch in "$`":
+                parts += self.expansion(True)
+            else:
+                run = _QUOTED_RUN.match(self.t, self.i)
+                parts.append(("lit", run.group(), True))
+                self.i = run.end()
+        if end:
+            raise _Unclear
+        return parts
+
+    def expansion(self, quoted):
+        start = self.i
+        if self.t[start] == "`":
+            match = re.compile(r"`((?:[^`\\]|\\.)*)`", re.S).match(self.t, start)
+            if not match or self.depth > 50:
+                raise _Unclear
+            self.i = match.end()
+            inner = re.sub(r"\\([`\\$\"])" if quoted else r"\\([`\\$])", r"\1", match.group(1))
+            return [("sub", _ShellReader(inner, self.depth + 1).parse(), quoted, match.group())]
+        after = self.t[start + 1:start + 2]
+        if after == "'" and not quoted:
+            match = _ANSI_C.match(self.t, start)
+            if not match:
+                raise _Unclear
+            self.i = match.end()
+            return [("lit", _decode_ansi_c(match.group())[1:-1].replace("'\\''", "'"), True)]
+        if after == '"' and not quoted:
+            self.i += 1
+            return []
+        if self.t.startswith("$((", start):
+            self.i += 1
+            parts = self.arithmetic()
+            if parts is not None:
+                return [("scan", parts), ("lit", "0", quoted)]
+            self.i = start
+        if after == "(":
+            self.i += 2
+            node = self.commands((")",))
+            self.expect(")")
+            return [("sub", node, quoted, self.t[start:self.i])]
+        if after == "{":
+            return self.braced(quoted)
+        match = re.compile(r"[A-Za-z_]\w*|[0-9@*#?$!-]").match(self.t, start + 1)
+        if not match:
+            self.i += 1
+            return [("lit", "$", quoted)]
+        self.i = match.end()
+        if match.group() in "#?$!":
+            return [("lit", "0", quoted)]                   # a number
+        return [("var", match.group(), quoted, self.t[start:self.i], None)]
+
+    def arithmetic(self):
+        """`((…))`, from the first bracket: the parts in it, or None when it is something else."""
+        at, depth = self.i + 2, 2
+        while at < self.n and depth:
+            depth += {"(": 1, ")": -1}.get(self.t[at], 0)
+            at += 1
+            if depth == 1 and self.t[at:at + 1] != ")":
+                return None                                 # `((a); (b))`, `$((a) | b)`
+        if depth:
+            return None
+        inner = self.t[self.i + 2:at - 2]
+        self.i = at
+        return _ShellReader(inner, self.depth + 1).quoted("") if "$" in inner or "`" in inner else []
+
+    def braced(self, quoted):
+        """`${…}`"""
+        start = self.i
+        self.i += 2
+        self.depth += 1
+        if self.depth > 60:
+            raise _Unclear
+        lead = self.t[self.i:self.i + 1]
+        if lead in ("#", "!") and self.t[self.i + 1:self.i + 2] != "}":
+            self.i += 1
+        else:
+            lead = ""
+        match = _PARAMETER.match(self.t, self.i)
+        if not match:
+            raise _Unclear
+        self.i = match.end()
+        use = self.t[self.i:self.i + 2] if self.t[self.i:self.i + 1] == ":" else self.t[self.i:self.i + 1]
+        use = "" if use == "}" else use
+        default = use in (":-", "-", ":=", "=")
+        if default:
+            self.i += len(use)
+        parts = []
+        while True:
+            if self.i >= self.n:
+                raise _Unclear
+            ch = self.t[self.i]
+            if ch == "}":
+                self.i += 1
+                break
+            if ch == "\\":
+                parts.append(("lit", self.t[self.i + 1:self.i + 2], True))
+                self.i += 2
+            elif ch == "'" and not quoted:
+                stop = self.t.find("'", self.i + 1)
+                if stop < 0:
+                    raise _Unclear
+                parts.append(("lit", self.t[self.i + 1:stop], True))
+                self.i = stop + 1
+            elif ch == '"':
+                self.i += 1
+                parts += self.quoted('"')
+            elif ch in "$`":
+                parts += self.expansion(quoted)
+            elif ch == "'":
+                parts.append(("lit", ch, True))
+                self.i += 1
+            else:
+                run = _BRACED_RUN.match(self.t, self.i)
+                parts.append(("lit", run.group(), quoted))
+                self.i = run.end()
+        self.depth -= 1
+        spelled, name = self.t[start:self.i], match.group(1)
+        if lead == "#" or (not lead and not parts and name in "#?$!"):
+            return [("lit", "0", quoted)]
+        if lead or (parts and not default) or (use and not default):
+            return [("odd", parts, quoted, spelled)]
+        return [("var", name, quoted and match.group(2) is None, spelled, parts if default else None)]
+
+
+class _Value:
+    """What a word, a variable or a program's output may be. `sure`: nothing but the options.
+    `names`: file names from a program that lists files. `given`: read from text nobody knows."""
+    __slots__ = ("options", "sure", "names", "given")
+
+    def __init__(self, options=("",), sure=True, names=False, given=False):
+        self.options, self.sure, self.names, self.given = tuple(options)[:8], sure, names, given
+        if len(options) > 8:
+            self.sure = False
+        if any(len(o) > MAX_COMMAND_CHARS for o in self.options):       # too long to follow
+            self.options, self.sure = ("",), False
+
+
+class _Field(str):
+    """One word as the program gets it. `plain`: written out in the command, no variable in it."""
+    sure = plain = True
+    names = given = False
+    split = False               # an unknown value without quotes: may be several words
+    source = None               # the output of its `<(…)`
+
+
+class _Shell:
+    """What a shell holds: its variables and its folder (None: not known)."""
+
+    def __init__(self, cwd, held=None):
+        self.cwd, self.held, self.loose = cwd, {} if held is None else held, 0
+
+    def copy(self):
+        new = _Shell(self.cwd, dict(self.held))
+        new.loose = self.loose
+        return new
+
+    def put(self, name, value):
+        old = self.held.get(name)
+        if old is not None and self.loose:      # in a loop or behind `&&`: it may hold either
+            options = old.options + tuple(o for o in value.options if o not in old.options)
+            value = _Value(options, old.sure and value.sure, False, old.given or value.given)
+        self.held[name] = value
+
+    def get(self, name):
+        if name in self.held:
+            return self.held[name]
+        if name == "HOME":
+            return _Value((_home(),))
+        if name == "PWD" and self.cwd:
+            return _Value((self.cwd,))
+        if name == "USER" and os.environ.get("USER"):
+            return _Value((os.environ["USER"],))
+        return None
+
+
+_TEXT_HINT = re.compile(r"(?<![A-Za-z0-9_])(?:(?:ba|z|da|k|a|fi)?sh|eval|xargs|parallel|source|read|mapfile|readarray|env|at|batch"
+                        r"|su|sudo|doas|runuser|script|flock|sg|watch|trap|SHELL)(?![A-Za-z0-9_])|(?:^|[;&|(\s])\.\s|[$`*?{]")
+_SHELL_WORD = re.compile(r"(?<![\w.-])(?:(?:ba|z|da|k|a|fi)?sh|eval|xargs|parallel)(?![\w.-])")
+_BEFORE_PROGRAM = {"sudo", "doas", "env", "command", "exec", "time", "nice", "nohup", "builtin", "timeout", "gtimeout",
+                   "stdbuf", "ionice", "caffeinate", "unbuffer", "setsid", "busybox", "strace", "ltrace", "chrt", "unshare"}
+_LISTS_FILES = {"ls", "find", "fd", "fdfind"}
+_KEEPS_LINES = {"sort", "uniq", "head", "tail", "grep", "egrep", "fgrep", "rg", "tac"}
+_SAYS_NOTHING = {"cd", "true", ":", "set", "shopt", "sleep", "mkdir", "rm", "cp", "mv", "touch", "chmod", "unset", "test", "[",
+                 "[[", "exit", "return", "wait", "alias", "false", "break", "continue", "shift", "umask"}
+_TAKES_SCRIPT = {"su", "runuser", "script", "flock", "sg"}          # `… -c 'text'`
+_PARALLEL_VALUED = {"-j", "-P", "--jobs", "--max-procs", "-n", "-N", "-L", "-l", "-S", "--sshlogin", "-I", "-C", "--colsep", "-a",
+                    "--arg-file", "--delay", "--retries", "--timeout", "--joblog", "--results", "--tmpdir", "--wd", "--workdir",
+                    "--load", "--memfree", "--tagstring", "-d", "--delimiter", "--halt"}
+# Shell setup lines a person runs with `eval "$(…)"`. Only exactly these.
+_SETUP_LINES = {"ssh-agent", "ssh-agent -s", "conda shell.bash hook", "conda shell.zsh hook", "conda shell.posix hook", "pyenv init -",
+                "pyenv init --path", "pyenv init - bash", "pyenv init - zsh", "pyenv virtualenv-init -", "direnv hook bash",
+                "direnv hook zsh", "direnv export bash", "direnv export zsh", "brew shellenv", "/opt/homebrew/bin/brew shellenv",
+                "/usr/local/bin/brew shellenv", "/home/linuxbrew/.linuxbrew/bin/brew shellenv"}
+_REPLACED = re.compile(r"\b(?:ssh-agent|conda|pyenv|direnv|brew)\s*\(|\bfunction\b|\balias\b|\bPATH=|\bhash\b")
+_SAFE_WORD = re.compile(r"[\w@%+=:,./*?\[\]{}~^-]+")
+_TEXTS_KEPT, _TEXT_STEPS = 200, 20000
+
+
+def _typed(fields):
+    """The words as a person would type them."""
+    import shlex
+    return " ".join(str(f) if _SAFE_WORD.fullmatch(f) else shlex.quote(f) if f.sure else '"%s"' % f.replace('"', "")
+                    for f in fields)
+
+
+class _ShellText:
+    """Runs a command in the mind only: which texts does a shell get to run? → texts, unread"""
+
+    def __init__(self, command, cwd, read_file=None):
+        self.whole, self.start = command, cwd
+        self.read_file = read_file or _default_read
+        self.texts, self.unread, self.steps, self.depth = [], False, 0, 0
+        self.changed = False                            # an earlier command may have changed files
+        self.replaced = bool(_REPLACED.search(_squash(command)))
+
+    def find(self):
+        if not _TEXT_HINT.search(_squash(self.whole)):
+            return self
+        try:
+            self.commands(_ShellReader(self.whole).parse(), _Value(), _Shell(self.start))
+        except (_Unclear, RecursionError):
+            self.unclear(self.whole)
+        except Exception as exc:        # a mistake in here must not undo what the other checks found
+            _warn(f"could not follow the text handed to a shell ({type(exc).__name__}) — asking")
+            self.unread = True
+        return self
+
+    def unclear(self, text):
+        if _SHELL_WORD.search(_squash(text)):
+            self.unread = True
+
+    # ── running a text ──
+    def keep(self, text, env):
+        """Judge this text like a typed command, in the folder and with the variables it runs with."""
+        if not text.strip():
+            return
+        lead = []
+        for name in dict.fromkeys(re.findall(r"\$\{?([A-Za-z_]\w*)", text)):
+            value = env.held.get(name)
+            lead += [f"{name}={_typed([_Field(o)])}" for o in value.options if "$" not in o] if value else []
+        if env.cwd != self.start:
+            lead.append("cd " + (_typed([_Field(env.cwd)]) if env.cwd else '"$SOMEWHERE"'))
+        text = "\n".join(lead + [text])
+        if text in self.texts:
+            return
+        if len(self.texts) >= _TEXTS_KEPT or sum(map(len, self.texts)) + len(text) > 2 * MAX_COMMAND_CHARS:
+            self.unread = True
+            return
+        self.texts.append(text)
+
+    def run_text(self, value, env, given=None, same=False, seen=False):
+        """A shell runs this text. `given`: $0, $1, …; `same`: in the shell that is running;
+        `seen`: written out in the command, where the other checks judge it."""
+        if not value.sure:
+            self.unread = True
+        for text in value.options:
+            if not text.strip():
+                continue
+            if not seen:
+                self.keep(text, env)
+            if self.depth >= 6:
+                self.unclear(text)
+                continue
+            inner = env if same else env.copy()
+            if given is not None:
+                self.hand_over(inner, given)
+            self.depth += 1
+            try:
+                self.commands(_ShellReader(text, self.depth).parse(), _Value(), inner)
+            except _Unclear:
+                self.unclear(text)
+            finally:
+                self.depth -= 1
+
+    def hand_over(self, env, given):
+        """$0, $1, … and "$@" of a script."""
+        for name in [n for n in env.held if n.isdigit() or n in "@*"]:
+            del env.held[name]
+        loose, env.loose = env.loose, 0
+        for at, field in enumerate(given):
+            env.put(str(at), _Value((str(field),), field.sure, field.names, field.given))
+        if given and all(f.sure for f in given):
+            for name in "@*":
+                env.put(name, _Value((" ".join(given[1:]),)))
+        env.loose = loose
+
+    def file(self, path, env, stdin):
+        """The text of a file that is there now and that nothing in this command may have changed."""
+        if getattr(path, "source", None) is not None:
+            return path.source
+        if _STDIN_PATH.match(path):
+            return stdin if path in ("-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0") else _Value(("",), False)
+        if path == "/dev/null":
+            return _Value()
+        full = os.path.expanduser(path)
+        if not path.sure or self.changed or not (env.cwd or os.path.isabs(full)):
+            return _Value(("",), False)
+        full = os.path.join(env.cwd or ".", full)
+        try:
+            if os.path.isfile(full) and os.path.getsize(full) < MAX_READ_CHARS:
+                return _Value((self.read_file(full),))
+        except (OSError, ValueError):
+            return _Value(("",), False)
+        return _Value(("",), False)
+
+    # ── lists, pipes, loops ──
+    def commands(self, node, stdin, env):
+        out, loose = [], env.loose
+        for item, before in node.items:
+            env.loose = loose + (before in ("&&", "||"))
+            out.append(self.pipe(item, stdin, env) if item.kind == "pipe" else self.one(item, stdin, env))
+        env.loose = loose
+        return self.joined(out)
+
+    def joined(self, values):
+        values = [v for v in values if not v.sure or any(v.options)]
+        if len(values) == 1:
+            return values[0]
+        if sum(len(v.options) > 1 for v in values) > 1:
+            return _Value(("".join(v.options[0] for v in values),), False)
+        turns = max([len(v.options) for v in values] or [1])
+        return _Value(tuple("".join(v.options[min(t, len(v.options) - 1)] for v in values) for t in range(turns)),
+                      all(v.sure for v in values), bool(values) and all(v.names for v in values))
+
+    def pipe(self, node, stdin, env):
+        last = len(node.items) - 1
+        for at, item in enumerate(node.items):
+            stdin = self.one(item, stdin, env if at == last else env.copy())
+        return stdin
+
+    def one(self, node, stdin, env):
+        self.steps += 1
+        if self.steps > _TEXT_STEPS:
+            raise _Unclear
+        if node.kind == "simple":
+            return self.simple(node, stdin, env)
+        if node.kind == "function":
+            inner = env.copy()
+            self.hand_over(inner, ())
+            self.commands(node.body, _Value(("",), False), inner)
+            return _Value()
+        stdin = self.input(node, stdin, env)
+        if node.kind == "(":
+            return self.output(node, self.commands(node.body, stdin, env.copy()), env)
+        if node.kind == "{":
+            return self.output(node, self.commands(node.body, stdin, env), env)
+        values = [self.word(word, env) for word in node.items]
+        if node.kind == "for" and node.name:
+            fields = [f for value in values for turn in value for f in turn]
+            sure = all(f.sure for f in fields)
+            given = any(not f.sure and f.given and not f.names for f in fields)
+            options = [f"${node.name}" if f.given and not f.sure else str(f) for f in fields]
+            loose, env.loose = env.loose, 0
+            env.put(node.name, _Value(tuple(dict.fromkeys(options)) or ("",), sure, given=given))
+            env.loose = loose
+        env.loose += 1
+        before = dict(env.held)
+        out = self.commands(node.body, stdin, env)
+        if node.kind in ("for", "while") and any(env.held[n] is not before.get(n) for n in env.held):
+            self.commands(node.body, stdin, env)        # again, with what the first round has set
+        env.loose -= 1
+        if any(out.options) or not out.sure:            # which part is printed, and how often, is not known
+            out = _Value(out.options, False, out.names)
+        return self.output(node, out, env)
+
+    def input(self, node, stdin, env):
+        for op, word in node.redirs:
+            if op == "<<<":
+                value = self.text(word, env)
+                stdin = value
+            elif op == "<":
+                fields = [turn[0] for turn in self.word(word, env) if turn]
+                stdin = self.file(fields[0], env, stdin) if len(fields) == 1 else _Value(("",), False)
+            elif op == "<&":
+                stdin = _Value(("",), False)
+        return stdin
+
+    def output(self, node, out, env):
+        for op, word in node.redirs:
+            if op in (">", "other"):
+                for part in word:
+                    if part[0] == "out":
+                        self.commands(part[1], out, env.copy())
+                    else:
+                        self.part(part, env)
+        return out
+
+    # ── words ──
+    def part(self, part, env):
+        """→ _Value of a variable or substitution"""
+        kind = part[0]
+        if kind == "var":
+            value = env.get(part[1])
+            default = self.text(part[4], env) if part[4] is not None else None
+            if value is not None:
+                if default is not None and "" in value.options:
+                    return _Value(value.options + default.options, value.sure and default.sure)
+                return value
+            return _Value(default.options if default else (part[3],), False)
+        if kind == "sub":
+            line = self.only_line(part[1])
+            if line is not None and re.fullmatch(r"mktemp(?: -[dqu]+| --directory)*", line):
+                return _Value(("/tmp/.a-new-folder",))
+            if line == "pwd" and env.cwd:
+                return _Value((env.cwd,))
+            out = self.commands(part[1], _Value(), env.copy())
+            if not out.sure and not any(out.options):
+                return _Value((part[3],), False, out.names, True)
+            return _Value(tuple(o.rstrip("\n") for o in out.options), out.sure, out.names, not out.sure)
+        if kind == "odd":
+            self.text(part[1], env)
+            return _Value((part[3],), False)
+        if kind == "scan":
+            self.text(part[1], env)
+        elif kind == "array":
+            fields = [f for word in part[1] for turn in self.word(word, env)[:1] for f in turn]
+            return _Value((" ".join(fields),), all(f.sure for f in fields))
+        return _Value()
+
+    def text(self, parts, env):
+        """The parts as one piece of text, never split into words."""
+        return self.joined([_Value((p[1],)) if p[0] == "lit" else self.part(p, env) for p in parts])
+
+    def word(self, parts, env):
+        """→ for each value its variables may have, the words bash makes of it"""
+        if all(p[0] == "lit" for p in parts) and not any("{" in p[1] or p[1][:1] == "~" for p in parts if not p[2]):
+            return [[_Field("".join(p[1] for p in parts))]]
+        if parts[0][0] in ("in", "out"):
+            field = _Field("/dev/fd/63")
+            if parts[0][0] == "in":
+                field.source = self.commands(parts[0][1], _Value(), env.copy())
+                if self.setup_line(parts[0][1]):
+                    field.source = _Value()
+            else:
+                field.source = parts[0][1]
+            return [[field]]
+        values = [_Value((p[1],)) if p[0] == "lit" else self.part(p, env) for p in parts]
+        clash = sum(len(v.options) > 1 for v in values) > 1
+        made = []
+        for turn in range(max(len(v.options) for v in values)):
+            words, open_word = [], False            # words: [text, sure, plain, names, given]
+            for part, value in zip(parts, values):
+                text = value.options[min(turn, len(value.options) - 1)]
+                literal = part[0] in ("lit", "scan")
+                quoted = part[0] == "array" or (part[0] != "scan" and part[2])
+                pieces = [text]
+                if not literal and not quoted:
+                    pieces = re.split(r"\s+", text) if value.sure else [text]
+                if literal and not quoted and text[:1] == "~" and not open_word and re.match(r"~(/|$)", text):
+                    pieces = [_home() + text[1:]]
+                for at, piece in enumerate(pieces):
+                    if at or not open_word:
+                        if not piece and not literal and not quoted:
+                            open_word = open_word and at == 0
+                            continue
+                        words.append(["", True, True, False, False, False])
+                        open_word = True
+                    last = words[-1]
+                    last[0] += piece
+                    last[1] = last[1] and value.sure and not clash
+                    last[2] = last[2] and literal
+                    last[3] = last[3] or value.names
+                    last[4] = last[4] or value.given
+                    last[5] = last[5] or not (value.sure or quoted)
+            if any("{" in p[1] for p in parts if p[0] == "lit" and not p[2]):
+                words = [[form, w[1] or "$" not in form, w[2] and form == w[0], *w[3:]] for w in words
+                         for form in (w[0][1:-1].split(",") if re.fullmatch(r"\{[^{}]*,[^{}]*\}", w[0])
+                                      else _brace_forms(w[0]))]
+            fields = []
+            for text, *about in words:
+                field = _Field(text)
+                field.sure, field.plain, field.names, field.given, field.split = about
+                fields.append(field)
+            made.append(fields)
+        return made
+
+    def only_line(self, node):
+        """The words of a substitution that is one written-out command, else None."""
+        if len(node.items) != 1 or node.items[0][0].kind != "pipe" or len(node.items[0][0].items) != 1:
+            return None
+        cmd = node.items[0][0].items[0]
+        if cmd.kind != "simple" or any(p[0] != "lit" for w in cmd.items for p in w) or any(
+                op != "other" or "".join(p[1] for p in w if p[0] == "lit") != "/dev/null" for op, w in cmd.redirs):
+            return None
+        words = ["".join(p[1] for p in w) for w in cmd.items]
+        return None if any(" " in w for w in words) else " ".join(words)
+
+    def setup_line(self, node):
+        return not self.replaced and self.only_line(node) in _SETUP_LINES
+
+    # ── one command ──
+    def assign(self, word, env):
+        """`X=…` → (name, value, adds to it)"""
+        name = _DEFINES.match(word[0][1]).group()
+        adds = name.endswith("+=")
+        rest = [("lit", word[0][1][len(name):], False)] + list(word[1:])
+        if rest[0][1][:1] == "~":
+            rest[0] = ("lit", re.sub(r"^~(?=/|$)", lambda m: _home(), rest[0][1]), False)
+        value = self.text(rest, env)
+        bare = re.split(r"[\[+=]", name)[0]
+        if "[" in name:
+            value = _Value(value.options, False, given=value.given)
+        if adds:
+            old = env.get(bare) or _Value(("",), False)
+            value = self.joined([old, value])
+        return bare, value
+
+    def simple(self, node, stdin, env):
+        stdin = self.input(node, stdin, env)
+        lead = 0
+        inner = env
+        while lead < len(node.items) and node.items[lead][0][0] == "lit" and not node.items[lead][0][2] \
+                and _DEFINES.match(node.items[lead][0][1]):
+            lead += 1
+        if lead:
+            inner = env if lead == len(node.items) else env.copy()
+            for word in node.items[:lead]:
+                name, value = self.assign(word, env)
+                inner.put(name, value)
+        writes = any(op == ">" and "".join(p[1] for p in w if p[0] == "lit") != "/dev/null" for op, w in node.redirs)
+        if lead == len(node.items):
+            self.changed = self.changed or writes
+            return self.output(node, stdin if node.redirs and not lead else _Value(), env)
+        made = [self.word(word, env) for word in node.items[lead:]]
+        many = [len(turns) for turns in made if len(turns) > 1]
+        out = []
+        for turn in range(max(many or [1])):
+            fields = [f for turns in made for f in turns[min(turn, len(turns) - 1)]]
+            if len(many) > 1:
+                for field in fields:
+                    field.sure = field.sure and field.plain
+            if fields:
+                setup = len(node.items) - lead == 2 and [p for p in node.items[-1] if p[:3] != ("lit", "", True)]
+                setup = bool(setup) and len(setup) == 1 and setup[0][0] == "sub" and self.setup_line(setup[0][1])
+                out.append(self.command(fields, stdin, env, inner, setup))
+                words = _Cmd()
+                words.extend(fields)
+                self.changed = self.changed or writes or _could_change_files(words)
+        if len(out) == 1 or not out:
+            return self.output(node, out[0] if out else _Value(), env)
+        return self.output(node, _Value(tuple(o for v in out for o in v.options), all(v.sure for v in out)), env)
+
+    def program(self, fields):
+        """Past sudo, env, timeout and their options → where the program stands"""
+        at = 0
+        while at < len(fields):
+            name = _prog_name(fields[at])
+            if _ASSIGN.match(fields[at]) and at:
+                at += 1
+            elif name in _BEFORE_PROGRAM:
+                valued = _WRAPPER_FLAGS.get(name, ())
+                at += 1
+                while at < len(fields) and (fields[at].startswith("-") or _ASSIGN.match(fields[at])
+                                            or re.match(r"^\d+(\.\d+)?[smhd]?$", fields[at])):
+                    if fields[at] == "--":
+                        at += 1
+                        break
+                    if name == "env" and re.match(r"-[A-Za-z]*S|--split-string", fields[at]):
+                        return at
+                    at += 2 if fields[at] in valued else 1
+            else:
+                break
+        return min(at, len(fields))
+
+    def command(self, fields, stdin, env, inner, setup=False):
+        at = self.program(fields)
+        if at >= len(fields):
+            if _prog_name(fields[0]) in ("sudo", "doas") and any(re.match(r"^-[A-Za-z]*[si]", f) for f in fields):
+                self.run_text(stdin, inner)                 # `… | sudo -s`
+            return _Value(("",), False)
+        first, rest = fields[at], fields[at + 1:]
+        name = _prog_name(first)
+        if first in ("$SHELL", "${SHELL}"):
+            name = "sh"
+        elif not first.sure:
+            output = "$(" in first or "`" in first          # a bare `$(…)`, not what `read` took in
+            if at and _prog_name(fields[at - 1]) == "env" and rest and output:
+                return self.command(rest, stdin, env, inner)        # `env $(cat app.conf) python3 app.py`
+            if first.given and not first.names and not output:
+                self.unread = True                          # `while read l; do $l; done`
+            if not first.plain:
+                self.keep(_typed(fields), inner)
+            return _Value(("",), False)
+        elif not first.plain:
+            self.keep(_typed(fields), inner)                # `X='pip install y'; $X`
+        if re.search(r"[*?\[]", name) and any(_glob_match(shell, name) for shell in _SHELLS):
+            name = "sh"
+        if _prog_name(fields[at - 1]) == "env" or re.match(r"-[A-Za-z]*S|--split-string", first):
+            if re.match(r"-[A-Za-z]*S|--split-string", first):      # env -S 'text'
+                head = re.sub(r"^(-[A-Za-z]*S|--split-string=?)", "", first)
+                value = _Value((" ".join([head] + [str(f) for f in rest]),), first.sure and all(f.sure for f in rest))
+                self.run_text(value, inner)
+                return _Value(("",), False)
+        if name == "eval":
+            if not setup:
+                value = _Value((" ".join(rest),), all(f.sure for f in rest))
+                self.run_text(value, env, same=True, seen=all(f.plain for f in rest))
+            return _Value(("",), not any(rest) or setup)
+        if name in _SHELLS:
+            self.shell(rest, stdin, inner)
+            return _Value(("",), False)
+        if name in (".", "source"):
+            if rest and (rest[0].source is not None or _STDIN_PATH.match(rest[0])):
+                self.run_text(self.file(rest[0], env, stdin), env, same=True)
+            return _Value(("",), False)
+        if name == "xargs":
+            return self.xargs(rest, stdin, inner)
+        if name == "parallel":
+            return self.parallel(rest, stdin, inner)
+        if name == "find":
+            return self.find_exec(rest, inner)
+        if name in ("at", "batch"):
+            self.run_text(stdin, inner)
+            return _Value(("",), False)
+        if name in _TAKES_SCRIPT:
+            self.takes_script(name, rest, stdin, inner)
+            return _Value(("",), False)
+        if name == "watch":
+            words = self.past_options(rest, {"-n", "--interval"})
+            self.run_text(_Value((" ".join(words),), all(f.sure for f in words)), inner, seen=all(f.plain for f in words))
+            return _Value(("",), False)
+        if name == "trap":
+            words = self.past_options(rest, ())
+            if len(words) > 1:
+                self.run_text(_Value((str(words[0]),), words[0].sure), env, seen=words[0].plain)
+            return _Value()
+        if name in _ENV_WORDS:
+            self.set_by(name, rest, env)
+            return _Value()
+        if name in ("read", "mapfile", "readarray"):
+            self.read(name, rest, stdin, env)
+            return _Value()
+        if name in ("cd", "pushd", "popd"):
+            self.move(name, rest, env)
+            return _Value()
+        if name not in _REMOTE_RUNNERS and name not in _DATA_COMMANDS and not _CODE_RUNNERS.match(name):
+            for later in range(len(rest)):          # a wrapper not known here: `chroot /x sh -c "$X"`
+                if _prog_name(rest[later]) in _SHELLS and any(re.match(r"^-[A-Za-z]*c$", f) for f in rest[later + 1:]):
+                    self.shell(rest[later + 1:], stdin, inner)
+                    break
+        return self.says(name, rest, stdin, env)
+
+    def past_options(self, fields, valued):
+        at = 0
+        while at < len(fields) and fields[at].startswith("-") and len(fields[at]) > 1:
+            if fields[at] == "--":
+                return fields[at + 1:]
+            at += 2 if fields[at] in valued else 1
+        return fields[at:]
+
+    def shell(self, rest, stdin, env, more=None):
+        """The words after `sh`. `more`: what xargs or find adds to them."""
+        runs, at = False, 0
+        while at < len(rest):
+            word = rest[at]
+            if word == "--":
+                at += 1
+                break
+            if word in ("--rcfile", "--init-file"):
+                at += 2
+            elif word.startswith("--"):
+                at += 1
+            elif word[:1] in ("-", "+") and len(word) > 1:
+                runs = runs or bool(re.match(r"^-[A-Za-z]*c", word))
+                at += 2 if word[-1] in "oO" else 1
+            else:
+                break
+        words = rest[at:]
+        if runs:
+            if words:
+                given = list(words[1:])
+                if more is not None:
+                    extra = _Field("$1")
+                    extra.sure, extra.names = False, more.names
+                    given += [extra] * 9
+                self.run_text(_Value((str(words[0]),), words[0].sure), env, given=given, seen=words[0].plain)
+            elif more is not None:
+                self.unread = True
+            return
+        if more is not None:
+            # file names, or a script that is named, run as they do in `sh FILE`
+            if not words and not more.names:
+                self.unread = True
+            return
+        if any(re.match(r"^-[A-Za-z]*s[A-Za-z]*$", f) for f in rest[:at]) or not words:
+            self.run_text(stdin, env)
+        elif words[0].source is not None or _STDIN_PATH.match(words[0]):
+            self.run_text(self.file(words[0], env, stdin), env, given=words)
+        elif words[0].given and words[0].split and not words[0].names and "$(" not in words[0] and "`" not in words[0]:
+            self.unread = True                  # `while read l; do sh $l`: may be `-c …`
+
+    def takes_script(self, name, rest, stdin, env):
+        for at, word in enumerate(rest):
+            match = re.match(r"^(?:-[A-Za-z]*c|--command)(=?)(.*)$", word, re.S)
+            if match:
+                text, sure, plain = match.group(2), word.sure, word.plain
+                if not text and at + 1 < len(rest):
+                    text, sure, plain = str(rest[at + 1]), rest[at + 1].sure, rest[at + 1].plain
+                self.run_text(_Value((text,), sure), env, seen=plain)
+                return
+        if name == "flock":
+            words = self.past_options(rest, {"-w", "--timeout", "-E"})[1:]
+            if words:
+                self.command(words, stdin, env, env)
+        elif name in ("su", "runuser", "script"):
+            self.run_text(stdin, env)           # `… | su - user`
+
+    def set_by(self, name, rest, env):
+        """export, declare, local, set, unset"""
+        for at, word in enumerate(rest):
+            if name == "set":
+                if word == "--" or not word.startswith(("-", "+")):
+                    words = rest[at + (word == "--"):]
+                    self.hand_over(env, [_Field("sh")] + list(words))
+                    return
+            elif name == "unset":
+                env.held.pop(word, None)
+            elif _ASSIGN.match(word):
+                key, _, value = word.partition("=")
+                env.put(key, _Value((value,), word.sure or "$" not in value and "`" not in value, given=word.given))
+
+    def read(self, name, rest, stdin, env):
+        names, at = [], 0
+        while at < len(rest):
+            word = rest[at]
+            if word.startswith("-") and len(word) > 1:
+                if word == "-a" or re.match(r"^-[a-z]*a$", word):
+                    names.append(rest[at + 1] if at + 1 < len(rest) else "")
+                at += 2 if re.match(r"^-[A-Za-z]*[adinNptuCcOs]$", word) and not re.match(r"^-[rest]*s$", word) \
+                    and (name == "read" or word[-1] != "t") else 1
+                continue
+            names.append(word)
+            at += 1
+        lines = [line for text in stdin.options for line in text.split("\n") if line.strip()]
+        known = stdin.sure and bool(lines)
+        for at, key in enumerate(names or ["REPLY" if name == "read" else "MAPFILE"]):
+            if not re.fullmatch(r"[A-Za-z_]\w*", key):
+                continue
+            if not lines:
+                value = _Value((f"${key}",), False, stdin.names, True)
+            elif name != "read":
+                value = _Value((" ".join(lines),), known, stdin.names, not known)
+            elif len(names) > 1:                # the line is split over several names
+                value = _Value(tuple(dict.fromkeys(w for line in lines for w in
+                                                   line.split()[at:at + 1] + [" ".join(line.split()[at:])])) or ("",),
+                               False, stdin.names, True)
+            else:
+                value = _Value(tuple(dict.fromkeys(line.strip() for line in lines)) or ("",), known, stdin.names, not known)
+            loose, env.loose = env.loose, 0
+            env.put(key, value)
+            env.loose = loose
+
+    def move(self, name, rest, env):
+        words = [f for f in rest if f == "-" or not f.startswith("-")]
+        if name == "popd" or (words and (words[0] == "-" or not words[0].sure)):
+            env.cwd = None
+            return
+        target = os.path.expanduser(words[0]) if words else _home()
+        if os.path.isabs(target):
+            env.cwd = os.path.normpath(target)
+        elif env.cwd:
+            env.cwd = os.path.normpath(os.path.join(env.cwd, target))
+
+    # ── programs that hand words to a command ──
+    def xargs(self, rest, stdin, env):
+        at, mark, split, count = 0, None, None, 0
+        while at < len(rest) and rest[at].startswith("-") and len(rest[at]) > 1:
+            word, value = rest[at], None
+            after = rest[at + 1] if at + 1 < len(rest) else _Field("")
+            flag = word[:2] if not word.startswith("--") else word.split("=", 1)[0]
+            if word == "--":
+                at += 1
+                break
+            attached = word.split("=", 1)[1] if word.startswith("--") and "=" in word else \
+                word[2:] if not word.startswith("--") else ""
+            if flag == "-I":
+                mark = attached or str(after)
+            elif flag in ("-i", "--replace"):
+                mark = attached or "{}"
+            elif flag in ("-d", "--delimiter"):
+                split = attached or str(after)
+            elif flag in ("-n", "-L", "--max-args", "--max-lines"):
+                value = attached or str(after)
+                count = int(value) if value.isdigit() else 0
+            elif flag in ("-a", "--arg-file"):
+                name = after if not attached else _Field(attached)
+                stdin = self.file(name, env, stdin)
+            elif flag == "--null" or re.match(r"^-[rtpx]*0", word):
+                split = "\0"
+                value = re.search(r"0[rtpx]*([nIPL].*)?$", word)
+                if value and value.group(1):            # `-0n1`, `-0I{}`
+                    more = _Field("-" + value.group(1))
+                    rest = rest[:at + 1] + [more] + rest[at + 1:]
+            at += 2 if word in _WRAPPER_FLAGS["xargs"] and word not in ("--replace", "--eof", "--max-lines") else 1
+        return self.handed(rest[at:], stdin, env, mark, split, count)
+
+    def handed(self, words, stdin, env, mark, split, count):
+        """xargs, parallel: this command, with what is read added to its words (or put at `mark`)."""
+        if not words:
+            return _Value(("",), False)                 # `xargs` alone is `echo`
+        if stdin.sure:
+            for line in self.command_lines(words, stdin, mark, split, count):
+                self.keep(_typed(line), env)
+                self.command(line, _Value(), env, env.copy())
+            return _Value(("",), False)
+        at = self.program(words)
+        if at >= len(words) or (mark and mark in words[at]):
+            if not stdin.names or at >= len(words):
+                self.unread = True                      # `xargs env`, `xargs -I{} {}`
+            return _Value(("",), False)
+        name, rest = _prog_name(words[at]), words[at + 1:]
+        if words[at] in ("$SHELL", "${SHELL}"):
+            name = "sh"
+        marked = []
+        for word in rest:
+            if mark and mark in word:
+                new = _Field(word)
+                new.sure, new.names = False, stdin.names
+                word = new
+            marked.append(word)
+        if name in _SHELLS:
+            self.shell(marked, _Value(), env, more=stdin)
+        elif name == "eval" or name in _TAKES_SCRIPT:
+            self.unread = True
+        elif name == "xargs" or name == "parallel" or name == "find":
+            self.command([words[at]] + marked, _Value(("",), False), env, env)
+        return _Value(("",), False)
+
+    def command_lines(self, words, stdin, mark, split, count):
+        """The command lines xargs makes of text that is known."""
+        import shlex
+        lines = []
+        for text in stdin.options:
+            if split is not None:
+                items = text.split(split.replace("\\n", "\n").replace("\\0", "\0").replace("\\t", "\t") or "\0")
+                items = items[:-1] if items and not items[-1] else items
+            elif mark:
+                items = [line.strip() for line in text.split("\n") if line.strip()]
+                items = [re.sub(r"\\(.)|['\"]", r"\1", item) for item in items]
+            else:
+                try:
+                    items = shlex.split(text, posix=True)
+                except ValueError:
+                    items = text.split()
+            if len(items) > 50:
+                items, self.unread = items[:50], True
+            if mark:
+                groups = [[item] for item in items]
+            else:
+                step = count or len(items) or 1
+                groups = [items[i:i + step] for i in range(0, len(items), step)]
+            for group in groups:
+                line = []
+                for word in words:
+                    new = _Field(word.replace(mark, group[0]) if mark else word)
+                    new.sure, new.plain = word.sure, False
+                    line.append(new)
+                if not mark:
+                    for item in group:
+                        new = _Field(item)
+                        new.plain = False
+                        line.append(new)
+                lines.append(line)
+        return lines
+
+    def parallel(self, rest, stdin, env):
+        cut = next((i for i, f in enumerate(rest) if f in (":::", "::::", ":::+", "::::+")), len(rest))
+        words = self.past_options(rest[:cut], _PARALLEL_VALUED)
+        if cut < len(rest):
+            values = [f for f in rest[cut + 1:] if not f.startswith(":::")]
+            if rest[cut].startswith("::::"):
+                stdin = self.file(values[0], env, stdin) if len(values) == 1 else _Value(("",), False)
+            else:
+                stdin = _Value(("\n".join(values),), all(f.sure for f in values))
+        if not words:
+            self.run_text(stdin, env)                   # each line is a command
+            return _Value(("",), False)
+        text = " ".join(words)
+        if len(words) == 1 and " " in text:             # one text, run by a shell
+            self.run_text(_Value((text,), words[0].sure), env, seen=words[0].plain)
+            return _Value(("",), False)
+        mark = "{}" if "{}" in text else None
+        return self.handed(words, stdin, env, mark, "\n", 1)
+
+    def find_exec(self, rest, env):
+        names = _Value(("",), False, True)
+        at = 0
+        while at < len(rest):
+            if rest[at] in ("-exec", "-execdir", "-ok", "-okdir"):
+                stop = next((i for i in range(at + 1, len(rest)) if rest[i] == ";" or (rest[i] == "+" and rest[i - 1] == "{}")), len(rest))
+                words = rest[at + 1:stop]
+                if words:
+                    shell = self.program(words)
+                    if shell < len(words) and not any("{}" in w for w in words):
+                        self.command(words, _Value(), env, env.copy())
+                    else:
+                        self.handed([w for w in words], names, env, "{}", None, 0)
+                at = stop
+            at += 1
+        return names
+
+    # ── programs whose output can be known ──
+    def says(self, name, rest, stdin, env):
+        if name == "echo":
+            words = list(rest)
+            flags = ""
+            while words and re.fullmatch(r"-[neE]+", words[0]):
+                flags += words.pop(0)[1:]
+            text = " ".join(words)
+            options = [text]
+            if "\\" in text:                            # `sh`'s echo decodes them, bash's with -e
+                options = [_escapes(text)] + ([text] if "e" not in flags else [])
+            return _Value(tuple(o + ("" if "n" in flags else "\n") for o in options), all(f.sure for f in words))
+        if name == "printf":
+            return self.printf(rest, env)
+        if name == "cat":
+            files = [f for f in rest if not f.startswith("-") or f == "-"]
+            return self.joined([self.file(f, env, stdin) for f in files]) if files else stdin
+        if name == "tee":
+            for word in rest:
+                if isinstance(word.source, _Node):
+                    self.commands(word.source, stdin, env.copy())
+            return stdin
+        if name in _SAYS_NOTHING:
+            return _Value()
+        words = [f for f in rest if not f.startswith("-")]
+        listed = name in _LISTS_FILES or (name == "git" and (words[:1] == ["ls-files"] or (
+            words[:1] == ["diff"] and "--name-only" in rest))) or (
+            name in _KEEPS_LINES and (stdin.names or (name in ("grep", "egrep", "fgrep", "rg") and any(
+                re.match(r"^(-[A-Za-z]*l[A-Za-z]*|--files.*)$", f) for f in rest))))
+        return _Value(("",), False, listed)
+
+    def printf(self, rest, env):
+        words = list(rest)
+        target = words[1] if words[:1] == ["-v"] and len(words) > 1 else None
+        words = words[2:] if target else words
+        words = words[1:] if words[:1] == ["--"] else words
+        if not words:
+            return _Value()
+        form, values = _escapes(words[0]), words[1:]
+        sure = all(f.sure for f in words)
+        out = ""
+        for _ in range(200):
+            used = 0
+
+            def fill(match):
+                nonlocal used, sure
+                if match.group() == "%%":
+                    return "%"
+                value = str(values[used]) if used < len(values) else ""
+                used += 1
+                if match.group(1) not in tuple("sbdiq") or len(match.group()) != 2:
+                    sure = False
+                return _escapes(value) if match.group(1) == "b" else value
+            out += re.sub(r"%[-+ #0-9.*]*([A-Za-z%]|\([^)]*\)T)", fill, form)
+            values = values[used:]
+            if not used or not values:
+                break
+        else:
+            sure = False
+        if target:
+            env.put(str(target), _Value((out,), sure))
+            return _Value()
+        return _Value((out,), sure)
+
+
+def _escapes(text):
+    """`\\n`, `\\x70`, `\\160`, `\\0160` the way printf and `echo -e` read them."""
+    def one(match):
+        body = match.group(1)
+        if body[0] in "xuU" and len(body) > 1:
+            return chr(min(int(body[1:], 16), 0x10FFFF))
+        if body[0] in "01234567":
+            return chr(int(body, 8) & 0xFF)
+        return _ANSI_ESCAPES.get(body, "\\" + body)
+    return re.sub(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|0[0-7]{1,3}|[0-7]{1,3}|.)", one, text, flags=re.S)
+
+
+def _glob_match(name, pattern):
+    import fnmatch
+    return fnmatch.fnmatchcase(name, pattern)
+
+
+def _shell_texts(command, cwd=None, read_file=None):
+    """→ (the texts a shell would run, could one of them not be read?)"""
+    found = _ShellText(command or "", cwd or os.getcwd(), read_file).find()
+    return found.texts, found.unread
+
+
 def parse_install_commands(command, cwd=None, env=None, read_file=None, exists=None):
     """Which packages would this shell command fetch?
 
@@ -5689,6 +7308,13 @@ def parse_install_commands(command, cwd=None, env=None, read_file=None, exists=N
                 res.ask("index_config", os.path.basename(path))
         _parse_into(command, res, cwd, dict(env or {}), read_file or _default_read,
                     exists or os.path.exists, 0)
+    texts, unread = _shell_texts(command, cwd, read_file)
+    for text in texts:                      # BUG-166: what a shell is handed, judged as if typed
+        if looks_like_install(text):
+            _collect_writes(text, res)
+            _parse_into(text, res, cwd, dict(env or {}), read_file or _default_read, exists or os.path.exists, 0)
+    if unread and not any(u["kind"] in ("remote_script", "hidden_script") for u in res.unverifiable):
+        res.ask("unread_command", command.strip()[:200])
     return res.as_dict()
 
 
@@ -7350,7 +8976,8 @@ def decide(command, cwd=None, env=None, lookup_fn=None, deadline=CHECK_DEADLINE_
                    "unsupported_installer": "install command",
                    "remote_script": "script from a web address",
                    "unknown_folder": "install from an unknown folder",
-                   "hidden_script": "commands hidden until run"}[item["kind"]]
+                   "hidden_script": "commands hidden until run",
+                   "unread_command": "text handed to a shell"}[item["kind"]]
         lines.append(status_line("unverified", subject, "unverified — approval needed",
                                  color=color))
         record("needs_approval", subject, no_name, explain(item["kind"]))
@@ -8009,6 +9636,9 @@ def run_hook(stdin_text):
         return _finish(_with_own_changes(decision, changed, first))
     try:
         relevant = looks_like_install(command) or touches_protection(command, cwd)
+        if not relevant:
+            texts, relevant = _shell_texts(command, cwd)
+            relevant = relevant or any(looks_like_install(text) for text in texts)
     except Exception as exc:    # cannot tell → evaluate it rather than wave it through
         _warn(f"hook gate error ({type(exc).__name__}: {exc})")
         relevant = True
@@ -8360,9 +9990,10 @@ def _load_receipt(path):
     return receipt
 
 
-def _write_receipt(path, original, installed_sha):
+def _write_receipt(path, original, installed_sha, edited=False):
+    """`edited`: `original` holds changes made after the first registration."""
     import base64
-    receipt = {"v": 1, "path": path, "existed": original is not None,
+    receipt = {"v": 1, "path": path, "existed": original is not None, "edited": edited,
                "original_b64": base64.b64encode(original or b"").decode(),
                "installed_sha256": installed_sha}
     try:
@@ -8420,13 +10051,18 @@ def _install(statusline, panel):
     messages = []
     # What the file held before our FIRST install: a re-install on top of our
     # own unmodified install keeps the earlier original.
-    receipt = _load_receipt(path)
+    receipt, edited = _load_receipt(path), False
     if receipt and _sha256_file(path) == receipt.get("installed_sha256"):
         import base64
+        edited = bool(receipt.get("edited"))
         original = base64.b64decode(receipt.get("original_b64", "")) if receipt.get("existed") else None
     elif existed:
         with open(path, "rb") as handle:
             original = handle.read()
+        before = json.loads(json.dumps(data))
+        if _take_out_ours(before):          # never keep our own entry as "the original" (BUG-162)
+            edited = True
+            original = (json.dumps(before, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     else:
         original = None
     if existed:
@@ -8449,7 +10085,7 @@ def _install(statusline, panel):
     if panel:
         _add_panel(data, messages)
     _atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    _write_receipt(path, original, _sha256_file(path))
+    _write_receipt(path, original, _sha256_file(path), edited)
     _clean_legacy_hooks_json(messages)
     messages.insert(0, f"Claude Code hook installed in {path}")
     return messages
@@ -8466,39 +10102,64 @@ def _uninstall():
     messages = []
     changed = False
     # Nothing else changed the file since install → put it back byte for byte.
-    if existed and _restore_exact(path, _load_receipt(path)):
+    receipt = _load_receipt(path)
+    if existed and not _holds_our_entry(receipt) and _restore_exact(path, receipt):
         _forget_receipt()
         _remove_launcher()
         _clean_legacy_hooks_json(messages)
-        messages.insert(0, "Claude Code hook removed. settings.json is exactly as it was "
-                           "before stillrunning was installed.")
+        messages.insert(0, "Claude Code hook removed." if receipt.get("edited") else
+                        "Claude Code hook removed. settings.json is exactly as it was "
+                        "before stillrunning was installed.")
         return messages
     _forget_receipt()
     if existed:
-        hooks = data.get("hooks", {})
-        before = hooks.get("PreToolUse", [])
-        after = _strip_ours(before)
-        if after != before:
-            changed = True
-            if after:
-                hooks["PreToolUse"] = after
-            else:
-                hooks.pop("PreToolUse", None)
-            if not hooks:
-                data.pop("hooks", None)
-        if _is_our_statusline(data.get("statusLine")):
-            data.pop("statusLine")
-            changed = True
-        if _remove_panel(data):
-            changed = True
+        changed = _take_out_ours(data)
         if changed:
             messages.append(f"Backup: {_backup(path)}")
             _atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    _remove_launcher()
+    if existed and os.path.basename(launcher_path()) in json.dumps(data):
+        # without the file, Claude Code would block every command
+        messages.append(f"{path} still names {launcher_path()} in a place stillrunning did not put it, "
+                        "so that file stays. Take the entry out yourself, then run this again.")
+    else:
+        _remove_launcher()
     _clean_legacy_hooks_json(messages)
     messages.insert(0, "Claude Code hook removed." if changed
                     else "No stillrunning hook found in settings.json.")
     return messages
+
+
+def _take_out_ours(data):
+    """Removes our hook entry, status line and panel from the settings. → was there any?"""
+    hooks = data.get("hooks", {})
+    changed = False
+    for event in [e for e in hooks if isinstance(hooks[e], list)]:
+        after = _strip_ours(hooks[event])
+        if after != hooks[event]:
+            changed = True
+            hooks[event] = after
+            if not after:
+                hooks.pop(event)
+    if changed and not hooks:
+        data.pop("hooks", None)
+    if _is_our_statusline(data.get("statusLine")):
+        data.pop("statusLine")
+        changed = True
+    return bool(_remove_panel(data)) or changed
+
+
+def _holds_our_entry(receipt):
+    """Is the file to put back one with our own entry in it, or not readable? Versions
+    up to 2.16.0 kept such a file when the hook was registered twice (BUG-162)."""
+    import base64
+    if not receipt or not receipt.get("existed"):
+        return False
+    try:
+        original = base64.b64decode(receipt.get("original_b64", "")).decode("utf-8-sig")
+        return bool(original.strip()) and (_take_out_ours(json.loads(original))
+                                           or os.path.basename(launcher_path()) in original)
+    except (ValueError, AttributeError, TypeError):    # lint: allowed-silent(the caller edits the file instead)
+        return True
 
 
 def _remove_launcher():
