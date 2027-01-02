@@ -179,6 +179,12 @@ package). These forms passed without a question:
   `.claude/settings.json` in it. They also ask when that cannot be told: a source that is not there
   yet, on another machine or in an unknown variable, or one that an earlier part of the same command
   may have changed. `cp -r build ~` does not ask.
+- **Comments are read the way bash reads them** (BUG-157): what stands behind a `#` no longer hides the
+  command before it, or the line after it. `pip install flask # web` no longer asks.
+- **Targets in a variable** (BUG-158): `$HOME`, `$PWD` and variables set in the same command are filled in,
+  also for `cd`. A copy whose target can't be worked out and could be your home folder or `~/.claude`
+  asks, when the source would change protected files there. `cp -r build "$OUT"` does not ask.
+- **`rsync --delete`** (BUG-159) into the home folder or `~/.claude` asks, whatever the source holds.
 - **`disableAllHooks` in `~/.claude/settings.json`** (BUG-147): `status`, `setup`, `--doctor`, the side
   panel and `shield` say the hook is OFF, and the warning says to take that setting out.
   `stillrunning setup` leaves it alone, and exits 1 while it is set.
@@ -227,6 +233,20 @@ package). These forms passed without a question:
   `NAME+=1`, `env -u NAME`, `find -exec env NAME=1`, a name put together from pieces, and a script the
   same command writes and runs. These variables are yours to set, not Claude's. Searching for one, or
   naming it in a commit message, doesn't ask.
+
+### `conda env create` and `conda env update` are checked first (BUG-164, security)
+
+- `stillrunning-intercept conda env …` and the `conda` shell wrapper read the file (`environment.yml`, or the
+  one named with `-f`, whatever its name) before conda starts. A listed package stops it; a file that can't
+  be read, or an environment from a web address, needs your approval. New: `scan-manifest --conda FILE`.
+  Run `stillrunning shell-install` again to get the new wrapper.
+
+### Uninstall never leaves a hook entry without its file (BUG-162)
+
+- Registering the hook twice with a change to `settings.json` in between made the uninstall put our own entry
+  back and delete the hook file, which blocks every command in Claude Code. The entry is now always taken
+  out, also after a registration by 2.16.0. If an entry stillrunning doesn't recognise still names the hook
+  file, the file stays and the uninstall says so.
 
 ### Messages that say what to do (BUG-143)
 

@@ -714,6 +714,7 @@ def _is_interpreter_folder(dest, cwds, seen):
 _ONE_VAR = re.compile(r"\$(?:\{(\w+|[@*])\}|(\w+|[@*]))")
 # `$B`, `${B}`, `${B:-x}`: (name, operator, its word, name)
 _VAR_USE = re.compile(r"\$(?:\{(\w+|[@*])(?::?([-=?+])([^{}]*))?\}|(\w+|[@*]))")
+_KEPT_VALUES = 8            # of one variable; what has more counts as not known
 _NAME_REPLACERS = {"rm", "unlink", "rmdir", "mv", "ln"}     # act on a link itself, not on what it leads to
 
 
@@ -732,11 +733,14 @@ class _InterpreterNames:
         self.folders = {} if folders is None else folders       # link → the folder it leads to
         self.here = list(here)
         self.changed = False        # an earlier command may have changed files (BUG-129)
+        self.unsure = set()         # variables that may also hold something not known here
+        self.cwds = []              # where the shell may be now, for $PWD
+        self.in_brackets = 0        # how many `(` are open
 
     def inner(self):
         """For a command inside this one (`eval "…"`): its own `cd` stays there."""
         new = _InterpreterNames(self.held, self.links, self.folder, self.values, self.folders, self.here)
-        new.changed = self.changed
+        new.changed, new.unsure, new.cwds = self.changed, self.unsure, self.cwds
         return new
 
     def nested(self, given, cwds):
@@ -747,33 +751,54 @@ class _InterpreterNames:
         new = _InterpreterNames({n for n in self.held if own(n)}, self.links, self.folder,
                                 {n: list(v) for n, v in self.values.items() if own(n)},
                                 self.folders, self.here)
-        new.changed = self.changed
+        new.changed, new.unsure, new.cwds = self.changed, set(self.unsure), self.cwds
         for at, word in enumerate(given):
             new.set(str(at), word, cwds)
             if at and str(at) in new.held:
                 new.held.update("@*")
         return new
 
+    def known(self, name):
+        """The values a variable may have, as far as this command line tells."""
+        own = self.values.get(name) or []
+        if name == "HOME":
+            return [_home()] + [v for v in own if v != _home()]
+        if name == "PWD" and not own:
+            return [c for c in self.cwds if c != _UNKNOWN_CWD][:_KEPT_VALUES]
+        return own
+
+    def not_sure(self, words):
+        """Could a variable in `words` hold something else than `variants` fills in?"""
+        names = [m.group(1) or m.group(4) for w in words if "$" in w for m in _VAR_USE.finditer(w)]
+        return any(name in self.unsure or not self.known(name)
+                   or (name == "PWD" and _UNKNOWN_CWD in self.cwds) for name in names)
+
     def set(self, name, value, cwds):
-        for text in [value] + [v[0] for v in self.variants([value])]:
+        filled = [v[0] for v in self.variants([value])]
+        if "`" in value or self.not_sure([value]) or any("$" in v for v in filled or [value]):
+            self.unsure.add(name)
+        for text in [value] + filled:
             if self.names(text, cwds):
                 self.held.add(name)
             if "$" not in text and "`" not in text and len(text) <= 4096:
-                self.values[name] = (self.values.get(name, []) + [text])[-4:]
+                self.values[name] = self.values.get(name, []) + [text]
+                if len(self.values[name]) > _KEPT_VALUES:
+                    del self.values[name][0]
+                    self.unsure.add(name)
 
     def variants(self, words):
         """`words` with the variables this command line has set filled in, once
         for each value they may have (at most 4); [] when that changes nothing."""
-        if not any("$" in w for w in words) or not (self.values or any("${" in w for w in words)):
+        if not any("$" in w for w in words):
             return []
         out = []
-        for turn in range(4):
+        for turn in range(_KEPT_VALUES):
             more = False
 
             def fill(match):
                 nonlocal more
                 name, use, other = match.group(1) or match.group(4), match.group(2), match.group(3)
-                known = self.values.get(name)
+                known = self.known(name)
                 if use == "+" and known:
                     return other
                 if known:
@@ -860,8 +885,15 @@ class _InterpreterNames:
             assigned += [a for a in args if _ASSIGN.match(a)]
         for name, _, value in (t.partition("=") for t in assigned):
             self.set(name, value, cwds)
-        if program == "for" and args[1:2] == ["in"] and any(self.names(a, cwds) for a in args[2:]):
-            self.held.add(args[0])
+            if self.in_brackets:            # `(T=/tmp); cp x $T`: set for the commands in there only
+                self.unsure.add(name)
+        if program == "for" and args[1:2] == ["in"]:
+            if any(self.names(a, cwds) for a in args[2:]):
+                self.held.add(args[0])
+            for word in args[2:2 + _KEPT_VALUES + 1]:
+                self.set(args[0], word, cwds)
+        elif program in ("read", "mapfile", "readarray", "printf", "getopts", "select"):
+            self.unsure.update(a[2:] if a.startswith("-v") else a for a in args)
 
 
 def _makes_symlink(program, args):
@@ -1908,7 +1940,7 @@ def _copy_words(program, args, feeder):
             elif is_flag(name, "--parents", "--relative"):
                 flags.add("parents")
             elif program == "rsync" and name.startswith("--del"):
-                flags.add("deletes")
+                flags |= {"deletes", "deep"}
             elif arg == "--dry-run" or arg == "--help":
                 return None
             if name == "--files-from":
@@ -1931,7 +1963,7 @@ def _copy_words(program, args, feeder):
         if len(plain) < (1 if feeder else 2):
             return None
         target = plain.pop()
-    if program in ("rsync", "scp") and _REMOTE.match(target):
+    if program in ("rsync", "scp") and re.match(r"rsync://|[^/]*:", _RUN_TIME_PART.sub("x", target)):
         return None
     sources = plain + (["$"] if feeder or "{}" in plain else [])    # `{}`, xargs: any name
     return _CopyWords(target, [s for s in sources if s != "{}"], "deep" in flags or program == "mv",
@@ -1993,16 +2025,61 @@ def _copies_over_us(program, args, cwds, seen, feeder=False):
         return bool(inner) and _prog_name(inner[0]) in _COPY_VALUED and \
             _copies_over_us(_prog_name(inner[0]), inner[1:], cwds, seen)
     words = _copy_words(program, args, feeder) if program in _COPY_VALUED else None
-    if words is None or not (words.deep or words.parents):
-        return False
     home, until = _realpath(_home()), time.monotonic() + ARCHIVE_SECONDS
+    if words is None or not (words.deep or words.parents):
+        return _copies_settings_somewhere(program, args, cwds, home)
     for cwd in cwds:
+        roots = []
         for spot in seen.spots(words.dest, [cwd]):
-            if "$" in spot or "`" in spot:
-                continue
-            root = _realpath(spot)
+            if cwd == _UNKNOWN_CWD or "$" in spot or "`" in spot or re.match(r"~[-+0-9]", words.dest):
+                roots += _may_lead_to_us(words.dest, cwd, home)
+            else:
+                roots.append(_realpath(spot))
+        for root in dict.fromkeys(roots):
             for source in (form for word in words.sources for form in _brace_forms(word)):
                 if _copy_reaches_us(program, source, cwd, root, words, home, until, seen.changed):
+                    return True
+    return False
+
+
+_RUN_TIME_PART = re.compile(r"\$\{[^{}]*\}|\$\w+|\$[@*#?!$-]|`[^`]*`?|\$\(?|^~[-+0-9]\d*")
+
+
+def _may_lead_to_us(dest, cwd, home):
+    """The ones of ~ and ~/.claude that a target only known at run time (`$T`, `$T/`,
+    `/home/$U`, `.` in an unknown folder) could be (BUG-158). `$T/build` is neither."""
+    text = re.sub(r"^(?:~|\$\{?HOME\}?)(?=/|$)", lambda m: home, dest)
+    if not re.match(r"[/$`~]", text):
+        text = os.path.join("$" if cwd == _UNKNOWN_CWD else cwd, text)
+    fixed, at, pattern = "", 0, ""
+    for part in _RUN_TIME_PART.finditer(text):
+        pattern += re.escape(text[at:part.start()]) + "\0"
+        at = part.end()
+    pattern += re.escape(text[at:])
+    pattern = re.sub(r"(?:/|\\\.(?=/|$))+$", "", re.sub(r"/(?:\\\./)+", "/", pattern)) or "/"
+    if "/\\.\\./" in pattern or pattern.endswith("/\\.\\."):
+        pattern = "\0"                          # `$T/..`
+    fixed = re.compile(pattern.replace("\0", ".*"), re.I | re.S)
+    return [spot for spot in (home, os.path.join(home, ".claude"))
+            if fixed.fullmatch(spot) or fixed.fullmatch(spot + "/")]
+
+
+def _copies_settings_somewhere(program, args, cwds, home):
+    """`cp x/settings.json "$T"`: one file with the name of one of ours, into a folder
+    only known at run time."""
+    if program not in ("cp", "install", "scp", "rsync"):
+        return False
+    plain = [a for a in args if not a.startswith("-")]
+    targets = _target_dirs(program, args) or plain[-1:]
+    for dest in targets:
+        for cwd in cwds:
+            if not (_RUN_TIME_PART.search(dest) or (cwd == _UNKNOWN_CWD and not re.match(r"[/~]", dest))) \
+                    or re.match(r"[^/]*:", dest):
+                continue
+            for root in _may_lead_to_us(dest, cwd, home):
+                names = [os.path.basename(a) for a in plain if a != dest]
+                if any(_path_kinds(os.path.join(root, name), [root]) & {"state", "settings", "pkg", "interp"}
+                       for name in names if name not in ("", ".", "..") and not _RUN_TIME_PART.search(name)):
                     return True
     return False
 
@@ -2041,7 +2118,7 @@ def _copy_reaches_us(program, source, cwd, root, words, home, until, changed):
         return True
     if not kinds & {"ancestor", "claude_dir"}:
         return False
-    if (words.deletes and contents) or program == "mv":
+    if words.deletes or program == "mv":
         return True         # `rsync --delete`: what the source lacks goes; `mv -b`: the whole old folder
     if unseen or _GLOB_CHARS.search(path):
         found = None
@@ -2401,7 +2478,7 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
     home = os.path.realpath(_home())
     seen = seen or _InterpreterNames()
     sets_switch = "STILLRUNNING_" in command
-    command, bodies = _strip_heredocs(_decode_ansi_c(re.sub(r"\\\r?\n", "", command)))
+    command, bodies = _strip_heredocs(_as_bash_reads(_NEW_FOLDER.sub("/tmp/.a-new-folder", command)))
     command, inner = _lift_substitutions(command)
     for piece in inner:
         if depth < 3 and _paths_touch_protection(piece, cwds, depth + 1, seen.inner()):
@@ -2423,6 +2500,8 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
         body = bodies.pop(0) if cmd.has_heredoc and bodies else None
         start = _program_index(cmd)
         program = _called_program(cmd, start)
+        seen.cwds = cwds
+        seen.in_brackets += cmd.op.count("(") - cmd.op.count(")")
         seen.learn(cmd, start, program, cwds)
         if number >= find_end:
             if not _PIPE.search(cmd.op):
@@ -2466,7 +2545,9 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                     _unpacks_over_us(program, spelled, cwds, seen):
                 return True
         # with the variables filled in: `$D` alone could hold anything
-        if any(_copies_over_us(program, spelled, cwds, seen, feeder) for spelled in seen.variants(args) or [args]):
+        filled = seen.variants(args)
+        if any(_copies_over_us(program, spelled, cwds, seen, feeder)
+               for spelled in filled + ([args] if not filled or seen.not_sure(args) else [])):
             return True
         for spelled in [cmd.writes] + seen.variants(list(cmd.writes)):
             if any(seen.names(target, cwds) for target in spelled):
@@ -2615,9 +2696,12 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
             if "$" in target and not re.match(r"^\$\{?HOME\}?(/|$)", target) or target == "-":
                 # `B=<venv>/bin; cd $B`: where that leads, for the interpreter only
                 known = [os.path.expanduser(v[0]) for v in seen.variants([target]) if "$" not in v[0]]
+                sure = bool(known) and not seen.not_sure([target])
                 seen.here = [os.path.normpath(os.path.join(c, k)) for k in known
                              for c in [c for c in cwds if c != _UNKNOWN_CWD][:1] or ["/.unknown-folder"]]
-                cwds = [_UNKNOWN_CWD]
+                cwds = ([] if sure else [_UNKNOWN_CWD]) + [
+                    os.path.normpath(os.path.join(c, k)) for k in known for c in cwds if c != _UNKNOWN_CWD or os.path.isabs(k)]
+                cwds = cwds or [_UNKNOWN_CWD]
                 seen.folder = target if "$" in target else None
             elif _UNKNOWN_CWD in cwds and not os.path.isabs(os.path.expanduser(target)) \
                     and not target.startswith("$"):
@@ -2660,7 +2744,7 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                     return True
     # `P=<python>; echo $(rm $P)`: read again now that P is known to be the interpreter
     return depth < 3 and any(
-        (seen.held or seen.variants([piece])) and _paths_touch_protection(piece, cwds, depth + 1, seen.inner())
+        (seen.held or (seen.values and seen.variants([piece]))) and _paths_touch_protection(piece, cwds, depth + 1, seen.inner())
         for piece in inner)
 
 
@@ -3749,7 +3833,7 @@ class _Cmd(list):
 
 
 def _simple_commands(tokens):
-    out, current, in_comment, pending, op = [], _Cmd(), False, None, ""
+    out, current, pending, op = [], _Cmd(), None, ""
 
     def flush(next_op):
         nonlocal current, op
@@ -3788,14 +3872,7 @@ def _simple_commands(tokens):
                 pending = "other"
             continue
         if _is_op(token):
-            if "\n" in token:
-                in_comment = False
             flush(token)
-            continue
-        if in_comment:
-            continue
-        if token.startswith("#") and not current:
-            in_comment = True
             continue
         current.append(token)
     flush("")
@@ -5264,8 +5341,156 @@ def _parse_simple(tokens, res, cwd, env, read_file, exists, depth, feeds_shell=F
 
 _SUBSTITUTION = re.compile(r"\$\(([^()`]*)\)|`([^`]*)`")
 _SUBST_MARK = "$__SUBST__"
+_NEW_FOLDER = re.compile(r"\$\(\s*mktemp\b[^()`;|&<>\n]*\)|`\s*mktemp\b[^()`;|&<>\n]*`")      # never one of ours
 _HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1([^\n]*)\n(.*?)\n[ \t]*\2[ \t]*(?=\n|$)",
                       re.S)
+
+
+_HEREDOC_WORD = re.compile(r"<<(-?)[ \t]*((?:\\.|'[^']*'|\"[^\"]*\"|[^\s;|&()<>'\"\\])+)")
+
+
+def _drop_comments(text):
+    """`text` without the comments bash skips (BUG-157): `#` at the start of a word, up
+    to the end of the line, also when that line ends in a backslash. Not inside quotes,
+    `${…}`, `((…))` or a here-document. Text that can't be followed to its end comes
+    back as it was: nothing that may run is ever dropped."""
+    if "#" not in text:
+        return text
+    out, i, end = [], 0, len(text)
+    inside = []         # the open brackets and quotes: " ( $( ` ${ (( and case
+    in_word, heredocs = False, []
+    while i < end:
+        ch = text[i]
+        top = inside[-1] if inside else ""
+        step = 1
+        if ch == "\\":
+            step = 2
+            in_word = in_word if text[i + 1:i + 2] == "\n" else True
+        elif top == '"' or top == "${":
+            if ch == '"':
+                if top == '"':
+                    inside.pop()
+                    in_word = True
+                else:
+                    inside.append('"')
+            elif ch == "'" and top == "${":
+                if '"' in inside:
+                    return text                 # a quote there or a plain character: depends on the operator
+                step = text.find("'", i + 1) + 1 - i
+            elif ch == "}" and top == "${":
+                inside.pop()
+                in_word = True
+            elif ch == "`":
+                if "`" in inside:
+                    return text
+                inside.append("`")
+                in_word = False
+            elif text.startswith("${", i):
+                inside.append("${")
+                step = 2
+            elif text.startswith("$((", i):
+                inside += ["((", "(("]
+                step = 3
+            elif text.startswith("$(", i):
+                inside.append("$(")
+                in_word, step = False, 2
+        elif ch == "'":
+            if text[i - 1:i] == "$" and in_word:            # $'…' knows \'
+                close = re.compile(r"'(?:[^'\\]|\\.)*'", re.S).match(text, i)
+                step = close.end() - i if close else 0
+            else:
+                step = text.find("'", i + 1) + 1 - i
+            in_word = True
+        elif ch == '"':
+            inside.append('"')
+        elif top == "((":
+            if ch == "(":
+                inside.append("((")
+            elif ch == ")":
+                inside.pop()
+                in_word = True
+        elif ch == "#" and not in_word:
+            stop = re.compile(r"[\n`]" if "`" in inside else r"\n").search(text, i)
+            i = stop.start() if stop else end
+            continue
+        elif ch == "`":
+            if "`" in inside:
+                if top != "`":
+                    return text
+                inside.pop()
+                in_word = True
+            else:
+                inside.append("`")
+                in_word = False
+        elif text.startswith("$((", i):
+            inside += ["((", "(("]
+            step = 3
+        elif text.startswith("${", i):
+            inside.append("${")
+            step = 2
+        elif text.startswith("$(", i) or (ch in "<>" and text[i + 1:i + 2] == "("):
+            inside.append("$(")
+            in_word, step = False, 2
+        elif ch == "$":
+            in_word = True
+            step = 2 if text[i + 1:i + 2] in ("#", "$", "?", "!", "-", "@", "*") else 1
+        elif ch == "(":
+            if text.startswith("((", i) or (in_word and text[i - 1:i] in ("?", "*", "+", "@", "!")):
+                inside.append("((")             # arithmetic, or a pattern such as @(a|b)
+            else:
+                inside.append("(")
+            in_word = False
+        elif ch == ")":
+            if top in ("(", "$("):
+                in_word = inside.pop() == "$("
+            elif top == "case":
+                in_word = False                 # behind a pattern
+            else:
+                return text
+        elif ch == "<" and text.startswith("<<", i) and not text.startswith("<<<", i):
+            named = _HEREDOC_WORD.match(text, i)
+            if not named:
+                return text
+            heredocs.append((named.group(1), re.sub(r"\\(.)|['\"]", r"\1", named.group(2))))
+            step = named.end() - i
+            in_word = True
+        elif ch == "<" and text.startswith("<<<", i):
+            in_word, step = False, 3
+        elif ch == "\n":
+            in_word = False
+            for tabs, word in heredocs:         # the lines of each here-document, as they are
+                while True:
+                    stop = text.find("\n", i + step)
+                    line = text[i + step:stop if stop >= 0 else end]
+                    if (line.lstrip("\t") if tabs else line) == word:
+                        step += len(line)
+                        break
+                    if stop < 0:
+                        return text
+                    step += len(line) + 1
+            heredocs = []
+        elif ch in " \t;|&<>":
+            in_word = False
+        else:
+            word = None if in_word else re.compile(r"(case|esac)(?=[\s;|&()]|$)").match(text, i)
+            if word and word.group() == "esac" and top == "case":
+                inside.pop()
+            elif word and word.group() == "case" and re.search(
+                    r"(?:^|[;|&(`\n]|\b(?:then|do|else|in)|!|\{)\s*$", text[max(0, i - 40):i]):
+                inside.append("case")
+            step = len(word.group()) if word else 1
+            in_word = True
+        if step < 1:
+            return text                         # a quote that is never closed
+        out.append(text[i:i + step])
+        i += step
+    return text if inside or heredocs else "".join(out)
+
+
+def _as_bash_reads(command):
+    """Comments gone, lines that end in a backslash joined, `$'…'` decoded. In that
+    order: a comment ends with its line, whatever stands at the end of it."""
+    return _decode_ansi_c(re.sub(r"\\\r?\n", "", _drop_comments(command)))
 
 
 def _strip_heredocs(command):
@@ -5448,7 +5673,7 @@ _NOTEBOOK_PREFIX = re.compile(r"(?m)^([ \t]*)[!%]{1,2}[ \t]*(?=(?:pip|python|py|
 
 
 def _parse_into(command, res, cwd, env, read_file, exists, depth, output_runs=False):
-    command = _NOTEBOOK_PREFIX.sub(r"\1", _decode_ansi_c(re.sub(r"\\\r?\n", "", command)))
+    command = _NOTEBOOK_PREFIX.sub(r"\1", _as_bash_reads(command))
     command, bodies = _strip_heredocs(command)
     command, inner = _lift_substitutions(command)
     try:
@@ -5581,7 +5806,7 @@ def _collect_writes(command, res, depth=0):
     """Which files does this command itself write (redirections, tee, curl -o,
     wget, cp, mv, sed -i, dd)? An install that reads one of them cannot be
     judged from what the file holds now."""
-    command, _bodies = _strip_heredocs(_decode_ansi_c(re.sub(r"\\\r?\n", "", command)))
+    command, _bodies = _strip_heredocs(_as_bash_reads(command))
     command, inner = _lift_substitutions(command)
     for piece in inner:
         if depth < 3:
@@ -8360,9 +8585,10 @@ def _load_receipt(path):
     return receipt
 
 
-def _write_receipt(path, original, installed_sha):
+def _write_receipt(path, original, installed_sha, edited=False):
+    """`edited`: `original` holds changes made after the first registration."""
     import base64
-    receipt = {"v": 1, "path": path, "existed": original is not None,
+    receipt = {"v": 1, "path": path, "existed": original is not None, "edited": edited,
                "original_b64": base64.b64encode(original or b"").decode(),
                "installed_sha256": installed_sha}
     try:
@@ -8420,13 +8646,18 @@ def _install(statusline, panel):
     messages = []
     # What the file held before our FIRST install: a re-install on top of our
     # own unmodified install keeps the earlier original.
-    receipt = _load_receipt(path)
+    receipt, edited = _load_receipt(path), False
     if receipt and _sha256_file(path) == receipt.get("installed_sha256"):
         import base64
+        edited = bool(receipt.get("edited"))
         original = base64.b64decode(receipt.get("original_b64", "")) if receipt.get("existed") else None
     elif existed:
         with open(path, "rb") as handle:
             original = handle.read()
+        before = json.loads(json.dumps(data))
+        if _take_out_ours(before):          # never keep our own entry as "the original" (BUG-162)
+            edited = True
+            original = (json.dumps(before, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     else:
         original = None
     if existed:
@@ -8449,7 +8680,7 @@ def _install(statusline, panel):
     if panel:
         _add_panel(data, messages)
     _atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    _write_receipt(path, original, _sha256_file(path))
+    _write_receipt(path, original, _sha256_file(path), edited)
     _clean_legacy_hooks_json(messages)
     messages.insert(0, f"Claude Code hook installed in {path}")
     return messages
@@ -8466,39 +8697,64 @@ def _uninstall():
     messages = []
     changed = False
     # Nothing else changed the file since install → put it back byte for byte.
-    if existed and _restore_exact(path, _load_receipt(path)):
+    receipt = _load_receipt(path)
+    if existed and not _holds_our_entry(receipt) and _restore_exact(path, receipt):
         _forget_receipt()
         _remove_launcher()
         _clean_legacy_hooks_json(messages)
-        messages.insert(0, "Claude Code hook removed. settings.json is exactly as it was "
-                           "before stillrunning was installed.")
+        messages.insert(0, "Claude Code hook removed." if receipt.get("edited") else
+                        "Claude Code hook removed. settings.json is exactly as it was "
+                        "before stillrunning was installed.")
         return messages
     _forget_receipt()
     if existed:
-        hooks = data.get("hooks", {})
-        before = hooks.get("PreToolUse", [])
-        after = _strip_ours(before)
-        if after != before:
-            changed = True
-            if after:
-                hooks["PreToolUse"] = after
-            else:
-                hooks.pop("PreToolUse", None)
-            if not hooks:
-                data.pop("hooks", None)
-        if _is_our_statusline(data.get("statusLine")):
-            data.pop("statusLine")
-            changed = True
-        if _remove_panel(data):
-            changed = True
+        changed = _take_out_ours(data)
         if changed:
             messages.append(f"Backup: {_backup(path)}")
             _atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    _remove_launcher()
+    if existed and os.path.basename(launcher_path()) in json.dumps(data):
+        # without the file, Claude Code would block every command
+        messages.append(f"{path} still names {launcher_path()} in a place stillrunning did not put it, "
+                        "so that file stays. Take the entry out yourself, then run this again.")
+    else:
+        _remove_launcher()
     _clean_legacy_hooks_json(messages)
     messages.insert(0, "Claude Code hook removed." if changed
                     else "No stillrunning hook found in settings.json.")
     return messages
+
+
+def _take_out_ours(data):
+    """Removes our hook entry, status line and panel from the settings. → was there any?"""
+    hooks = data.get("hooks", {})
+    changed = False
+    for event in [e for e in hooks if isinstance(hooks[e], list)]:
+        after = _strip_ours(hooks[event])
+        if after != hooks[event]:
+            changed = True
+            hooks[event] = after
+            if not after:
+                hooks.pop(event)
+    if changed and not hooks:
+        data.pop("hooks", None)
+    if _is_our_statusline(data.get("statusLine")):
+        data.pop("statusLine")
+        changed = True
+    return bool(_remove_panel(data)) or changed
+
+
+def _holds_our_entry(receipt):
+    """Is the file to put back one with our own entry in it, or not readable? Versions
+    up to 2.16.0 kept such a file when the hook was registered twice (BUG-162)."""
+    import base64
+    if not receipt or not receipt.get("existed"):
+        return False
+    try:
+        original = base64.b64decode(receipt.get("original_b64", "")).decode("utf-8-sig")
+        return bool(original.strip()) and (_take_out_ours(json.loads(original))
+                                           or os.path.basename(launcher_path()) in original)
+    except (ValueError, AttributeError, TypeError):    # lint: allowed-silent(the caller edits the file instead)
+        return True
 
 
 def _remove_launcher():

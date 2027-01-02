@@ -961,9 +961,10 @@ def _manifest_cve_findings(pkgs: list) -> list:
             for pkg, raw in zip(pkgs, got)]
 
 
-def _scan_manifest(path_str: str, constraints: bool = False, with_packages=(), with_files=()) -> int:
+def _scan_manifest(path_str: str, constraints: bool = False, with_packages=(), with_files=(), conda: bool = False) -> int:
     """Check every package named in a requirements / lock / manifest file, or
-    with `constraints` what a constraints file (`pip -c`) would install.
+    with `constraints` what a constraints file (`pip -c`) would install. `conda`:
+    it is the file of `conda env create`, whatever its name.
     `with_packages` and `with_files` are installed by the same command: they are
     not checked here, but the versions this file pins for them are.
     Returns 0 nothing on the blocklist, 10 BLOCKED, 11 SUSPICIOUS, 14 a line a
@@ -990,7 +991,8 @@ def _scan_manifest(path_str: str, constraints: bool = False, with_packages=(), w
     named = [name for name in (_split_spec(spec)[0] for spec in with_packages) if name]
     for other in with_files:
         named += names_in(Path(other).expanduser())
-    specs, problems = read_manifest(path, "constraints" if constraints else None, tuple(named))
+    kind = "constraints" if constraints else "conda" if conda and path.suffix.lower() != ".txt" else None
+    specs, problems = read_manifest(path, kind, tuple(named))
     if specs is None:
         print(f"\033[91mERROR\033[0m: {path.name} is not a kind of file stillrunning can read "
               f"(requirements files, pyproject.toml, Pipfile, package.json, package-lock.json, "
@@ -1718,7 +1720,73 @@ _CONDA_ACTIVATE_SCRIPT = '''#!/bin/bash
 _original_conda=$(which -a conda 2>/dev/null | grep -v stillrunning | head -1)
 [[ -z "$_original_conda" ]] && _original_conda="/opt/conda/bin/conda"
 
+# `conda env create` and `conda env update` install what a file names.
+__stillrunning_conda_env() {
+    local arg verb="" want="" found="" file rc
+    for arg in "$@"; do
+        case "$arg" in -h|--help) return 0 ;; esac
+    done
+    for arg in "$@"; do
+        if [[ -n "$want" ]]; then
+            file="$arg"
+            [[ "$want" == "file" ]] || file=""
+            want=""
+            [[ -n "$file" ]] || continue
+        elif [[ "$verb" != "create" && "$verb" != "update" ]]; then
+            case "$arg" in
+                -*) ;;
+                env) [[ -z "$verb" ]] || return 0; verb="env" ;;
+                create|update) [[ "$verb" == "env" ]] || return 0; verb="$arg" ;;
+                *) return 0 ;;
+            esac
+            continue
+        else
+            # a long option may be cut short: `--fi FILE`
+            case "$arg" in
+                --f=*|--fi=*|--fil=*|--file=*) file="${arg#*=}" ;;
+                --f|--fi|--fil|--file) want="file"; continue ;;
+                --n|--na*|--p|--pre*|--so*|--su*|--pl*|--co*|--en*)
+                    [[ "$arg" == *=* ]] || want="other"
+                    continue ;;
+                --*) continue ;;
+                *)
+                    if [[ "$arg" =~ ^-[qvydk]*([fnp])(.*)$ ]]; then
+                        want="other"
+                        [[ "$arg" =~ ^-[qvydk]*f ]] && want="file"
+                        file="${arg#"${arg%%[fnp]*}"}"
+                        file="${file#?}"
+                        file="${file#=}"
+                        [[ -n "$file" ]] || continue
+                        [[ "$want" == "file" ]] || file=""
+                        want=""
+                        [[ -n "$file" ]] || continue
+                    elif [[ "$arg" == -* ]]; then
+                        continue
+                    else
+                        found=1
+                        __stillrunning_verdict "$arg" url || return 1
+                        continue
+                    fi ;;
+            esac
+        fi
+        found=1
+        if [[ "$file" == *://* ]]; then
+            __stillrunning_verdict "the environment" url || return 1
+            continue
+        fi
+        rc=0
+        stillrunning scan-manifest --conda "$file" >/dev/null 2>&1 || rc=$?
+        __stillrunning_verdict "$file" "$rc" || return 1
+    done
+    [[ "$verb" == "create" || "$verb" == "update" ]] || return 0
+    [[ -z "$found" ]] || return 0
+    rc=0
+    stillrunning scan-manifest --conda environment.yml >/dev/null 2>&1 || rc=$?
+    __stillrunning_verdict environment.yml "$rc"
+}
+
 function conda() {
+    __stillrunning_conda_env "$@" || return 1
     if [[ "$1" == "install" || "$1" == "create" ]]; then
         local cmd="$1"
         shift
@@ -1738,7 +1806,7 @@ function conda() {
         "$_original_conda" "$@"
     fi
 }
-export -f conda
+export -f conda __stillrunning_conda_env __stillrunning_verdict
 '''
 
 
@@ -2131,6 +2199,8 @@ def main_cli() -> None:
     manifest_parser.add_argument("path", help="Path to manifest file")
     manifest_parser.add_argument("--constraints", action="store_true",
                                  help="Read it as a pip constraints file (-c): its pins are not installs")
+    manifest_parser.add_argument("--conda", action="store_true",
+                                 help="Read it as a conda environment file, whatever its name")
     manifest_parser.add_argument("--with", action="append", default=[], dest="with_packages", metavar="PACKAGE",
                                  help="The same command also installs this package: check the version the file pins for it")
     manifest_parser.add_argument("--with-file", action="append", default=[], dest="with_files", metavar="FILE",
@@ -2259,7 +2329,7 @@ def main_cli() -> None:
 
     # v2.4.0: Handle scan-manifest subcommand
     if args.command == "scan-manifest":
-        _exit_after_scan(lambda: _scan_manifest(args.path, args.constraints, args.with_packages, args.with_files))
+        _exit_after_scan(lambda: _scan_manifest(args.path, args.constraints, args.with_packages, args.with_files, args.conda))
 
     # v2.5.0: Handle venv-install/uninstall
     if args.command == "venv-install":
