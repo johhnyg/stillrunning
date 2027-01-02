@@ -377,7 +377,8 @@ spellings (each one is a test):
 | A name that is not on the registry (an AI-invented name) | Asked about, even with `STILLRUNNING_ALLOW_UNVERIFIED=1`; a private package: `stillrunning allow <name>` |
 | A listed **version** (`litellm==1.82.8`, `axios@1.14.1`) | Blocked; a range or tag for such a package is asked about |
 | A requirements file, in this folder or one reached by `cd` / `pushd` / a subshell | Every name in it, and in the files it includes, is looked up; a line it cannot read is asked about |
-| A constraints file (`-c`, `PIP_CONSTRAINT`) | Its pins are not installs; a `-r` file it names is looked up, a web address or custom index in it is asked about |
+| A constraints file (`-c`, `PIP_CONSTRAINT`) | The version it pins for a package in the command is the one checked; a `-r` file it names is looked up; a web address or custom index in it is asked about. Its other pins are only compared with the blocklists on your own machine (the built-in names, and the offline list if you made one) |
+| `pip install --group`, `--requirements-from-script` | Asked about: the hook does not read those lists. `stillrunning scan-manifest pyproject.toml` checks the groups |
 | Clustered flags (`pip install -Ur requirements.txt`), notebook cells (`!pip`, `%pip`) | Read correctly |
 | Behind `sudo -n`, `env`, `time -p`, `nohup`, `xargs`, `poetry run`, `uv run`, any other prefix | Looked up |
 | Inside `sh -c '…'`, `bash -euo pipefail <<EOF`, `eval`, a pipe into a shell, a variable holding the command | Looked up |

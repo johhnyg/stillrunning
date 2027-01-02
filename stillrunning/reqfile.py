@@ -45,6 +45,9 @@ _LONG = [name for name in list(_WITH_VALUE) + list(_SWITCHES) if name.startswith
 _COMMENT = re.compile(r"(?:^|(?<=\s))#")
 _VARIABLE = re.compile(r"\$\{[A-Z0-9_]+\}")
 _CODING = re.compile(r"coding[:=]\s*([-\w.]+)")
+# where a script's own package list starts (PEP 723). It stands in comments, and
+# pip 26 reads it for `--requirements FILE`, which used to be `-r` (BUG-140).
+_SCRIPT = re.compile(r"^# /// script\s*$", re.M)
 _UTF8 = {"utf-8", "utf8", "ascii", "us-ascii"}
 
 
@@ -138,6 +141,8 @@ def read(text):
         text = text[1:]                     # a byte order mark: pip skips one
     if _other_encoding(text):
         yield Item(1, "problem", "says it is written in another encoding than UTF-8", "")
+    if _SCRIPT.search(text):
+        yield Item(1, "problem", "is a script that names its own packages", "")
     for number, line in joined_lines(text):
         if _VARIABLE.search(line):
             yield Item(number, "problem", "uses an environment variable", line)

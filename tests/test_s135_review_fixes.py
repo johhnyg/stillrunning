@@ -457,7 +457,8 @@ from test_s135_claude_hook import run_wrapper  # noqa: E402  (hermetic wrapper r
 def test_pip_wrapper_reads_attached_requirement_flags(tmp_path):
     r, calls = run_wrapper(tmp_path, "pip", ["install", "-rreq.txt", "-r=more.txt",
                                              "--requirement=third.txt"])
-    assert calls[:3] == ["scan-manifest req.txt", "scan-manifest more.txt", "scan-manifest third.txt"]
+    assert [call.split(" --with")[0] for call in calls[:3]] == [
+        "scan-manifest req.txt", "scan-manifest more.txt", "scan-manifest third.txt"]
     r, calls = run_wrapper(tmp_path, "pip", ["install", "-rreq.txt"], scan_rc=10)
     assert r.returncode == 1 and not any(c.startswith("RAN") for c in calls)
 

@@ -127,8 +127,8 @@
   `${VARIABLE}`, an open quote, a file that is not UTF-8 (or says so in a `coding:` line), a file
   from a web address, a missing file, or one too long for the hook to read whole.
 - **Constraints files (`-c`) are read**, in a requirements file, on the command line and from
-  `PIP_CONSTRAINT`. pip installs what a `-r` line in one names, and that was not checked. Its pins
-  are not installs; for a package the requirements name, the pinned version is checked too.
+  `PIP_CONSTRAINT`. pip installs what a `-r` line in one names, and that was not checked. How its
+  pins are checked: see BUG-139 below.
 - **A custom package index is noticed anywhere on a line**, in pip's short forms
   (`--extra-index URL`) and as `--pypi-url`. `scan-manifest` now exits 1 for a file that uses one,
   and `stillrunning-intercept` asks or stops. Exactly `https://pypi.org/simple` (or `/simple/`)
@@ -191,6 +191,49 @@ package). These forms passed without a question:
   the hook is switched off. **If you edit one of these files by hand, run `stillrunning
   approve-changes` afterwards.** It is not tamper-proof: a program that can write these files can
   write the fingerprints too.
+
+### The version that gets installed is the version checked (BUG-139, BUG-141, security)
+
+- **The version a constraints file pins is checked by every check**: the Claude Code hook,
+  `scan-manifest`, `stillrunning-intercept` and the terminal `pip` wrapper, wherever `-c` stands, in
+  any file of the command and in `PIP_CONSTRAINT`. A listed version is blocked. With a version range
+  the hook asks when some versions of the package are listed. `a.b`, `a_b` and `a-b` are one name.
+- **A listed version pinned for a package nobody names is blocked too**, because it may be installed as
+  a dependency. These pins are only compared with the blocklists on your own machine (the built-in
+  names, and the offline list if you made one with `stillrunning blocklist --refresh`); nothing is
+  looked up online for them, so long constraints files stay fast.
+- **`--pre` in a requirements file counts for the names before it**, too.
+- **`stillrunning-intercept` checks the version you name** (`pkg==1.0.0`, `pkg@1.0.0`, an
+  `alias@npm:pkg@1.0.0`, or in a file). It checked the latest one. It asks about a range that may
+  reach a listed version.
+- **`scan-manifest` keeps the versions** in `pyproject.toml`, `Pipfile` and the pip list of
+  `environment.yml`. In a `Pipfile` it also reads quoted names and your own categories.
+- **The pip list of an `environment.yml` is read the way pip reads it** (BUG-150): files named with
+  `-r` and `-c` are followed, and a custom index, `--pre` or anything else that can't be read is
+  "Couldn't check" with its line number, never skipped. So is a package from a web or git address:
+  `scan-manifest` exits 1, and `stillrunning-intercept` names the address (without a password in it)
+  and asks. The same goes for the files the list names. Every version pinned in a `-c` file is looked
+  up. Local folders are "Not looked up". Lists written as `[a, b]` or without indentation are read too.
+
+### Dependency groups, scripts and scoped npm names (BUG-140, BUG-145, security)
+
+- **`pip install --group` and `--requirements-from-script`** (pip 25.1 and 26), their short forms,
+  `PIP_GROUP` and `PIP_REQUIREMENTS_FROM_SCRIPT`: the hook asks. `stillrunning-intercept` and the
+  terminal `pip` wrapper check the whole `pyproject.toml` for a group, and stop at a script. pip 26
+  also takes `--requirements FILE` as a script; a script's own list is now "Couldn't check".
+- **`stillrunning-intercept npm install @scope/name`** skipped scoped names without a word.
+
+- **The hook asks about more ways to set or remove a `STILLRUNNING_*` variable** (security): also
+  `NAME+=1`, `env -u NAME`, `find -exec env NAME=1`, a name put together from pieces, and a script the
+  same command writes and runs. These variables are yours to set, not Claude's. Searching for one, or
+  naming it in a commit message, doesn't ask.
+
+### Messages that say what to do (BUG-143)
+
+- A custom package index: `scan-manifest` says why it matters and what you can do.
+- The terminal wrappers said "offline or server error" about a file they could not fully check. They
+  now name the command that shows the reason.
+- The terminal wrapper changes need a new wrapper: `stillrunning shell-install`.
 
 ### `--pre -r FILE` and `--requirem FILE` lines in requirements files are followed (BUG-118, security)
 
