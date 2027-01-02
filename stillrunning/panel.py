@@ -75,6 +75,9 @@ def protection():
         if state == "on" and not watches_edits:
             problems.append("The hook does not watch file edits, so its own settings could be changed "
                             "without asking you. Fix: stillrunning --hook-claude-code")
+        if claude_hook.hooks_switched_off():
+            state = "off"
+            problems = [f"{claude_hook.HOOKS_OFF}. Fix: {claude_hook.HOOKS_OFF_FIX}"]
     elif state == "off":
         problems.append("The Claude Code hook is not switched on (" + reason + "). "
                         "Fix: stillrunning --hook-claude-code")

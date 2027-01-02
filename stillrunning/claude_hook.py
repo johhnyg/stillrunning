@@ -1834,8 +1834,200 @@ def _unpacks_over_us(program, args, cwds, seen):
     return False
 
 
+# ── BUG-146: a folder copied over our own files ──
+# Options that take a value: (letters, words). A wrong guess only adds a source.
+_COPY_VALUED = {
+    "cp": ("S", {"--suffix"}), "mv": ("S", {"--suffix"}), "scp": ("cFiJlPSoDX", set()),
+    "rsync": ("efTBM", {
+        "--rsh", "--filter", "--temp-dir", "--block-size", "--remote-option", "--exclude", "--include",
+        "--exclude-from", "--include-from", "--files-from", "--rsync-path", "--backup-dir", "--suffix",
+        "--log-file", "--log-file-format", "--out-format", "--link-dest", "--compare-dest", "--copy-dest",
+        "--port", "--password-file", "--timeout", "--contimeout", "--bwlimit", "--max-size", "--min-size",
+        "--max-delete", "--chmod", "--chown", "--usermap", "--groupmap", "--compress-level", "--partial-dir",
+        "--info", "--debug", "--modify-window", "--write-batch", "--sockopts", "--address", "--protocol"}),
+}
+_REMOTE = re.compile(r"^(?:rsync://|[^/~$`]*:)")
+_CopyWords = collections.namedtuple("_CopyWords", "dest sources deep exact parents deletes")
+
+
+def _copy_words(program, args, feeder):
+    """→ what this copy writes into, its sources, and whether it takes whole folders
+    (deep), takes DEST as the new name (-T), keeps the sources' paths (--parents, -R)
+    and removes what the source lacks (--delete); None when it copies nothing here."""
+    letters, valued = _COPY_VALUED[program]
+    target, plain, flags, i = None, [], set(), 0
+
+    def is_flag(name, *full):
+        return any(len(name) > 3 and word.startswith(name) for word in full)
+
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            plain += args[i:]
+            break
+        name, eq, value = arg.partition("=")
+        if not arg.startswith("-") or arg == "-":
+            plain.append(arg)
+        elif arg.startswith("--"):
+            if name in valued:
+                i += 0 if eq else 1
+            elif program in ("cp", "mv") and is_flag(name, "--target-directory"):
+                target = value if eq else (args[i] if i < len(args) else "")
+                i += 0 if eq else 1
+            elif is_flag(name, "--recursive", "--archive"):
+                flags.add("deep")
+            elif is_flag(name, "--no-target-directory"):
+                flags.add("exact")
+            elif is_flag(name, "--parents", "--relative"):
+                flags.add("parents")
+            elif program == "rsync" and name.startswith("--del"):
+                flags.add("deletes")
+            elif arg == "--dry-run" or arg == "--help":
+                return None
+            if name == "--files-from":
+                flags.add("deep")
+        else:
+            for at, letter in enumerate(arg[1:], 1):
+                if letter in letters or (letter == "t" and program in ("cp", "mv")):
+                    value = arg[at + 1:]
+                    if not value:
+                        value = args[i] if i < len(args) else ""
+                        i += 1
+                    target = value if letter == "t" else target
+                    break
+                if letter == "n" and program == "rsync":
+                    return None
+                flags |= {"deep"} if letter in ("raR" if program == "cp" else "ra") else set()
+                flags |= {"exact"} if letter == "T" else set()
+                flags |= {"parents"} if letter == "R" and program == "rsync" else set()
+    if target is None:
+        if len(plain) < (1 if feeder else 2):
+            return None
+        target = plain.pop()
+    if program in ("rsync", "scp") and _REMOTE.match(target):
+        return None
+    sources = plain + (["$"] if feeder or "{}" in plain else [])    # `{}`, xargs: any name
+    return _CopyWords(target, [s for s in sources if s != "{}"], "deep" in flags or program == "mv",
+                      "exact" in flags, "parents" in flags, "deletes" in flags)
+
+
+def _matching(path):
+    """The files a glob names. `*` also names dot-files here: the shell may be set to."""
+    found = [""]
+    for part in path.split("/"):
+        if not _GLOB_CHARS.search(part):
+            found = [f + part + "/" for f in found]
+            continue
+        after = []
+        for folder in found:
+            try:
+                after += [folder + name + "/" for name in os.listdir(folder or ".")
+                          if fnmatch.fnmatchcase(name, part)]
+            except OSError:  # lint: allowed-silent(no such folder: nothing in it to copy)
+                continue
+        found = after[:2000]
+    return [f[:-1] for f in found if os.path.lexists(f[:-1])]
+
+
+def _tree_reaches_us(path, landing, until):
+    """Would copying the folder `path` onto `landing` change a protected file? None:
+    not known (no such folder, unreadable, too large). Only folders that lead to our
+    files are looked into."""
+    if not os.path.isdir(path):
+        return False if os.path.lexists(path) else None     # a file does not replace a folder
+    todo, looked = [(path, landing)], set()
+    while todo:
+        folder, place = todo.pop()
+        spot = (os.path.realpath(folder), place)
+        if spot in looked:
+            continue
+        looked.add(spot)
+        try:
+            for entry in os.scandir(folder):
+                if time.monotonic() > until:
+                    return None
+                there = os.path.join(place, entry.name)
+                kinds = _path_kinds(there, [place])
+                if kinds & {"state", "settings", "pkg", "interp"} or ("claude_dir" in kinds and not entry.is_dir()):
+                    return True
+                if kinds & {"claude_dir", "ancestor"} and entry.is_dir():
+                    todo.append((entry.path, there))
+        except OSError:  # lint: allowed-silent(not known: the caller asks)
+            return None
+    return False
+
+
+def _copies_over_us(program, args, cwds, seen, feeder=False):
+    """Does this `cp -r`, `mv`, `rsync` or `scp -r` put something over our own files? What
+    the source holds decides, and doubt asks when it goes over the home folder itself."""
+    if program == "find":
+        at = next((n for n, a in enumerate(args) if a in ("-exec", "-execdir", "-ok", "-okdir")), None)
+        inner = [a for a in args[at + 1:] if a not in (";", "\\;", "+")] if at is not None else []
+        return bool(inner) and _prog_name(inner[0]) in _COPY_VALUED and \
+            _copies_over_us(_prog_name(inner[0]), inner[1:], cwds, seen)
+    words = _copy_words(program, args, feeder) if program in _COPY_VALUED else None
+    if words is None or not (words.deep or words.parents):
+        return False
+    home, until = _realpath(_home()), time.monotonic() + ARCHIVE_SECONDS
+    for cwd in cwds:
+        for spot in seen.spots(words.dest, [cwd]):
+            if "$" in spot or "`" in spot:
+                continue
+            root = _realpath(spot)
+            for source in (form for word in words.sources for form in _brace_forms(word)):
+                if _copy_reaches_us(program, source, cwd, root, words, home, until, seen.changed):
+                    return True
+    return False
+
+
+def _copy_reaches_us(program, source, cwd, root, words, home, until, changed):
+    """One source of `_copies_over_us`, in one folder the shell may be in."""
+    source = os.path.expanduser(re.sub(r"^\$\{?HOME\}?(?=/|$)", lambda m: home, source))
+    remote = _REMOTE.match(source) if program in ("rsync", "scp") else None
+    path = source[remote.end():] if remote else source
+    # not to be looked at from here: another machine, a variable, an unknown folder
+    unseen = bool(remote) or "$" in path or "`" in path or (cwd == _UNKNOWN_CWD and not os.path.isabs(path))
+    unknown = unseen or changed
+    last = path.rstrip("/").rsplit("/", 1)[-1]
+    contents = last in ("", ".", "..") or (
+        path.endswith("/") and (program == "rsync" or (program == "cp" and sys.platform == "darwin")))
+    if _GLOB_CHARS.search(path) and not unseen:
+        found = _matching(path if os.path.isabs(path) else os.path.join(cwd, path))
+        if any(_copy_reaches_us(program, f, cwd, root, words, home, until, False) for f in found):
+            return True
+        if found and not unknown:
+            return False
+        unknown = True
+    if words.parents and "$" not in path:
+        kept = path.split("/./", 1)[1] if program == "rsync" and "/./" in path else path
+        landing = os.path.normpath(os.path.join(root, kept.lstrip("/")))
+    elif contents or words.exact:
+        landing = root
+    elif "$" in last or "`" in last or _GLOB_CHARS.search(last):
+        # which name it gets is only known at run time: could it be one of ours?
+        names = (".claude", os.path.basename(_realpath(_state_dir())))
+        return root == home and ("$" in last or "`" in last or any(_comp_match(last, n) for n in names))
+    else:
+        landing = os.path.join(root, last)
+    kinds = _path_kinds(landing, [root])
+    if kinds & {"state", "settings", "pkg", "interp"}:
+        return True
+    if not kinds & {"ancestor", "claude_dir"}:
+        return False
+    if (words.deletes and contents) or program == "mv":
+        return True         # `rsync --delete`: what the source lacks goes; `mv -b`: the whole old folder
+    if unseen or _GLOB_CHARS.search(path):
+        found = None
+    else:
+        found = _tree_reaches_us(path if os.path.isabs(path) else os.path.join(cwd, path), landing, until)
+    if found is False and unknown:
+        found = None
+    return found or (found is None and (landing == home or "claude_dir" in kinds))
+
+
 def _could_change_files(cmd):
-    """Could this command have changed an archive that a later one unpacks?"""
+    """Could this command have changed files that a later one unpacks or copies?"""
     start = _program_index(cmd)
     program = _called_program(cmd, start)
     if any(target != "/dev/null" for target in cmd.writes) or _stdin_writer(cmd):
@@ -1891,8 +2083,9 @@ class _Trail:
 
 def _still_there(was, cwds, commands, number):
     """`cd ~/.claude; cd /missing; rm settings.json`: when a `cd` fails or never runs, the
-    shell is still where it was. → (those of the folders `was` that hold our files, unless
-    this `cd` certainly worked; whether a `&&` after it runs only when it did)."""
+    shell is still where it was. → (the folders `was`, unless this `cd` certainly worked;
+    whether a `&&` after it runs only when it did). Also the home folder and any other:
+    `rm -rf .claude` and `rm -rf ../.claude` reach our files from outside them."""
     cmd = commands[number]
     after = commands[number + 1].op if number + 1 < len(commands) else ""
     depth = sum(c.op.count("(") - c.op.count(")") for c in commands[:number + 1])
@@ -1904,9 +2097,24 @@ def _still_there(was, cwds, commands, number):
             and not (cmd.writes or cmd.stdin_file or cmd.here is not None or cmd.has_heredoc)
             and all(c != _UNKNOWN_CWD and os.path.isdir(c) and os.access(c, os.X_OK) for c in cwds)):
         return [], True
+    return list(was), alone
+
+
+def _few(folders, limit=64):
+    """The folders the shell may be in, at most `limit`: those that are, hold or
+    lie in one of ours first."""
+    folders = list(dict.fromkeys(folders))
+    if len(folders) <= limit:
+        return folders
     ours = [_realpath(os.path.join(_realpath(_home()), ".claude")), _realpath(_state_dir()),
             _realpath(__file__, parent=True)]
-    return [c for c in was if c != _UNKNOWN_CWD and any(_inside(_realpath(c), own) for own in ours)], alone
+
+    def far(folder):
+        if folder == _UNKNOWN_CWD:          # no path: the system refuses it
+            return False
+        real = _realpath(folder)
+        return not any(_inside(real, own) or _inside(own, real) for own in ours)
+    return sorted(folders, key=far)[:limit]
 
 
 # ── own commands: fail closed, with a read-only allow-list ──
@@ -2186,7 +2394,7 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
     for number, cmd in enumerate(commands):
         seen.changed = seen.changed or (number > 0 and _could_change_files(commands[number - 1]))
         if behind and cmd.op != "&&":           # what follows `cd X &&` runs only in X
-            cwds, behind = list(dict.fromkeys(cwds + behind)), []
+            cwds, behind = _few(cwds + behind), []
         body = bodies.pop(0) if cmd.has_heredoc and bodies else None
         start = _program_index(cmd)
         program = _called_program(cmd, start)
@@ -2232,6 +2440,9 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                     _writes_interpreter(program, spelled, cwds, seen) or \
                     _unpacks_over_us(program, spelled, cwds, seen):
                 return True
+        # with the variables filled in: `$D` alone could hold anything
+        if any(_copies_over_us(program, spelled, cwds, seen, feeder) for spelled in seen.variants(args) or [args]):
+            return True
         for spelled in [cmd.writes] + seen.variants(list(cmd.writes)):
             if any(seen.names(target, cwds) for target in spelled):
                 return True
@@ -2385,22 +2596,24 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                 seen.folder = target if "$" in target else None
             elif _UNKNOWN_CWD in cwds and not os.path.isabs(os.path.expanduser(target)) \
                     and not target.startswith("$"):
-                cwds = [_UNKNOWN_CWD]
+                cwds = [_UNKNOWN_CWD] + [os.path.normpath(os.path.join(c, target))
+                                         for c in cwds if c != _UNKNOWN_CWD]
                 seen.folder = seen.folder and seen.at(target)
                 seen.here = [os.path.normpath(os.path.join(c, target)) for c in seen.here]
             else:
                 seen.folder, seen.here = None, []
                 target = re.sub(r"^\$\{?HOME\}?", lambda m: home, target)
-                target = home + target[1:] if target == "~" or target.startswith("~/") else target
+                target = home + target[1:] if target == "~" or target.startswith("~/") else \
+                    os.path.expanduser(target)                  # cd ~user
                 target = _win_spelling(target) or target        # Windows: cd /d/…
                 cwds = [target] if os.path.isabs(target) else \
                     [os.path.normpath(os.path.join(c, target)) for c in cwds]
-            cwds = cwds[:64]
+            cwds = _few(cwds)
             stayed, chained = _still_there(was, cwds, commands, number)
             if chained:
                 behind = behind + stayed
             else:
-                cwds = list(dict.fromkeys(cwds + stayed))
+                cwds = _few(cwds + stayed)
         if not _CODE_RUNNERS.match(program) and program not in _DATA_COMMANDS \
                 and _is_shell_text(cmd):
             # every word, and every attached option value, is judged as a command:
@@ -7391,13 +7604,32 @@ def own_changes():
     if record is None:
         return []
     state = _own_state()
-    return sorted(key for key in state if state[key] != record["files"].get(key))
+    return sorted(key for key in state if state[key] != record["files"].get(key)
+                  and not (key == "hooks_off" and state[key] is None))      # switched on again: good
+
+
+HOOKS_OFF = "`disableAllHooks` is set in ~/.claude/settings.json, so Claude Code runs no hooks at all"
+HOOKS_OFF_FIX = "take `disableAllHooks` out of ~/.claude/settings.json (`stillrunning setup` does not change it)"
+
+
+def hooks_switched_off():
+    """Is `disableAllHooks` set in ~/.claude/settings.json? Then our entry may be there
+    and still never run (BUG-147). Read-only."""
+    return _own_state()["hooks_off"] == "on"
+
+
+def own_changes_fix(changed):
+    """What to do when the person did not make these changes."""
+    fixes = [HOOKS_OFF_FIX] if "hooks_off" in changed else []
+    if set(changed) - {"hooks_off"}:
+        fixes.append("`stillrunning setup` there puts the hook back; look at the other files yourself")
+    return "; ".join(fixes) + "."
 
 
 def own_changes_text(changed):
     return ("Changed, and not by stillrunning: " + "; ".join(OWN_LABELS[key] for key in changed)
             + ". If that was you, run `stillrunning approve-changes` in your own terminal. If not, "
-            "`stillrunning setup` there puts the hook back; look at the other files yourself.")
+            + own_changes_fix(changed))
 
 
 @contextlib.contextmanager
@@ -7469,6 +7701,12 @@ def _own_changes_now():
             if _own_state()["hook_entry"]:          # not registered here: nothing to keep
                 _note_quietly(approve_own_files)
             return [], False
+        if record and record["files"].get("hooks_off") and not hooks_switched_off():
+            with _record_lock():        # approved while it was set: the next time counts again
+                newest = _load_fingerprints()[0] or record
+                _note_quietly(lambda: _save_fingerprints(
+                    dict(newest["files"], hooks_off=None),
+                    [mark for mark in newest.get("warned") or () if not str(mark).startswith("hooks_off:")]))
         changed = own_changes()
         if not changed:
             return [], False
@@ -8384,10 +8622,11 @@ def reregister_advice():
 
 
 def installed_state():
-    """'active' | 'legacy' (only the dead hooks.json) | 'absent' | 'unreadable'."""
+    """'active' | 'switched_off' (disableAllHooks) | 'legacy' (only the dead hooks.json)
+    | 'absent' | 'unreadable'."""
     state, reason = verify_install()
     if state == "on":
-        return "active"
+        return "switched_off" if hooks_switched_off() else "active"
     if state == "not_verified":
         return "unreadable"
     return "legacy" if "hooks.json" in reason else "absent"

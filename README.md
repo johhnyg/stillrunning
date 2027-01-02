@@ -459,6 +459,9 @@ every shell command and file edit until you settle it in your own terminal:
 
 - the change was yours: `stillrunning approve-changes` (names the files, then asks `y`);
 - it was not: `stillrunning setup` puts the hook back; check the other files yourself.
+  `disableAllHooks` you take out of `~/.claude/settings.json` yourself: setup does not
+  change it, and `status` shows the hook as OFF while it is set there. (A project's own
+  settings files can set it too; `status` does not look at those.)
 
 A hook that is switched off cannot warn you in Claude Code; `stillrunning
 status` and the terminal wrappers still say so. This is not tamper-proof: a
