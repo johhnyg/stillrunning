@@ -223,9 +223,10 @@ package). These forms passed without a question:
   also takes `--requirements FILE` as a script; a script's own list is now "Couldn't check".
 - **`stillrunning-intercept npm install @scope/name`** skipped scoped names without a word.
 
-- **A command that sets or removes a `STILLRUNNING_*` variable asks, however it is written** (security).
-  These variables are yours to set, not Claude's. Searching for one, or naming it in a commit message,
-  doesn't ask.
+- **The hook asks about more ways to set or remove a `STILLRUNNING_*` variable** (security): also
+  `NAME+=1`, `env -u NAME`, `find -exec env NAME=1`, a name put together from pieces, and a script the
+  same command writes and runs. These variables are yours to set, not Claude's. Searching for one, or
+  naming it in a commit message, doesn't ask.
 
 ### Messages that say what to do (BUG-143)
 

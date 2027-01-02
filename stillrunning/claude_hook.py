@@ -1484,6 +1484,8 @@ _OWN_VAR = "STILLRUNNING_"
 # a name put together from pieces that can't be worked out: `${p}RUNNING_X`, `STILL$(…)`
 _OWN_VAR_PIECE = re.compile(r"STILL[RUNIG]*[$`]|[})`][A-Z]*NING_")
 _CODE_SETS_ENV = re.compile(r"environ|putenv|\benv\b|\bENV\b")
+_CODE_RUNS = re.compile(r"system|popen|exec|spawn|subprocess|\brun\b|`|\|\s*getline|\|\s*\"", re.I)
+_OWN_VAR_SET = re.compile(r"STILLRUNNING_\w+\s*\+?=")
 
 
 def _runs_text(cmd, program, start):
@@ -1494,10 +1496,28 @@ def _runs_text(cmd, program, start):
             or (any(w in _ENV_WORDS or _prog_name(w) == "env" for w in cmd) and any(_SUBST_MARK in w for w in cmd)))
 
 
-def _sets_own_variable(whole, commands, number, program, start, body, fed, seen):
+def _may_be_run(written, commands):
+    """Could one of `commands` run one of the files `written`, or a copy of it?"""
+    for cmd in commands:
+        start = _program_index(cmd)
+        program = _called_program(cmd, start)
+        copies = bool(cmd.writes) or program in ("cp", "mv", "ln", "install", "dd", "tee")
+        if not copies and not _runs_text(cmd, program, start):
+            continue
+        for word in list(cmd) + [cmd.stdin_file or ""]:
+            for target in written:
+                name, other = os.path.basename(target), os.path.basename(word.rpartition("=")[2])
+                if name == other or (name in word and any(ch in word for ch in " (")) \
+                        or (not copies and ("$" in word + target or "`" in word + target)) \
+                        or (_GLOB_CHARS.search(other) and fnmatch.fnmatchcase(name, other)):
+                    return True
+    return False
+
+
+def _sets_own_variable(commands, number, program, start, body, fed, seen):
     """Is a STILLRUNNING_* variable named here by anything that doesn't only read
-    or print text? Then it may be set, so a person decides. `whole`: the line this
-    command is part of; `fed`: a shell runs what it prints."""
+    or print text? Then it may be set, so a person decides. `fed`: a shell runs
+    what the command prints."""
     cmd = commands[number]
     words = [form for spelled in [list(cmd)] + seen.variants(list(cmd)) for word in spelled for form in _brace_forms(word)]
     takes_names = program in _ENV_WORDS or any(_prog_name(w) in _ENV_WORDS | {"env"} for w in cmd[:start + 1])
@@ -1509,19 +1529,25 @@ def _sets_own_variable(whole, commands, number, program, start, body, fed, seen)
     if program == "find":
         return any(word.startswith(("-exec", "-ok")) for word in cmd)
     if _CODE_RUNNERS.match(program):
-        return bool(_CODE_SETS_ENV.search(text))
+        return bool(_CODE_SETS_ENV.search(text) or (_CODE_RUNS.search(text) and _OWN_VAR_SET.search(text)))
     if program not in _DATA_COMMANDS and program not in _READ_ONLY:
         # the text a shell runs is judged as commands of its own
         return program not in _STRING_RUNNERS or program in ("source", ".")
-    if program in ("alias", "read", "make", "gmake", "unset") or (program == "printf" and "-v" in cmd) \
-            or "set-environment" in cmd:
+    if program in ("alias", "read", "make", "gmake", "unset") or "set-environment" in cmd \
+            or (program == "printf" and any(w.startswith("-v") for w in cmd)):
         return True
-    if fed:
+    # `echo X=1 | xargs env …`
+    after = commands[number + 1:]
+    piped = after[0] if after and _PIPE.search(after[0].op) else []
+    if fed or (any(_prog_name(w) in _ARG_FEEDERS for w in piped) and any(_prog_name(w) == "env" for w in piped)):
         return True
     # written to a file that the same line then runs: `echo X=1 > e.sh; . ./e.sh`
-    runs = any(_runs_text(c, _called_program(c, _program_index(c)), _program_index(c)) for c in commands)
-    targets = list(cmd.writes) + [w for c in commands[number:number + 2] if "tee" in c for w in c if not w.startswith("-")]
-    return runs and any(whole.count(os.path.basename(t)) > 1 for t in targets if os.path.basename(t) not in ("", "tee"))
+    written = list(cmd.writes)
+    if program == "sed" and any(re.match(r"-[A-Za-z]*i|--in-place", w) for w in cmd):
+        written += cmd[start + 1:]
+    if "tee" in cmd or "tee" in piped:
+        written += [w for w in (cmd if "tee" in cmd else piped) if w != "tee"]
+    return bool(written) and _may_be_run([w for w in written if os.path.basename(w) and not w.startswith("-")], after)
 
 
 def _own_switch(cmd, start, program, args):
@@ -2375,7 +2401,6 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
     home = os.path.realpath(_home())
     seen = seen or _InterpreterNames()
     sets_switch = "STILLRUNNING_" in command
-    whole = command
     command, bodies = _strip_heredocs(_decode_ansi_c(re.sub(r"\\\r?\n", "", command)))
     command, inner = _lift_substitutions(command)
     for piece in inner:
@@ -2426,7 +2451,7 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                     break
         args = list(cmd[start + 1:])
         if _own_switch(cmd, start, program, args) or \
-                _sets_own_variable(whole, commands, number, program, start, body, fed[number], seen):
+                _sets_own_variable(commands, number, program, start, body, fed[number], seen):
             return True
         if _unpacks_into_package(program, args, cwds):
             return True

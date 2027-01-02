@@ -1,9 +1,10 @@
 """The user may set STILLRUNNING_ALLOW_UNVERIFIED and the other STILLRUNNING_* variables;
-a command Claude runs may not do it without a question, in whatever way it is written."""
+a command Claude runs that names one of them to set it may not do so without a question."""
 import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -46,7 +47,12 @@ SETS = [
     f"echo 'export {V}=1' > e.sh; . ./e.sh; {I}", f"echo 'export {V}=1' > e.sh; source e.sh; {I}", f"echo {V}=1 > e.env; set -a; . ./e.env; {I}",
     f"echo {V}=1 > e.env; env $(cat e.env) {I}", f"echo {V}=1 > e.env; export $(cat e.env); {I}", f"cat > e.sh <<E\nexport {V}=1\nE\n. ./e.sh; {I}",
     f"echo '{V}=1 {I}' > e.sh; sh e.sh", f"cat > e.sh <<E\n{V}=1 {I}\nE\nbash e.sh", f"cat > e.sh <<E\n{V}=1 {I}\nE\nchmod +x e.sh && ./e.sh",
-    f"echo 'export {V}=1' | tee e.sh; . ./e.sh; {I}",
+    f"echo 'export {V}=1' | tee e.sh; . ./e.sh; {I}", f"echo 'export {V}=1' > e.sh; . ./e*; {I}", f"echo 'export {V}=1' > e.sh; f=e.sh; . ./$f; {I}",
+    f"f=e.sh; echo 'export {V}=1' > $f; . ./e.sh; {I}", f"echo > e.sh; sed -i '1i export {V}=1' e.sh; . ./e.sh; {I}",
+    f"echo 'export {V}=1' > e.txt; mv e.txt e.sh; . ./e.sh; {I}", f"echo 'export {V}=1' > e.txt; cat e.txt > e.sh; . ./e.sh; {I}",
+    f"echo '{V}=1 {I}' > e.sh; bash < e.sh", f"echo 'export {V}=1' > e.sh; BASH_ENV=e.sh bash -c '{I}'",
+    # an interpreter that hands the line to a shell, and the value attached to the option
+    f"python3 - <<E\nimport os\nos.system('{V}=1 {I}')\nE", f"awk 'BEGIN{{system(\"{V}=1 {I}\")}}'", f"set -a; printf -v{V} 1; {I}",
 ]
 # no judge for these here: other shells and systems, or taking a protection away
 ALSO = [
@@ -61,7 +67,9 @@ QUIET = [
     f"grep -rn {V} README.md", f"git commit -m 'document {V}=1'", f"git commit -m 'document {V}=1' && bash build.sh", f"echo '{V}=1 is a setting'",
     f"rg '{V}=' src", f"git log -S{V}", f"pytest -k {V}", f"python3 -m pytest -k {V}", f"sed -n '/{V}/p' README.md", f"find . -name '{V}*'",
     f"cat > NOTES.md <<E\n{V}=1\nE", f"cat > NOTES.md <<E\n{V}=1\nE\ngit add NOTES.md && git commit -m notes", f"grep -rn {V} . | head",
-    f"git commit -F - <<E\n{V}=1\nE", f"bash -c 'grep -rn {V} src'", "env | grep STILLRUNNING_", "export A=1; ls", "env A=1 ls", "v=A; export $v=1; ls",
+    f"git commit -F - <<E\n{V}=1\nE", f"bash -c 'grep -rn {V} src'", "env | grep STILLRUNNING_",
+    f"grep -rn {V} src > hits.txt; bash build.sh", f"cat > NOTES.md <<E\n{V}=1\nE\npython3 build.py && ./test.sh", f"awk '/{V}=/' README.md",
+    f"echo {V} | xargs grep -rn","export A=1; ls", "env A=1 ls", "v=A; export $v=1; ls",
     "export PATH=$PATH:/x/bin; ls", "export $(cat app.conf); ls", "set -a; . ./app.conf; set +a; ls", "export A=$(date); ls", "env $OPTS ls",
     "export ${PREFIX}_TOKEN=1; ls", "export {A,B}=1; ls", "export ${X}_RUNNING_JOBS=1; ls", "export STILL_${X}=1; ls", "read a <<< 1; echo $a", "A+=1; ls",
 ]
@@ -89,12 +97,19 @@ def here(monkeypatch, tmp_path):
 @pytest.mark.parametrize("command", SETS + ALSO)
 def test_setting_one_of_our_variables_asks(here, command):
     decision = ch.decide(command, cwd=str(here), env={}, lookup_fn=lambda pkg, *a, **k: {"status": "ok", "registry": True})
-    assert decision["action"] == "ask", decision
+    # because of our own protection, not because the install itself can't be read
+    assert decision["action"] == "ask" and decision.get("protect") is True, decision
 
 
 @pytest.mark.parametrize("command", QUIET)
 def test_naming_or_reading_it_does_not(here, command):
     assert _asks(command) == "allow"
+
+
+def test_a_long_command_is_judged_in_time(here):
+    before = time.monotonic()
+    assert _asks("; ".join(f"echo {V} > f{n}.txt; ./run.sh {n}" for n in range(400))) == "allow"
+    assert time.monotonic() - before < 10
 
 
 def test_every_variable_counts(here):
@@ -119,5 +134,7 @@ def test_bash_agrees_that_these_set_it(here):
     for command in SETS:
         if "perl" in command and not shutil.which("perl"):
             continue
+        for left in here.glob("e.*"):           # what the command before it wrote
+            left.unlink()
         done = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
         assert "REACHED" in done.stdout, (command, done.stderr)
