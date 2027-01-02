@@ -74,6 +74,11 @@ def _parse_requirements_txt(path: Path, problems: list[str], constraint: bool = 
     same command installs besides this file."""
     pins: list[tuple[str, str]] = []
     packages = _read_requirements(path, problems, constraint, (), set(), pins)
+    return packages + _pinned(pins, packages, named)
+
+
+def _pinned(pins: list[tuple[str, str]], packages: list[PackageSpec], named: tuple) -> list[PackageSpec]:
+    """What the constraints files of a command add to check."""
     # a constraint decides which version of a package named here is installed
     known = {normalize("pip", name) for name in named} | {normalize("pip", p.name) for p in packages}
     found = [pin for pin in pins if normalize("pip", pin[0]) in known]
@@ -83,31 +88,66 @@ def _parse_requirements_txt(path: Path, problems: list[str], constraint: bool = 
               if normalize("pip", name) not in known]
     found += [(name, "==" + version) for name, version in
               locally_listed([(name, version) for name, version in others if version])]
-    return packages + [PackageSpec(name=name, version=version) for name, version in dict.fromkeys(found)]
+    return [PackageSpec(name=name, version=version) for name, version in dict.fromkeys(found)]
 
 
 # a name, its extras, and what follows them
 _REQUIREMENT = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(.*)$")
 
 
+def _read_utf8(path: Path, problems: list[str]) -> str:
+    """The file's text. That it is in another encoding is added to `problems`."""
+    try:
+        return path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        problems.append(f"{_shown(path.name)} is not written in UTF-8")
+        content = _read_text(path)
+        return "" if "\0" in content else content   # UTF-16 or UTF-32: no line of it can be read
+
+
 def _read_requirements(path: Path, problems: list[str], constraint: bool, stack: tuple, done: set,
-                       pins: list[tuple[str, str]]) -> list[PackageSpec]:
+                       pins: list[tuple[str, str]], strict: bool = False) -> list[PackageSpec]:
     """`stack`: the files being read, outermost first; `done`: every file read so
-    far (each is read once); `pins`: (name, version) lines of constraints files."""
+    far (each is read once); `pins`: (name, version) lines of constraints files;
+    `strict`: an environment.yml leads here, see _read_lines."""
+    return _read_lines(_read_utf8(path, problems), path, problems, constraint, stack, done, pins, strict)
+
+
+def _address(requirement: str) -> Optional[str]:
+    """The web or git address in a requirement, None when it has none. As it may be
+    shown: without user name, password, query and fragment."""
+    at = requirement.find("://")
+    if at >= 0:
+        kind = re.search(r"[\w.+-]*$", requirement[max(0, at - 20):at]).group() + "://"
+        rest, port = requirement[at + 3:], r"(:\d{1,5})?"
+    else:                                   # git@host:me/repo.git
+        found = re.search(r"(?:^|[\s@])git\+|(?=@[\w.-]+:)", requirement, re.I)
+        if not found:
+            return None
+        kind, rest, port = "", requirement[found.end():], r"(:.*)?"
+    whole = (rest.split() or [""])[0]
+    first, slash, path = re.split(r"[?#]", whole)[0].partition("/")
+    host = first.rpartition("@")[2]
+    # a password with a "/", "?" or "#" in it: what looks like the host is not it
+    if not re.fullmatch(r"[\w.-]*" + port, host) or ("." not in host and "@" in whole[len(first):]):
+        return kind + "..."
+    return _shown((kind + host + slash + path)[:200])
+
+
+def _read_lines(content: str, path: Path, problems: list[str], constraint: bool, stack: tuple, done: set,
+                pins: list[tuple[str, str]], strict: bool = False, numbers: tuple = ()) -> list[PackageSpec]:
+    """`strict`: for an environment.yml and the files it names. Web and git addresses
+    and options that change what gets installed are problems too (BUG-150).
+    `numbers`: the line of `path` each line of `content` comes from, when not the same."""
     packages: list[PackageSpec] = []
     shown = _shown(path.name)
-    try:
-        content = path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        problems.append(f"{shown} is not written in UTF-8")
-        content = _read_text(path)
-        if "\0" in content:
-            return []                       # UTF-16 or UTF-32: no line of it can be read
     stack += (os.path.realpath(path),)
     done.add((stack[-1], constraint))
 
+    read = set()
     for item in reqfile.read(content):
-        where, value = f"line {item.line} of {shown}", item.value
+        read.add(item.line)
+        where, value = f"line {numbers[item.line - 1] if numbers else item.line} of {shown}", item.value
         if item.kind == "problem":
             problems.append(f"{where} could not be read: it {value}")
         elif item.kind == "index":
@@ -126,11 +166,16 @@ def _read_requirements(path: Path, problems: list[str], constraint: bool, stack:
                 if real in stack:
                     problems.append(f"{where} includes a file that is already being read (a loop)")
                 elif (real, nested) not in done:
-                    packages.extend(_read_requirements(included, problems, nested, stack, done, pins))
+                    packages.extend(_read_requirements(included, problems, nested, stack, done, pins, strict))
             except (OSError, ValueError, RecursionError):
                 problems.append(f"{where} includes a file that could not be read")
         elif item.kind in ("require", "editable"):
             address = re.match(r"[\w.+-]+://|git\+", value)
+            outside = _address(value) if strict else None
+            if outside is not None:
+                problems.append(f"{where} installs from a web or git address, which cannot be checked: {outside}")
+                if address or item.kind == "editable":
+                    continue                # no name to look up; `name @ address` has one
             match = None if address or item.kind == "editable" else _REQUIREMENT.match(value)
             rest = match.group(2).split(";", 1)[0].strip() if match else ""
             if constraint and (address or rest.startswith("@")):
@@ -147,8 +192,15 @@ def _read_requirements(path: Path, problems: list[str], constraint: bool, stack:
                 version = rest.strip("()").strip() if rest and rest[0] != "@" else None
                 if not constraint:
                     packages.append(PackageSpec(name=name, version=version))
-                elif version:
+                elif version or strict:
                     pins.append((name, version))
+        elif strict:
+            # not the line itself: an address in it can hold a password
+            problems.append(f"{where} has an option that changes what gets installed, such as --pre or --trusted-host")
+    for number, _ in reqfile.joined_lines(content) if strict else ():
+        if number not in read:              # `--no-binary x`: the reader has nothing to say about it
+            problems.append(f"line {numbers[number - 1] if numbers else number} of {shown} has an option "
+                            "stillrunning does not check, such as --no-binary")
     return packages
 
 
@@ -365,40 +417,73 @@ def _parse_pnpm_lock_yaml(path: Path) -> list[PackageSpec]:
     return packages
 
 
-def _parse_environment_yml(path: Path) -> list[PackageSpec]:
-    """Parse environment.yml (conda)."""
-    packages = []
-    content = _read_text(path)
+def _parse_environment_yml(path: Path, problems: list[str], named: tuple = ()) -> list[PackageSpec]:
+    """Parse environment.yml (conda). conda writes the list under `pip:` to a
+    requirements file in the same folder and gives that to pip, so it is read as
+    one. What could not be read is added to `problems` (BUG-150)."""
+    shown = _shown(path.name)
+    content = _read_utf8(path, problems)
+    try:
+        import yaml
+    except ImportError:
+        problems.append(f"{shown}: reading it needs the PyYAML package")
+        return []
+    try:
+        # the nodes, not the values: they have line numbers, and show a key that is there twice
+        root = yaml.compose(content, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        problems.append(f"{shown} is not valid YAML")
+        return []
 
-    in_deps = False
-    in_pip = False
+    def unread(node):
+        problems.append(f"line {node.start_mark.line + 1} of {shown} could not be read as a package")
 
-    for line in content.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("dependencies:"):
-            in_deps = True
-            continue
-        elif stripped.startswith("- pip:"):
-            in_pip = True
-            continue
-        elif not line.startswith(" ") and not line.startswith("\t"):
-            in_deps = False
-            in_pip = False
-            continue
+    taken = set()                           # the same list under two names (`*alias`) is read once
 
-        if in_pip and stripped.startswith("- "):
-            pkg = stripped[2:].strip()
-            quoted = re.match(r'''(["'])(.*?)\1''', pkg)
-            found = _named(quoted.group(2) if quoted else pkg)
-            if found:
-                packages.append(found)
-        elif in_deps and stripped.startswith("- "):
-            pkg = stripped[2:].strip()
-            if pkg != "pip" and not pkg.startswith("pip:"):
-                match = re.match(r'^([a-zA-Z0-9_-][a-zA-Z0-9._-]*)', pkg)
-                if match:
-                    packages.append(PackageSpec(name=match.group(1).lower(), ecosystem="conda"))
+    def entries(node, kind=yaml.SequenceNode):
+        if isinstance(node, kind):
+            again = id(node) in taken
+            taken.add(id(node))
+            return [] if again else node.value
+        if node is not None and node.value and node.tag != "tag:yaml.org,2002:null":
+            unread(node)
+        return []
 
+    packages: list[PackageSpec] = []
+    pip_list = []
+    for key, value in entries(root, yaml.MappingNode):
+        if key.value == "<<":               # takes its keys from elsewhere in the file
+            unread(key)
+        for node in entries(value) if key.value == "dependencies" else ():
+            if isinstance(node, yaml.MappingNode):
+                for name, listed in node.value:
+                    if name.value == "pip":
+                        pip_list += entries(listed)
+                    else:
+                        unread(name)
+                continue
+            match = re.match(r"[a-zA-Z0-9_][a-zA-Z0-9._-]*", node.value) if isinstance(node, yaml.ScalarNode) else None
+            if match and "://" in node.value:
+                problems.append(f"line {node.start_mark.line + 1} of {shown} installs from a web address, "
+                                f"which cannot be checked: {_address(node.value)}")
+            elif not match:
+                unread(node)
+            elif node.value != "pip":
+                packages.append(PackageSpec(name=match.group().lower(), ecosystem="conda"))
+
+    lines, numbers = [], []
+    for node in pip_list:
+        if isinstance(node, yaml.ScalarNode):
+            parts = node.value.splitlines() or [""]
+            lines += parts
+            numbers += [node.start_mark.line + 1] * len(parts)
+        else:
+            unread(node)
+    if lines:
+        pins: list[tuple[str, str]] = []
+        packages += _read_lines("\n".join(lines), path, problems, False, (), set(), pins, True, tuple(numbers))
+        # every pin is looked up, as if it were named: it may come in as a dependency
+        packages += _pinned(pins, packages, named + tuple(name for name, _ in pins))
     return packages
 
 
@@ -472,7 +557,7 @@ def manifest_kind(path: Path) -> Optional[str]:
 _PARSERS = {
     "pipfile": _parse_pipfile, "package_json": _parse_package_json,
     "package_lock": _parse_package_lock_json, "pnpm_lock": _parse_pnpm_lock_yaml,
-    "conda": _parse_environment_yml, "pixi": _parse_pixi_toml, "toml_lock": _parse_toml_lock,
+    "pixi": _parse_pixi_toml, "toml_lock": _parse_toml_lock,
 }
 
 
@@ -494,13 +579,13 @@ def _holds_more(kind: str, content: str) -> bool:
     if kind == "toml_lock":
         return "[[" in content or not any("=" in line for line in lines)
     # YAML: `key:` at the margin, its entries below it or on the same line
-    wanted = {"conda": ("dependencies",), "pnpm_lock": ("packages", "snapshots")}.get(kind, ())
+    wanted = {"pnpm_lock": ("packages", "snapshots")}.get(kind, ())
     key = None
     for line in lines:
         top = re.match(r"([\w-]+):\s*(.*)$", line)
         if top:
             key, line = top.group(1), top.group(2)
-        if key in wanted and line.strip() not in ("", "[]", "{}", "- pip", "- pip:"):
+        if key in wanted and line.strip() not in ("", "[]", "{}"):
             return True
     return key is None
 
@@ -528,6 +613,8 @@ def read_manifest(path: Path, kind: Optional[str] = None,
             return _parse_requirements_txt(path, problems, kind == "constraints", named), problems
         if kind == "pyproject":
             return _parse_pyproject_toml(path, problems), problems
+        if kind == "conda":
+            return _parse_environment_yml(path, problems, named), problems
         specs = _PARSERS[kind](path)
         if not specs and kind not in ("package_json", "package_lock") \
                 and _holds_more(kind, _read_text(path)):

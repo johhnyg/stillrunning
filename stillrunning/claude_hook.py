@@ -1480,6 +1480,50 @@ def _runs_stillrunning_at(cmd, start, program=None, lowered=None, depth=0):
     return None
 
 
+_OWN_VAR = "STILLRUNNING_"
+# a name put together from pieces that can't be worked out: `${p}RUNNING_X`, `STILL$(…)`
+_OWN_VAR_PIECE = re.compile(r"STILL[RUNIG]*[$`]|[})`][A-Z]*NING_")
+_CODE_SETS_ENV = re.compile(r"environ|putenv|\benv\b|\bENV\b")
+
+
+def _runs_text(cmd, program, start):
+    """Does this command run, or take variables from, text that stands elsewhere:
+    `. FILE`, `sh FILE`, `./FILE`, `env $(cat FILE)`, `xargs env`?"""
+    return (program in _SHELLS or program in (".", "source", "eval") or bool(_CODE_RUNNERS.match(program))
+            or "/" in "".join(cmd[start:start + 1]) or any(_prog_name(w) in _ARG_FEEDERS for w in cmd)
+            or (any(w in _ENV_WORDS or _prog_name(w) == "env" for w in cmd) and any(_SUBST_MARK in w for w in cmd)))
+
+
+def _sets_own_variable(whole, commands, number, program, start, body, fed, seen):
+    """Is a STILLRUNNING_* variable named here by anything that doesn't only read
+    or print text? Then it may be set, so a person decides. `whole`: the line this
+    command is part of; `fed`: a shell runs what it prints."""
+    cmd = commands[number]
+    words = [form for spelled in [list(cmd)] + seen.variants(list(cmd)) for word in spelled for form in _brace_forms(word)]
+    takes_names = program in _ENV_WORDS or any(_prog_name(w) in _ENV_WORDS | {"env"} for w in cmd[:start + 1])
+    if takes_names and any(_OWN_VAR_PIECE.search(word.partition("=")[0].replace(_SUBST_MARK, "$()")) for word in words):
+        return True
+    text = " ".join(words + [body or "", cmd.here or ""])
+    if _OWN_VAR not in text:
+        return False
+    if program == "find":
+        return any(word.startswith(("-exec", "-ok")) for word in cmd)
+    if _CODE_RUNNERS.match(program):
+        return bool(_CODE_SETS_ENV.search(text))
+    if program not in _DATA_COMMANDS and program not in _READ_ONLY:
+        # the text a shell runs is judged as commands of its own
+        return program not in _STRING_RUNNERS or program in ("source", ".")
+    if program in ("alias", "read", "make", "gmake", "unset") or (program == "printf" and "-v" in cmd) \
+            or "set-environment" in cmd:
+        return True
+    if fed:
+        return True
+    # written to a file that the same line then runs: `echo X=1 > e.sh; . ./e.sh`
+    runs = any(_runs_text(c, _called_program(c, _program_index(c)), _program_index(c)) for c in commands)
+    targets = list(cmd.writes) + [w for c in commands[number:number + 2] if "tee" in c for w in c if not w.startswith("-")]
+    return runs and any(whole.count(os.path.basename(t)) > 1 for t in targets if os.path.basename(t) not in ("", "tee"))
+
+
 def _own_switch(cmd, start, program, args):
     """A command that changes stillrunning's own switches: a STILLRUNNING_*
     variable set or read, `stillrunning allow / remember / uninstall …`, or
@@ -2123,6 +2167,7 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
     home = os.path.realpath(_home())
     seen = seen or _InterpreterNames()
     sets_switch = "STILLRUNNING_" in command
+    whole = command
     command, bodies = _strip_heredocs(_decode_ansi_c(re.sub(r"\\\r?\n", "", command)))
     command, inner = _lift_substitutions(command)
     for piece in inner:
@@ -2172,7 +2217,8 @@ def _paths_touch_protection(command, cwds, depth, seen=None):
                     start, program = later, _prog_name(cmd[later])
                     break
         args = list(cmd[start + 1:])
-        if _own_switch(cmd, start, program, args):
+        if _own_switch(cmd, start, program, args) or \
+                _sets_own_variable(whole, commands, number, program, start, body, fed[number], seen):
             return True
         if _unpacks_into_package(program, args, cwds):
             return True

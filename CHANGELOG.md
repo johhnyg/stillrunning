@@ -199,6 +199,12 @@ package). These forms passed without a question:
   reach a listed version.
 - **`scan-manifest` keeps the versions** in `pyproject.toml`, `Pipfile` and the pip list of
   `environment.yml`. In a `Pipfile` it also reads quoted names and your own categories.
+- **The pip list of an `environment.yml` is read the way pip reads it** (BUG-150): files named with
+  `-r` and `-c` are followed, and a custom index, `--pre` or anything else that can't be read is
+  "Couldn't check" with its line number, never skipped. So is a package from a web or git address:
+  `scan-manifest` exits 1, and `stillrunning-intercept` names the address (without a password in it)
+  and asks. The same goes for the files the list names. Every version pinned in a `-c` file is looked
+  up. Local folders are "Not looked up". Lists written as `[a, b]` or without indentation are read too.
 
 ### Dependency groups, scripts and scoped npm names (BUG-140, BUG-145, security)
 
@@ -207,6 +213,10 @@ package). These forms passed without a question:
   terminal `pip` wrapper check the whole `pyproject.toml` for a group, and stop at a script. pip 26
   also takes `--requirements FILE` as a script; a script's own list is now "Couldn't check".
 - **`stillrunning-intercept npm install @scope/name`** skipped scoped names without a word.
+
+- **A command that sets or removes a `STILLRUNNING_*` variable asks, however it is written** (security).
+  These variables are yours to set, not Claude's. Searching for one, or naming it in a commit message,
+  doesn't ask.
 
 ### Messages that say what to do (BUG-143)
 
