@@ -425,7 +425,8 @@ def _approve_changes() -> int:
     except (EOFError, KeyboardInterrupt):
         answer = ""
     if answer.strip().lower() not in ("y", "yes"):
-        print("Nothing approved. `stillrunning setup` puts the hook back; look at the other files yourself.")
+        print("Nothing approved. If you did not make them: "
+              + claude_hook.own_changes_fix(claude_hook.own_changes()))
         return EXIT_ERROR
     try:
         claude_hook.approve_own_files()
@@ -433,6 +434,8 @@ def _approve_changes() -> int:
         print(f"Could not save that ({e}).")
         return EXIT_ERROR
     print("Approved. The Claude Code hook stops asking about them.")
+    if claude_hook.hooks_switched_off():
+        print(f"Still: {claude_hook.HOOKS_OFF}, and stillrunning checks nothing that it installs.")
     return 0
 
 
@@ -1927,6 +1930,9 @@ def _install_claude_code_hook(statusline: bool = False, panel: bool = True) -> N
     for message in messages:
         print(message)
     print()
+    if claude_hook.hooks_switched_off():
+        print(f"NOT protected yet: {claude_hook.HOOKS_OFF}. To fix it, {claude_hook.HOOKS_OFF_FIX}.")
+        sys.exit(1)
     print("Every pip / npm / uv / yarn / pnpm install Claude Code runs is now looked up first.")
     print("You will see one line per package, for example:")
     print("  " + claude_hook.status_line("ok", "requests 2.32.3 (pip)", "no known threat", 140))

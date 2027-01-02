@@ -172,7 +172,16 @@ package). These forms passed without a question:
   -x … -C ~`), or an option that renames files. Other archives are unpacked into the home folder
   without a question, as before.
 - **A `cd` that may have failed** (`cd ~/.claude; cd /missing; rm settings.json`): the shell is
-  then still in the first folder, so a file named after it is looked for there too.
+  then still in the first folder, so a file named after it is looked for there too. That goes for
+  every folder, also the home folder (`cd ~; cd /missing; rm -rf .claude`).
+- **Copying over the home folder** (BUG-146): `cp -r`, `cp --parents`, `mv`, `rsync` and `scp -r` ask
+  when the source holds something that lands on a protected file, such as a dotfiles folder with
+  `.claude/settings.json` in it. They also ask when that cannot be told: a source that is not there
+  yet, on another machine or in an unknown variable, or one that an earlier part of the same command
+  may have changed. `cp -r build ~` does not ask.
+- **`disableAllHooks` in `~/.claude/settings.json`** (BUG-147): `status`, `setup`, `--doctor`, the side
+  panel and `shield` say the hook is OFF, and the warning says to take that setting out.
+  `stillrunning setup` leaves it alone, and exits 1 while it is set.
 - **A second line of defence.** The hook keeps fingerprints (hashes, never contents) of its own
   entry in `~/.claude/settings.json`, `disableAllHooks`, its hook file, `config.json` and
   `overrides.json`. When one of them was changed by something other than stillrunning, it warns
