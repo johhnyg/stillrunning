@@ -9,7 +9,7 @@ are only ever added, never renamed or removed):
       "schema": 1,
       "generated_at": <unix seconds>,
       "has_data": true | false,
-      "hook": "active" | "legacy" | "absent" | "unreadable",
+      "hook": "active" | "switched_off" | "legacy" | "absent" | "unreadable",
       "today": {"checked": int, "blocked": int, "needs_approval": int} | null,
       "week":  {"checked": int, "blocked": int, "needs_approval": int,
                 "days_with_data": int} | null,
@@ -163,6 +163,7 @@ def render(data, color=False, width=WIDTH):
     out = [f"{claude_hook.SHIELD}  stillrunning shield · "
            + time.strftime("%a %d %b %Y", time.localtime(now))]
     hook = {"active": "Claude Code hook: on",
+            "switched_off": "Claude Code hook: OFF — `disableAllHooks` is set in ~/.claude/settings.json",
             "legacy": "Claude Code hook: NOT active (old install) — run "
                       "`stillrunning --hook-claude-code`",
             "absent": "Claude Code hook: not installed — run `stillrunning --hook-claude-code`",

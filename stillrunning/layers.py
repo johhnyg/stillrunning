@@ -52,6 +52,8 @@ def protection_layers():
         "state": {"on": ON, "off": OFF, "not_verified": NOT_VERIFIED}[state],
         "reason": reason + ("; " + advice if advice else ""),
         "next": None if state == "on" and not advice else "stillrunning --hook-claude-code"})
+    if state == "on" and claude_hook.hooks_switched_off():      # registered, and never run (BUG-147)
+        layers[0].update(state=OFF, reason=claude_hook.HOOKS_OFF, next=claude_hook.HOOKS_OFF_FIX)
 
     bin_dir = os.path.join(home, ".stillrunning", "bin")
     wrapper = os.path.join(bin_dir, "pip")
@@ -132,6 +134,8 @@ def render(layers):
         shown = {layer["next"] for layer in layers}
         fixes = [("stillrunning --hook-claude-code", "for Claude Code", "the Claude Code hook"),
                  ("stillrunning shell-install", "for your terminal", "the terminal wrappers")]
+        if claude_hook.HOOKS_OFF_FIX in shown:      # --hook-claude-code would not help
+            fixes[0] = (claude_hook.HOOKS_OFF_FIX,) + fixes[0][1:]
         if all(command in shown for command, _what, _layer in fixes):
             lines.append('To fix it, run the "next step" shown above for the Claude Code hook '
                          '(or for the terminal wrappers).')

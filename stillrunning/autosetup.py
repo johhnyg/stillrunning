@@ -1019,6 +1019,10 @@ def run(explicit=False):
                     # BUG-88: the reason alone; the headline below gives the one next step
                     hook_problem = str(exc).split(". stillrunning did not touch it")[0].rstrip(".")
 
+        if "claude_code" in keys and claude_hook.hooks_switched_off():
+            hook_problem = f"{claude_hook.HOOKS_OFF}: {claude_hook.HOOKS_OFF_FIX}"
+            problems.append(hook_problem)       # the hook is registered, and never run (BUG-147)
+
         posix = os.name != "nt"
         wrappers_new = False
         if posix and not repair and "shell_wrappers" not in removed and not _wrappers_installed():
