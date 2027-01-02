@@ -234,6 +234,18 @@ package). These forms passed without a question:
   same command writes and runs. These variables are yours to set, not Claude's. Searching for one, or
   naming it in a commit message, doesn't ask.
 
+### Text that is handed to a shell is checked, or asks (BUG-166, security)
+
+- Pipes into a shell, `xargs`, `parallel`, `find -exec`, `<`, `<(…)`, `eval`, `sh -c` and `while read`
+  loops that run what they read follow one rule. Text the hook can read (`echo`, `printf`, a
+  here-document, an existing file, a variable set in the same command) is judged like a typed command, so
+  a listed package in it is **blocked**. Text it can't read asks.
+- New questions you may see: `bash -c "ls $DIR"` when `DIR` isn't set in the same command, and
+  `xargs -I{} sh -c 'wc -l {}'`. Write `xargs sh -c 'wc -l "$1"' _` instead: a fixed script with the file
+  names as arguments doesn't ask.
+- Not asked about: `$HOME`, `$PWD` and `$USER`; shell setup lines such as `eval "$(ssh-agent -s)"` and those
+  of conda, pyenv, direnv and brew; commands that run elsewhere (`ssh`, `docker exec`); `bash run.sh`.
+
 ### `conda env create` and `conda env update` are checked first (BUG-164, security)
 
 - `stillrunning-intercept conda env …` and the `conda` shell wrapper read the file (`environment.yml`, or the
