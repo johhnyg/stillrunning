@@ -46,6 +46,7 @@ _WINDOWS_SKIP = {
             "test_wrapper_never_execs_itself_or_another_copy_of_itself",
             "test_wrapper_index_from_environment_needs_approval",
             "test_wrapper_allow_unverified_warns_and_proceeds",
+            "test_the_wrapper_runner_has_its_tools_when_which_is_faked",
             "test_pip_wrapper_outside_a_venv_runs_the_next_pip_on_path",
             "test_pip_wrapper_inside_a_venv_runs_the_venvs_pip",
             "test_pip_wrapper_in_a_venv_without_pip_uses_the_venvs_python",

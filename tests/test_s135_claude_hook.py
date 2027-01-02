@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -820,17 +821,19 @@ def _exe(path, text):
     return path
 
 
+_real_which = shutil.which      # some tests that call run_wrapper fake shutil.which
+
+
 def run_wrapper(tmp_path, which, args, scan_rc=0, env=None, real=True, extra_path=()):
     """Run a shipped wrapper hermetically: PATH holds only the wrapper dir, a
     fake `stillrunning`, an optional fake real tool and three coreutils — so
     this box's own pip / npm / python can never be reached."""
-    import shutil as _shutil
     wrap, tools, realdir, sysbin = (tmp_path / n for n in ("wrap", "tools", "real", "sysbin"))
     for d in (wrap, tools, realdir, sysbin):
         d.mkdir(exist_ok=True)
     for tool in ("head", "grep", "dirname"):
         if not (sysbin / tool).exists():
-            (sysbin / tool).symlink_to(_shutil.which(tool))
+            (sysbin / tool).symlink_to(_real_which(tool))
     log = tmp_path / "calls.log"
     _exe(tools / "stillrunning", f'#!/bin/bash\necho "$@" >> "{log}"\nexit {scan_rc}\n')
     if real:
@@ -846,6 +849,16 @@ def run_wrapper(tmp_path, which, args, scan_rc=0, env=None, real=True, extra_pat
     calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
     log.unlink(missing_ok=True)
     return r, calls
+
+
+def test_the_wrapper_runner_has_its_tools_when_which_is_faked(tmp_path, monkeypatch):
+    # other tests fake `shutil.which` with a path that isn't there on every system (macOS: no /bin/head)
+    monkeypatch.setattr("shutil.which", lambda name, *a, **k: "/not/there/" + name)
+    for _ in range(2):
+        r, calls = run_wrapper(tmp_path, "pip", ["install", "pkg"])
+        assert r.returncode == 0 and calls == ["scan pkg", "RAN install pkg"]
+        assert "not found" not in r.stderr and "No such file" not in r.stderr, r.stderr
+        assert all((tmp_path / "sysbin" / tool).exists() for tool in ("head", "grep", "dirname"))
 
 
 # ── F6: the real tool is found at run time, never at a fixed path ─────────
